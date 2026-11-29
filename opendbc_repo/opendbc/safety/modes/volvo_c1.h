@@ -107,6 +107,7 @@ static bool volvo_c1_buttons_match_stock(const CANPacket_t *msg) {
 // Optional V40 always on lateral profile: lateral without ACC engaged, with the driver's LKA switch on and stock ACC
 // switched on (standby or active), in drive. Host requests never create permission: they only narrow it.
 #define VOLVO_C1_AOL_GEAR_MAX_AGE_US 300000U
+static bool volvo_c1_long = false;  // param flag 16, experimental OP longitudinal
 static bool volvo_c1_aol_enabled = false;
 static bool volvo_c1_aol_lka_on = false;
 static bool volvo_c1_aol_drive = false;
@@ -135,9 +136,13 @@ static uint8_t volvo_c1_aol_permission(void) {
   const bool drive = volvo_c1_aol_gear_seen && volvo_c1_aol_drive &&
     (safety_get_ts_elapsed(microsecond_timer_get(), volvo_c1_aol_gear_ts) <= VOLVO_C1_AOL_GEAR_MAX_AGE_US);
   // Engaged stock ACC keeps steering as before; without it the LKA switch and the ACC main are both needed.
-  // Always on lateral never grants the longitudinal axis; OP longitudinal needs engaged stock ACC (volvo_c1_long_allowed).
   if (drive && (controls_allowed || (acc_main_on && volvo_c1_aol_lka_on))) {
     permission = request & 1U;
+    // The longitudinal axis only with OP long and engaged stock ACC (route 00000024: without it openpilot never ran
+    // OP long once AOL was on). It only reports eligibility: OP's ACC frames still need volvo_c1_long_allowed.
+    if (volvo_c1_long && controls_allowed) {
+      permission |= request & 2U;
+    }
   }
   return permission;
 }
@@ -165,7 +170,6 @@ typedef struct {
   bool valid[VOLVO_C1_CAM_FRAMES];
   uint8_t index;
 } VolvoC1CamFrames;
-static bool volvo_c1_long = false;
 static bool volvo_c1_brake_test = false;
 // Brake test: the stock ACC camera faults ~1.5 s after OP's own braking starts (routes 00000013/18/19), most likely on
 // the brake status it gets from the car (0x1B0 BrakeStatus 5, ACC braking) while it isn't braking itself. While OP

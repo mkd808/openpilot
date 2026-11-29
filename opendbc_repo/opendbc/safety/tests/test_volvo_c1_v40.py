@@ -236,6 +236,21 @@ class TestVolvoC1V40Aol(unittest.TestCase):
     self.assertEqual(LATERAL, self._permission(main=True, lka=True, engaged=True))
     self.assertEqual(0, self._permission(request=LONGITUDINAL, main=True, lka=True, engaged=True))
 
+  def test_op_long_gets_the_longitudinal_axis_with_engaged_acc(self):
+    # route 00000024: with AOL on and only the lateral axis granted, openpilot never ran OP long
+    for param in (C1 | 16, C1 | 16 | 32):
+      lib.set_alternative_experience(AOL)
+      self.assertEqual(0, lib.set_safety_hooks(VOLVO, param))
+      lib.init_tests()
+      lib.set_timer(self.time)
+      lib.set_aol_test_heartbeat(True)
+      self.assertEqual(LATERAL | LONGITUDINAL, self._permission(main=True, engaged=True))
+      self.assertEqual(LONGITUDINAL, self._permission(request=LONGITUDINAL, main=True, engaged=True))
+      self.assertEqual(LATERAL, self._permission(request=LATERAL, main=True, engaged=True))
+      lib.set_controls_allowed(False)
+      self.assertEqual(LATERAL, self._permission(main=True, lka=True))  # AOL steering only, ACC not engaged
+      self.assertEqual(0, self._permission(main=True, lka=True, gear=REVERSE))
+
   def test_only_in_drive(self):
     self.assertEqual(0, self._permission(request=LATERAL, main=True, lka=True, gear=REVERSE))
     self.assertEqual(LATERAL, self._permission(request=LATERAL, main=True, lka=True))
