@@ -179,6 +179,30 @@ class CarController(CarControllerBase):
     depth = CCP.C1_BRAKE_TEST_DEPTHS.get(text or "1.0")
     return depth is not None, depth or CCP.C1_BRAKE_TEST_DEPTHS["1.0"]
 
+  @staticmethod
+  def _c1_brake_request(target, a_ego) -> float:
+    """The brake table's request for target, eased off (by up to 0.5 per m/s^2 of target) while the car brakes harder."""
+    CCP = CarControllerParams
+    ease_max = max(CCP.C1_BRAKE_TEST_EASE, CCP.C1_BRAKE_EASE_PER_MPS2 * abs(target))
+    ease = float(np.clip(CCP.C1_BRAKE_TEST_EASE_GAIN * (target - a_ego), 0., ease_max))
+    return float(np.interp(target, CCP.C1_BRAKE_ACCEL_BP, CCP.C1_BRAKE_REQUEST_V)) + ease
+
+  @staticmethod
+  def _c1_brake_release(target, a_ego, released) -> bool:
+    """Overshoot limiter: the flags drop while the car brakes much harder than target, and come back near it."""
+    CCP = CarControllerParams
+    if a_ego < target - max(CCP.C1_BRAKE_TEST_OVERSHOOT, CCP.C1_BRAKE_OVERSHOOT_PER_MPS2 * abs(target)):
+      return True
+    if a_ego > target - max(CCP.C1_BRAKE_TEST_REAPPLY, CCP.C1_BRAKE_REAPPLY_PER_MPS2 * abs(target)):
+      return False
+    return released
+
+  def _c1_brake_ramp(self) -> float:
+    CCP = CarControllerParams
+    if self.c1_accel > CCP.C1_BRAKE_TEST_FAST_UNTIL:
+      return CCP.C1_BRAKE_TEST_FAST_RAMP
+    return CCP.C1_BRAKE_TEST_RAMP if self.c1_accel > CCP.C1_BRAKE_SLOW_FROM else CCP.C1_BRAKE_SLOW_RAMP
+
   def _c1_op_brake_allowed(self, CC, CS, cam_brakes) -> bool:
     """Step 2b: may OP's planner brake now (see C1_OP_BRAKE_FLAG)?"""
     CCP = CarControllerParams
@@ -254,20 +278,16 @@ class CarController(CarControllerBase):
       # request from the brake table for the target, eased off while the car brakes harder than the target, ramped in
       # at C1_BRAKE_TEST_RAMP the way the camera does (out of braking it may rise at the normal jerk limit)
       target = self.c1_bt_accel
-      ease = float(np.clip(CCP.C1_BRAKE_TEST_EASE_GAIN * (target - CS.out.aEgo), 0., CCP.C1_BRAKE_TEST_EASE))
-      request = float(np.interp(target, CCP.C1_BRAKE_ACCEL_BP, CCP.C1_BRAKE_REQUEST_V)) + ease
-      ramp = CCP.C1_BRAKE_TEST_FAST_RAMP if self.c1_accel > CCP.C1_BRAKE_TEST_FAST_UNTIL else CCP.C1_BRAKE_TEST_RAMP
-      self.c1_accel = min(max(request, self.c1_accel - ramp * DT_CTRL), self.c1_accel + CCP.C1_LONG_JERK_DOWN * DT_CTRL)
+      request = self._c1_brake_request(target, CS.out.aEgo)
+      self.c1_accel = min(max(request, self.c1_accel - self._c1_brake_ramp() * DT_CTRL), self.c1_accel + CCP.C1_LONG_JERK_DOWN * DT_CTRL)
       if not self.c1_bt_pressure_logged and getattr(CS, "c1_brake_pressure", 0) > CCP.C1_BRAKE_TEST_PRESSURE_SEEN:
         self.c1_bt_pressure_logged = True
         carlog.warning(f"volvo_c1_brake_test pressure after {(self.frame - self.c1_bt_start) * DT_CTRL:.2f}s, request {self.c1_accel:+.2f}")
       # overshoot limiter: drop the flags while the car brakes much harder than asked
-      if CS.out.aEgo < target - CCP.C1_BRAKE_TEST_OVERSHOOT:
-        if not self.c1_bt_release:
-          carlog.warning(f"volvo_c1_brake_test overshoot release at {CS.out.aEgo:+.2f} m/s^2")
-        self.c1_bt_release = True
-      elif CS.out.aEgo > target - CCP.C1_BRAKE_TEST_REAPPLY:
-        self.c1_bt_release = False
+      released = self._c1_brake_release(target, CS.out.aEgo, self.c1_bt_release)
+      if released and not self.c1_bt_release:
+        carlog.warning(f"volvo_c1_brake_test overshoot release at {CS.out.aEgo:+.2f} m/s^2")
+      self.c1_bt_release = released
       self.c1_long_mode = LongMode.BRAKE if self.c1_accel < 0. else LongMode.COAST
     elif not cam_owns and self.c1_ob_active:
       # step 2b/2c: the planner's braking, never deeper than C1_OP_BRAKE_ACCEL_MIN actual; back to coasting once the need
@@ -275,19 +295,15 @@ class CarController(CarControllerBase):
       braking = op_brake_ok and CC.actuators.accel < CCP.C1_OP_BRAKE_EXIT
       target = max(CC.actuators.accel, CCP.C1_OP_BRAKE_ACCEL_MIN) if braking else CCP.C1_LONG_ACCEL_MIN
       if braking:
-        ease = float(np.clip(CCP.C1_BRAKE_TEST_EASE_GAIN * (target - CS.out.aEgo), 0., CCP.C1_BRAKE_TEST_EASE))
-        goal = float(np.interp(target, CCP.C1_BRAKE_ACCEL_BP, CCP.C1_BRAKE_REQUEST_V)) + ease
-        if CS.out.aEgo < target - CCP.C1_BRAKE_TEST_OVERSHOOT:
-          if not self.c1_ob_release:
-            carlog.warning(f"volvo_c1_op_brake overshoot release at {CS.out.aEgo:+.2f} m/s^2, target {target:+.2f}")
-          self.c1_ob_release = True
-        elif CS.out.aEgo > target - CCP.C1_BRAKE_TEST_REAPPLY:
-          self.c1_ob_release = False
+        goal = self._c1_brake_request(target, CS.out.aEgo)
+        released = self._c1_brake_release(target, CS.out.aEgo, self.c1_ob_release)
+        if released and not self.c1_ob_release:
+          carlog.warning(f"volvo_c1_op_brake overshoot release at {CS.out.aEgo:+.2f} m/s^2, target {target:+.2f}")
+        self.c1_ob_release = released
       else:
         goal = target
         self.c1_ob_release = False
-      ramp = CCP.C1_BRAKE_TEST_FAST_RAMP if self.c1_accel > CCP.C1_BRAKE_TEST_FAST_UNTIL else CCP.C1_BRAKE_TEST_RAMP
-      self.c1_accel = min(max(goal, self.c1_accel - ramp * DT_CTRL), self.c1_accel + CCP.C1_LONG_JERK_UP * DT_CTRL)
+      self.c1_accel = min(max(goal, self.c1_accel - self._c1_brake_ramp() * DT_CTRL), self.c1_accel + CCP.C1_LONG_JERK_UP * DT_CTRL)
       self.c1_long_mode = c1_next_long_mode(self.c1_long_mode, self.c1_accel)
       if not braking and self.c1_accel >= CCP.C1_LONG_ACCEL_MIN:
         self.c1_ob_active = False

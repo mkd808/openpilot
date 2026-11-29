@@ -419,6 +419,45 @@ def test_minus_2_brake_test_runs_6_s_and_stops_below_25_kmh(monkeypatch):
   assert not drive.cc.c1_bt_active
 
 
+def test_minus_2_eases_off_instead_of_letting_go(monkeypatch):
+  # route 00000029 ("grabby"): at -2.0 a 0.4 overshoot dropped the flags. Now the request eases off (up to 1.0) and the
+  # flags only drop at 0.6 too hard, coming back within 0.2 of the target
+  set_depth(monkeypatch, "2.0")
+  drive = Drive(param=50)
+  brake_test(drive, 400, v_ego=18.)
+  out = None
+  for _ in range(50):
+    out = drive.step(0.3, v_ego=18., lka=True, a_ego=-2.5)
+  counts = (out[FSM2][7] & 0x7F) - 64
+  assert braking(out) and not drive.cc.c1_bt_release and -22 <= counts <= -19  # -2.2 eased by 0.5
+  out = drive.step(0.3, v_ego=18., lka=True, a_ego=-2.65)
+  assert drive.cc.c1_bt_release and out[FSM2][2] & 0x20 == 0
+  drive.step(0.3, v_ego=18., lka=True, a_ego=-2.25)
+  assert drive.cc.c1_bt_release  # not yet within 0.2
+  drive.step(0.3, v_ego=18., lka=True, a_ego=-2.15)
+  assert not drive.cc.c1_bt_release
+
+
+def test_deep_request_builds_slower_past_minus_1_75(monkeypatch):
+  set_depth(monkeypatch, "2.0")
+  drive = Drive(param=50)
+  brake_test(drive, 1, v_ego=18.)
+  reqs = []
+  for _ in range(250):
+    reqs.append(drive.step(0.3, v_ego=18., lka=True)[FSM2][7] & 0x7F)
+  counts = [r - 64 for r in reqs]
+  t_175 = next(i for i, c in enumerate(counts) if c <= -22)  # -1.76
+  t_22 = next(i for i, c in enumerate(counts) if c <= -27)  # -2.16
+  assert (t_22 - t_175) * 0.01 >= 0.7  # 0.4 m/s^2 at 0.5 m/s^3 (was 1 m/s^3: 0.4 s)
+
+
+def test_minus_1_shaping_unchanged():
+  CC = CarController
+  assert CC._c1_brake_release(-1.0, -1.29, False) is False and CC._c1_brake_release(-1.0, -1.31, False) is True
+  assert CC._c1_brake_release(-1.0, -1.15, True) is True and CC._c1_brake_release(-1.0, -1.05, True) is False  # back above -1.1
+  assert abs(CC._c1_brake_request(-1.0, -2.0) - (-1.25 + 0.5)) < 1e-6  # ease capped at 0.5
+
+
 def test_brake_test_quick_onset(flag_file):
   # fast through the engine-braking zone, then 1 m/s^3: from the camera's +0.4 the request is at -0.5 within ~0.26 s
   drive = Drive(param=50)
@@ -662,7 +701,9 @@ def test_op_brake_ramps_out_when_the_lead_goes(op_flag):
 def test_op_brake_overshoot_release(op_flag):
   drive = Drive(param=50)
   op_brake(drive, 200)
-  out = op_brake(drive, 1, a_ego=-1.9)  # 0.4 harder than the -1.5 target
+  out = op_brake(drive, 1, a_ego=-1.9)  # 0.4 harder than the -1.5 target: eased off, flags kept (release at 0.45)
+  assert not drive.cc.c1_ob_release and braking(out)
+  out = op_brake(drive, 1, a_ego=-2.0)  # 0.5 harder
   assert drive.cc.c1_ob_release and out[FSM2][2] & 0x20 == 0
   out = op_brake(drive, 1, a_ego=-1.45)
   assert not drive.cc.c1_ob_release and braking(out)

@@ -108,6 +108,16 @@ class CarControllerParams:
   # anyway, the request ramps at C1_BRAKE_TEST_FAST_RAMP; below it at C1_BRAKE_TEST_RAMP. Easing harder (gain 1.0, was
   # 0.6) keeps the overshoot under the limiter so the flags rarely drop.
   C1_BRAKE_TEST_FAST_UNTIL = -0.5  # m/s^2
+  # Smoothing (route 00000029, -2.0 "grabby"): spikes to -2.6..-3.0 and 2-3 flag releases per test. The ease-off and
+  # the overshoot release scale with the depth (C1_BRAKE_DEPTH_SCALED: per m/s^2 of target, never below the fixed
+  # values), so a deep target is eased off by lowering the request instead of dropping the brakes, and the flags only
+  # drop on a large overshoot. Past C1_BRAKE_SLOW_FROM (the table's request for -1.5) the request builds at
+  # C1_BRAKE_SLOW_RAMP. -1.0 is unchanged: 0.5 ease, 0.3 release, 0.1 reapply.
+  C1_BRAKE_EASE_PER_MPS2 = 0.5
+  C1_BRAKE_OVERSHOOT_PER_MPS2 = 0.3
+  C1_BRAKE_REAPPLY_PER_MPS2 = 0.1
+  C1_BRAKE_SLOW_FROM = -1.75  # request
+  C1_BRAKE_SLOW_RAMP = 0.5  # m/s^3
   C1_BRAKE_TEST_FAST_RAMP = 3.5  # m/s^3
   C1_BRAKE_TEST_EASE_GAIN = 1.0
   # Step 2b: OP's own planner brakes with the brake test's path (table, ramps, easing, limiter, relays), only with the
