@@ -303,6 +303,16 @@ static bool volvo_c1_recent(bool seen, uint32_t ts, uint32_t max_us) {
 static bool volvo_c1_resume_sent = false;
 static uint32_t volvo_c1_resume_ts = 0U;
 
+// Fail safe: the camera's 0x160/0x280 are held back only while OP actually sends its own. Route 00000026: card crashed
+// at the engage, OP sent nothing, the panda kept blocking the camera's frames because OP *could* send, and the camera
+// latched its ACC fault after 1 s without them. OP sends one copy per camera frame (0x160 50 Hz, 0x280 40 Hz), so
+// after this long without one the camera's own frames reach the car again.
+#define VOLVO_C1_OP_FRAME_MAX_GAP_US 50000U
+static bool volvo_c1_op_request_sent = false;
+static uint32_t volvo_c1_op_request_ts = 0U;
+static bool volvo_c1_op_mode_sent = false;
+static uint32_t volvo_c1_op_mode_ts = 0U;
+
 static bool volvo_c1_brake_relay_ok(const CANPacket_t *msg) {
   // Fields OP may zero: BrakePress0 (byte 0 bits 1-0, byte 1), BrakeStatus (byte 2 bits 2-0), BrakePress1 (byte 4 bits 1-0, byte 5)
   static const uint8_t keep[8] = {0xFCU, 0x00U, 0xF8U, 0xFFU, 0xFCU, 0x00U, 0xFFU, 0xFFU};
@@ -558,6 +568,10 @@ static bool volvo_c1_tx_hook(const CANPacket_t *msg) {
 
   if (msg->addr == VOLVO_C1_ACC_REQUEST) {
     tx &= volvo_c1_long_allowed() && volvo_c1_acc_request_tx_ok(msg);
+    if (tx) {
+      volvo_c1_op_request_sent = true;
+      volvo_c1_op_request_ts = microsecond_timer_get();
+    }
     if (tx && volvo_c1_brake_test && ((msg->data[2] & 0x20U) != 0U)) {
       volvo_c1_op_braked = true;
       volvo_c1_op_brake_ts = microsecond_timer_get();
@@ -581,19 +595,26 @@ static bool volvo_c1_tx_hook(const CANPacket_t *msg) {
   }
   if (msg->addr == VOLVO_C1_ACC_MODE) {
     tx &= volvo_c1_long_allowed() && volvo_c1_acc_mode_tx_ok(msg);
+    if (tx) {
+      volvo_c1_op_mode_sent = true;
+      volvo_c1_op_mode_ts = microsecond_timer_get();
+    }
   }
   return tx;
 }
 
 static bool volvo_c1_fwd_hook(int bus_num, int addr) {
-  const bool acc_msg = ((unsigned int)addr == VOLVO_C1_ACC_REQUEST) || ((unsigned int)addr == VOLVO_C1_ACC_MODE);
+  const bool op_sends = (((unsigned int)addr == VOLVO_C1_ACC_REQUEST) &&
+                         volvo_c1_recent(volvo_c1_op_request_sent, volvo_c1_op_request_ts, VOLVO_C1_OP_FRAME_MAX_GAP_US)) ||
+                        (((unsigned int)addr == VOLVO_C1_ACC_MODE) &&
+                         volvo_c1_recent(volvo_c1_op_mode_sent, volvo_c1_op_mode_ts, VOLVO_C1_OP_FRAME_MAX_GAP_US));
   const bool relayed_brake = ((unsigned int)bus_num == VOLVO_MAIN_BUS) && ((unsigned int)addr == VOLVO_C1_BRAKE_MESSAGES) &&
                              volvo_c1_brake_test && volvo_c1_recent(volvo_c1_relayed, volvo_c1_relay_ts, VOLVO_C1_BRAKE_RELAY_HOLD_US);
   const bool relayed_fsm0 = ((unsigned int)bus_num == VOLVO_PARTY_BUS) && ((unsigned int)addr == VOLVO_C1_FSM_0) &&
                             volvo_c1_brake_test && volvo_c1_recent(volvo_c1_fsm0_relayed, volvo_c1_fsm0_relay_ts, VOLVO_C1_BRAKE_RELAY_HOLD_US);
   const bool relayed_buttons = ((unsigned int)bus_num == VOLVO_MAIN_BUS) && ((unsigned int)addr == VOLVO_C1_BUTTONS) &&
                                volvo_c1_recent(volvo_c1_resume_sent, volvo_c1_resume_ts, VOLVO_C1_BUTTON_RELAY_HOLD_US);
-  return (((unsigned int)bus_num == VOLVO_PARTY_BUS) && acc_msg && volvo_c1_long_allowed()) || relayed_brake || relayed_fsm0 ||
+  return (((unsigned int)bus_num == VOLVO_PARTY_BUS) && op_sends && volvo_c1_long_allowed()) || relayed_brake || relayed_fsm0 ||
          relayed_buttons;
 }
 static safety_config volvo_c1_init(uint16_t param) {
@@ -614,6 +635,8 @@ static safety_config volvo_c1_init(uint16_t param) {
   volvo_c1_resume_budget = VOLVO_C1_RESUME_MAX_FRAMES;
   volvo_c1_buttons_stock_valid = false;
   volvo_c1_resume_sent = false;
+  volvo_c1_op_request_sent = false;
+  volvo_c1_op_mode_sent = false;
   volvo_c1_aol_reset();
   volvo_c1_aol_enabled = (unsigned int)alternative_experience == 32U;
   if (volvo_c1_aol_enabled) {

@@ -155,8 +155,14 @@ class CarController(CarControllerBase):
     request_frames, mode_frames = CS.c1_stock_acc_request_frames, CS.c1_stock_acc_mode_frames
     if request_frames:
       self.c1_cam_accel = float(request_frames[-1]["ACC_AccelRequest"])
+    # route 00000026 at 506.6 s: at the engage the camera sent ACC_Mode 3 for 0.3 s, which isn't a LongMode and crashed
+    # card. An unknown mode keeps the last known one, and the camera's own frames go out unchanged meanwhile.
+    cam_mode_known = True
     if mode_frames:
-      self.c1_cam_mode = LongMode(int(mode_frames[-1]["ACC_Mode"]))
+      raw_mode = int(mode_frames[-1]["ACC_Mode"])
+      cam_mode_known = raw_mode in LongMode._value2member_map_
+      if cam_mode_known:
+        self.c1_cam_mode = LongMode(raw_mode)
     cam_hydraulic = any(f["ACC_BrakeRequest"] or f["ACC_BrakeRequest_B"] for f in request_frames)
     cam_brakes = cam_hydraulic or self.c1_cam_accel < CCP.C1_LONG_ACCEL_MIN
 
@@ -169,7 +175,7 @@ class CarController(CarControllerBase):
     if self.c1_handoff and self.c1_handoff_frame is not None and self.frame - self.c1_handoff_frame >= CCP.C1_LONG_HANDOFF_MAX_FRAMES:
       carlog.warning("volvo_c1_handoff gave up: stock ACC still on after the cancels")
       self.c1_handoff, self.c1_handoff_gave_up = False, True
-    cam_owns = cam_brakes or (CS.out.standstill and not self.c1_handoff)
+    cam_owns = cam_brakes or not cam_mode_known or (CS.out.standstill and not self.c1_handoff)
     op_brake_ok = self._c1_op_brake_allowed(CC, CS, cam_brakes)
     if op_brake_ok and CC.actuators.accel < CCP.C1_OP_BRAKE_ENTER and not self.c1_ob_active:
       self.c1_ob_active, self.c1_ob_release = True, False

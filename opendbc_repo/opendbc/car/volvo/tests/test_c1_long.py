@@ -249,6 +249,26 @@ def test_handoff_ends_when_acc_is_off():
   assert not drive.cancels
 
 
+# route 00000026 at 506.6 s: at the engage the camera sent ACC_Mode 3 (traction counting down 32 -> 3) for 0.4 s, then drive
+FSM2_ENGAGE_26 = bytes.fromhex("b000dd5730d001cb")
+FSM4_MODE3 = [bytes.fromhex(h) for h in ("40000000002adf20", "40000000002adf1e", "400000000029df18", "400000000029df03")]
+FSM4_AFTER_MODE3 = bytes.fromhex("400000000029defe")
+
+
+def test_unknown_camera_mode_passes_the_camera_frames():
+  # it crashed card (ValueError: 3 is not a valid LongMode): no frames went out, the panda still blocked the camera's,
+  # and the camera latched its ACC fault 1.5 s later
+  drive = Drive()
+  for _ in range(20):
+    drive.step(0.3, v_ego=9.4)
+  for mode3 in FSM4_MODE3:
+    out = drive.step(0.3, request=FSM2_ENGAGE_26, mode=mode3, v_ego=9.4)
+    assert out == {FSM2: FSM2_ENGAGE_26, FSM4: mode3}  # unchanged, as the panda allows
+  assert drive.cc.c1_cam_mode in tuple(LongMode)
+  out = drive.step(0.3, request=FSM2_ENGAGE_26, mode=FSM4_AFTER_MODE3, v_ego=9.4)
+  assert out[FSM4][6] & 0x3 in (LongMode.COAST, LongMode.DRIVE)  # OP's own frames again
+
+
 def test_handoff_gives_up_when_acc_stays_on():
   # route 00000025: ACC ignored 194 cancels over 19 s. One second of cancels, then none until ACC is off
   drive = Drive()

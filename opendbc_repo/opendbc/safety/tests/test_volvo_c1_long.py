@@ -55,15 +55,39 @@ class TestVolvoC1Long(unittest.TestCase):
     for addr in (ACC_REQUEST, ACC_MODE):
       self.assertEqual(0, lib.safety_fwd_hook(2, addr))
 
-  def test_forwarding_blocked_only_while_op_may_send(self):
+  def test_forwarding_blocked_only_while_op_sends(self):
+    # route 00000026: card crashed at the engage and sent nothing, the camera's frames stayed blocked and the camera
+    # latched its ACC fault. They are held back only while OP's own copies keep coming.
     for allowed in (False, True):
       self.setUp()
       lib.set_controls_allowed(allowed)
       for addr in (ACC_REQUEST, ACC_MODE):
-        self.assertEqual(-1 if allowed else 0, lib.safety_fwd_hook(2, addr))
+        self.assertEqual(0, lib.safety_fwd_hook(2, addr))  # OP hasn't sent: the camera's frames go through
         self.assertEqual(2, lib.safety_fwd_hook(0, addr))
       self.assertEqual(0, lib.safety_fwd_hook(2, 0x30))
       self.assertEqual(-1, lib.safety_fwd_hook(2, 0xD0))  # steering stays OP's, as before
+    self._cam(ACC_REQUEST, REQUEST)
+    self._cam(ACC_MODE, MODE_DRIVE)
+    self.assertTrue(self._tx(ACC_REQUEST, with_request(REQUEST, 0)))
+    self.assertEqual(-1, lib.safety_fwd_hook(2, ACC_REQUEST))
+    self.assertEqual(0, lib.safety_fwd_hook(2, ACC_MODE))  # each message on its own
+    self.assertTrue(self._tx(ACC_MODE, with_mode(MODE_DRIVE, 2, 0)))
+    self.assertEqual(-1, lib.safety_fwd_hook(2, ACC_MODE))
+    lib.set_timer(1_050_000)
+    self.assertEqual(-1, lib.safety_fwd_hook(2, ACC_REQUEST))
+    lib.set_timer(1_050_001)  # OP went quiet for longer than a missed frame
+    for addr in (ACC_REQUEST, ACC_MODE):
+      self.assertEqual(0, lib.safety_fwd_hook(2, addr))
+    self._cam(ACC_REQUEST, REQUEST)
+    self.assertFalse(self._tx(ACC_REQUEST, REQUEST_BRAKE))  # a refused frame doesn't count as OP sending
+    self.assertEqual(0, lib.safety_fwd_hook(2, ACC_REQUEST))
+
+  def test_no_forwarding_block_without_controls(self):
+    self._engage()
+    self._cam(ACC_REQUEST, REQUEST)
+    self.assertTrue(self._tx(ACC_REQUEST, with_request(REQUEST, 0)))
+    lib.set_controls_allowed(False)
+    self.assertEqual(0, lib.safety_fwd_hook(2, ACC_REQUEST))
 
   def test_gas_hands_back_to_the_camera(self):
     self._engage()
