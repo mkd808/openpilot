@@ -39,8 +39,8 @@ class CarController(CarControllerBase):
     self.c1_bt_active = False
     self.c1_bt_start = 0
     self.c1_bt_v0 = 0.
-    self.c1_bt_depth = CarControllerParams.C1_BRAKE_TEST_DEPTHS["1.0"]  # from the flag file: (accel, speed drop)
-    self.c1_bt_accel, self.c1_bt_drop = self.c1_bt_depth  # the running test's
+    self.c1_bt_depth = CarControllerParams.C1_BRAKE_TEST_DEPTHS["1.0"]  # from the flag file: (accel, speed drop, max s)
+    self.c1_bt_accel, self.c1_bt_drop, self.c1_bt_max_s = self.c1_bt_depth  # the running test's
     self.c1_bt_relay_until = -1  # last frame to relay 0x1B0 to the camera
     self.c1_bt_release = False  # overshoot: flags dropped until the car is back near the request
     self.c1_bt_flags = False  # OP's hydraulic flags went out this frame
@@ -154,13 +154,14 @@ class CarController(CarControllerBase):
     if self.c1_bt_active:
       elapsed = (self.frame - self.c1_bt_start) * DT_CTRL
       reason = ("speed drop" if CS.out.vEgo <= self.c1_bt_v0 - self.c1_bt_drop else
-                "time" if elapsed >= CCP.C1_BRAKE_TEST_MAX_S else None if clear else "aborted")
+                "low speed" if CS.out.vEgo < CCP.C1_BRAKE_TEST_END_SPEED else
+                "time" if elapsed >= self.c1_bt_max_s else None if clear else "aborted")
       if reason is not None:
         self.c1_bt_active = False
         carlog.warning(f"volvo_c1_brake_test end {reason} after {elapsed:.2f}s, {self.c1_bt_v0 * 3.6:.1f} -> {CS.out.vEgo * 3.6:.1f} km/h")
     elif flipped and clear and CS.out.vEgo >= CCP.C1_BRAKE_TEST_MIN_SPEED:
       self.c1_bt_active, self.c1_bt_start, self.c1_bt_v0 = True, self.frame, CS.out.vEgo
-      self.c1_bt_accel, self.c1_bt_drop = self.c1_bt_depth
+      self.c1_bt_accel, self.c1_bt_drop, self.c1_bt_max_s = self.c1_bt_depth
       self.c1_bt_release = False
       self.c1_bt_pressure_logged = False
       carlog.warning(f"volvo_c1_brake_test start at {CS.out.vEgo * 3.6:.1f} km/h, {self.c1_bt_accel:+.1f} m/s^2")
@@ -269,7 +270,7 @@ class CarController(CarControllerBase):
         self.c1_bt_release = False
       self.c1_long_mode = LongMode.BRAKE if self.c1_accel < 0. else LongMode.COAST
     elif not cam_owns and self.c1_ob_active:
-      # step 2b: the planner's braking, never deeper than C1_OP_BRAKE_ACCEL_MIN actual; back to coasting once the need
+      # step 2b/2c: the planner's braking, never deeper than C1_OP_BRAKE_ACCEL_MIN actual; back to coasting once the need
       # ends or a condition fails, ramping up at the normal jerk limit, then the normal path takes over
       braking = op_brake_ok and CC.actuators.accel < CCP.C1_OP_BRAKE_EXIT
       target = max(CC.actuators.accel, CCP.C1_OP_BRAKE_ACCEL_MIN) if braking else CCP.C1_LONG_ACCEL_MIN

@@ -385,7 +385,7 @@ def test_brake_test_flag_file_text(monkeypatch, tmp_path):
   assert not CarController._c1_brake_test_flag()[0]
 
 
-@pytest.mark.parametrize("text, counts, drop_kph", [("1.5", -22, 20), ("2.0", -27, 25)])
+@pytest.mark.parametrize("text, counts, drop_kph", [("1.5", -22, 20), ("2.0", -27, 30)])
 def test_deeper_brake_test(monkeypatch, text, counts, drop_kph):
   # step 2c stage 1: the brake table's request for -1.5 (-1.75) and -2.0 (-2.2), accepted by the panda (floor -28)
   set_depth(monkeypatch, text)
@@ -401,6 +401,21 @@ def test_deeper_brake_test(monkeypatch, text, counts, drop_kph):
   v = v0 - (drop_kph - 1) / 3.6
   assert out[FSM4][5] >= int((v - CarControllerParams.C1_BRAKE_TARGET_DROP) * 3.6) - 1
   out = drive.step(0.3, v_ego=v0 - (drop_kph + 1) / 3.6, lka=True)
+  assert not drive.cc.c1_bt_active
+
+
+def test_minus_2_brake_test_runs_6_s_and_stops_below_25_kmh(monkeypatch):
+  # route 00000028: at -2.0 the pressure often came after 2.2-2.4 s, so the test runs up to 6 s (or 30 km/h)
+  set_depth(monkeypatch, "2.0")
+  drive = Drive(param=50)
+  brake_test(drive, 550, v_ego=18.)  # 5.5 s, speed held for the test
+  assert drive.cc.c1_bt_active
+  brake_test(drive, 60, v_ego=18.)
+  assert not drive.cc.c1_bt_active  # 6 s
+  drive = Drive(param=50)
+  brake_test(drive, 100, v_ego=10.)
+  assert drive.cc.c1_bt_active
+  drive.step(0.3, v_ego=6.9, lka=True)  # below 25 km/h
   assert not drive.cc.c1_bt_active
 
 
@@ -582,8 +597,15 @@ def test_op_brake_behind_a_lead(op_flag):
   drive = Drive(param=50)
   out = op_brake(drive, 200)
   assert drive.cc.c1_ob_active and braking(out) and out[FSM4][7] == 0
-  assert (out[FSM2][7] & 0x7F) - 64 == -16  # the planner's -1.5 capped at -1.0 actual (-1.25 request)
+  assert (out[FSM2][7] & 0x7F) - 64 == -22  # the planner's -1.5, at the step 2c cap (-1.75 request)
   assert out[FSM4][5] <= 39  # target speed 54 - 15 km/h
+
+
+def test_op_brake_capped_at_minus_1_5(op_flag):
+  # step 2c stage 2: OP's own braking goes to -1.5 actual at most; firmer is the camera's
+  drive = Drive(param=50)
+  out = op_brake(drive, 300, accel=-3.0)
+  assert braking(out) and (out[FSM2][7] & 0x7F) - 64 == -22
 
 
 def test_op_brake_follows_a_milder_planner(op_flag):
@@ -609,7 +631,7 @@ def test_no_op_brake_slowing_for_the_set_speed(op_flag):
 def test_op_brake_ramps_out_when_the_planner_stops_following_the_lead(op_flag):
   drive = Drive(param=50)
   op_brake(drive, 200)
-  op_brake(drive, 60, lead_braking=False)
+  op_brake(drive, 90, lead_braking=False)  # -1.75 -> -0.48 at 2 m/s^3 takes ~0.65 s
   out = op_brake(drive, 1, lead_braking=False)
   assert not drive.cc.c1_ob_active and not braking(out)
 
@@ -631,8 +653,8 @@ def test_op_brake_ramps_out_when_the_lead_goes(op_flag):
   drive = Drive(param=50)
   op_brake(drive, 200)
   out = op_brake(drive, 30, lead=False)
-  assert drive.cc.c1_ob_active  # still ramping back up at 2 m/s^3 (-1.25 -> -0.48 takes ~0.4 s)
-  out = op_brake(drive, 30, lead=False)
+  assert drive.cc.c1_ob_active  # still ramping back up at 2 m/s^3 (-1.75 -> -0.48 takes ~0.65 s)
+  out = op_brake(drive, 50, lead=False)
   assert not drive.cc.c1_ob_active and not braking(out)
   assert (out[FSM2][7] & 0x7F) - 64 >= -6  # back on the coast floor
 
@@ -640,9 +662,9 @@ def test_op_brake_ramps_out_when_the_lead_goes(op_flag):
 def test_op_brake_overshoot_release(op_flag):
   drive = Drive(param=50)
   op_brake(drive, 200)
-  out = op_brake(drive, 1, a_ego=-1.4)  # 0.4 harder than the -1.0 target
+  out = op_brake(drive, 1, a_ego=-1.9)  # 0.4 harder than the -1.5 target
   assert drive.cc.c1_ob_release and out[FSM2][2] & 0x20 == 0
-  out = op_brake(drive, 1, a_ego=-0.95)
+  out = op_brake(drive, 1, a_ego=-1.45)
   assert not drive.cc.c1_ob_release and braking(out)
 
 

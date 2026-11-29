@@ -30,7 +30,7 @@ def test_fires_approaching_stopped_car_after_hold():
   {'long_active': False},
   {'v_ego': 2.0},  # walking pace
   {'output_accel': -0.68, 'desired_accel': -1.46},  # OP braking off: the camera's early braking (route 13 at 157.7 s)
-  {'output_accel': -1.5, 'op_braking': True},  # the camera is braking: its own request went out
+  {'output_accel': -2.0, 'op_braking': True},  # the camera is braking: its own request went out
   {'desired_accel': -1.2, 'output_accel': -1.25, 'op_braking': True},  # OP's own braking already gives what it wants
   {'desired_accel': -0.6},  # OP only wants gentle coasting
   {'lead_present': False},

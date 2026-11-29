@@ -21,11 +21,12 @@ WANT_MARGIN = 0.3  # m/s^2: OP wants this much more than the accel that went out
 NEED_ABOVE = 1.0  # m/s^2, decel needed to stop behind the closing lead
 HOLD_S = 0.3
 MIN_SPEED = 3.0  # m/s
-# m/s^2: below this the accel that went out is the camera's own braking. OP coasting only: -0.5. With step 2b's OP
-# braking on (its flag file), OP's own request may go to ~-1.28, so -1.35. With OP braking off the -0.5 floor still
-# tells the camera's early braking from OP's coasting (route 00000013 at 157.7 s).
+# m/s^2: below this the accel that went out is the camera's own braking. OP coasting only: -0.5. With OP braking on (its
+# flag file) OP's own request may go to the brake table's -1.75 for -1.5 actual (step 2c stage 2; it was -1.28 for
+# -1.0 in step 2b), so -1.85. With OP braking off the -0.5 floor still tells the camera's early braking from OP's
+# coasting (route 00000013 at 157.7 s).
 OP_FLOOR = -0.5
-OP_FLOOR_OP_BRAKING = -1.35
+OP_FLOOR_OP_BRAKING = -1.85
 STANDOFF = 4.0  # m, stopping gap behind the lead
 
 

@@ -12,7 +12,7 @@ from openpilot.starpilot.vehicle_selection import read_selection
 
 KEY = 'VolvoC1OpBraking'
 LABEL = 'OP Braking (behind a lead)'
-DESCRIPTION = ("Alpha. Behind a radar lead above 20 km/h, OP's planner may brake gently itself (down to about -1.0 m/s^2) " +
+DESCRIPTION = ("Alpha. Behind a radar lead above 20 km/h, OP's planner may brake itself (down to about -1.5 m/s^2) " +
                "while stock ACC isn't braking; stock ACC still does all firmer braking and every stop.")
 FLAG = CarControllerParams.C1_OP_BRAKE_FLAG
 

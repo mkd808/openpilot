@@ -63,7 +63,7 @@ def confirmation_question(request):
     return "Turn off Volvo V40 Resume Assist? You will press Resume yourself after a stock ACC stop."
   if request.key == "VolvoC1OpBraking":
     if request.value == "On":
-      return ("Turn on Volvo V40 OP braking (alpha)? Behind a lead above 20 km/h StarPilot may brake gently itself; " +
+      return ("Turn on Volvo V40 OP braking (alpha)? Behind a lead above 20 km/h StarPilot may brake itself down to about -1.5 m/s^2; " +
               "stock ACC still does firmer braking and stops. Stock ACC may switch off if the car objects.")
     return "Turn off Volvo V40 OP braking? StarPilot goes back to coasting only; stock ACC does all braking."
   raise ValueError("Unsupported vehicle preference")

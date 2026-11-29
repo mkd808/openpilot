@@ -77,9 +77,12 @@ class CarControllerParams:
   C1_BRAKE_TEST_ACCEL = -1.0  # m/s^2; the camera's -1.0 gave about -0.8 and pressure ~35 (route 00000016)
   C1_BRAKE_TEST_MIN_SPEED = 30 * CV.KPH_TO_MS
   C1_BRAKE_TEST_DROP = 15 * CV.KPH_TO_MS
-  # Step 2c stage 1: the flag file holds the depth ("1.0", "1.5" or "2.0"; empty is 1.0). Each depth's test ends after
-  # its own speed drop, so a deeper test still runs about 2-4 s.
-  C1_BRAKE_TEST_DEPTHS = {"1.0": (-1.0, 15 * CV.KPH_TO_MS), "1.5": (-1.5, 20 * CV.KPH_TO_MS), "2.0": (-2.0, 25 * CV.KPH_TO_MS)}
+  # Step 2c stage 1: the flag file holds the depth ("1.0", "1.5" or "2.0"; empty is 1.0): (accel, speed drop, max time).
+  # Route 00000028: at -2.0 the pressure often came only after 2.2-2.4 s and the 4 s test ended while it still built,
+  # so -2.0 runs up to 6 s or 30 km/h. Every test also ends below C1_BRAKE_TEST_END_SPEED.
+  C1_BRAKE_TEST_DEPTHS = {"1.0": (-1.0, 15 * CV.KPH_TO_MS, 4.0), "1.5": (-1.5, 20 * CV.KPH_TO_MS, 4.0),
+                          "2.0": (-2.0, 30 * CV.KPH_TO_MS, 6.0)}
+  C1_BRAKE_TEST_END_SPEED = 25 * CV.KPH_TO_MS
   # 0x280 byte 5, the speed OP's braking aims for, stays this far below the current speed (the panda's floor is 17 km/h)
   C1_BRAKE_TARGET_DROP = 15 * CV.KPH_TO_MS
   C1_BRAKE_TEST_MAX_S = 4.0
@@ -114,7 +117,9 @@ class CarControllerParams:
   # When the need ends (or a condition fails) the request ramps back to coasting at C1_LONG_JERK_UP. Stops stay the
   # camera's (and the stop handoff's); the panda rules are the brake test's (C1_BRAKE_TEST flag).
   C1_OP_BRAKE_FLAG = "/data/volvo_c1_op_braking"
-  C1_OP_BRAKE_ACCEL_MIN = -1.0  # m/s^2 actual
+  # m/s^2 actual. Step 2c stage 2: -1.5 (was -1.0), after LKA tests at -1.5 held about -1.35 with no faults (route
+  # 00000028). The camera still takes over whenever it brakes.
+  C1_OP_BRAKE_ACCEL_MIN = -1.5
   C1_OP_BRAKE_ENTER = -0.55  # m/s^2: the planner wants more than coasting gives
   C1_OP_BRAKE_EXIT = -0.4  # m/s^2: the planner is back to coasting
   C1_OP_BRAKE_MIN_SPEED = 20 * CV.KPH_TO_MS
