@@ -21,6 +21,7 @@ class CarState(CarStateBase):
     self.c1_aol_allowed = False
     self.c1_stock_acc_request_frames = []
     self.c1_stock_acc_mode_frames = []
+    self.c1_button_frames = []  # every car CCButtons since the last update, for the Resume relay to the camera
     self.c1_brake_msg_frames = []  # every car 0x1B0 since the last update, for the brake test's relay to the camera
     self.c1_fsm0_frames = []  # every camera FSM0 since the last update, for the brake test's relay to the car
     self.c1_acc_brake_age = C1_ACC_BRAKE_GRACE_FRAMES + 1  # frames since ACC last owned the brake
@@ -100,6 +101,7 @@ class CarState(CarStateBase):
       self.c1_button_states[signal] = pressed
     ret.buttonEvents = button_events
     self.c1_buttons_stock = {name: int(cp.vl["CCButtons"][name]) for name in C1_BUTTON_STOCK_SIGNALS}
+    self.c1_button_frames = [{name: int(frame[name]) for name in C1_BUTTON_STOCK_SIGNALS} for frame in eucd_all_frames(cp, "CCButtons")]
 
     # Always on lateral follows the driver's LKA on/off, and only once stock ACC has been switched on (standby or active)
     self.c1_lka_on = bool(cp.vl["CEM0"]["LKA_State"])

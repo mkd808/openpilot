@@ -291,6 +291,18 @@ static bool volvo_c1_recent(bool seen, uint32_t ts, uint32_t max_us) {
   return seen && (safety_get_ts_elapsed(microsecond_timer_get(), ts) <= max_us);
 }
 
+// Resume relay to the camera. OP's Resume goes out on the car side (bus 0) only, and the car's own CCButtons keep
+// reaching the camera unpressed: on route 00000024 the hold released, the car pulled away and the camera dropped
+// ACC 1.4 s later (FSM0 byte 3 = 0x10), while a driver's Resume, which the camera sees pressed, never did. While OP
+// sends Resume, the car's CCButtons aren't forwarded to the camera, and OP may relay them with the Resume bit set:
+// byte 7 = 0x20 only, bytes 1-6 the stock frame's, and only within VOLVO_C1_BUTTON_RELAY_WINDOW_US of a Resume the
+// car side accepted. Forwarding resumes VOLVO_C1_BUTTON_RELAY_HOLD_US after the last one, so the camera then sees
+// the button released (the CEM sends 0x10 in pairs about every 80 ms).
+#define VOLVO_C1_BUTTON_RELAY_WINDOW_US 50000U
+#define VOLVO_C1_BUTTON_RELAY_HOLD_US 100000U
+static bool volvo_c1_resume_sent = false;
+static uint32_t volvo_c1_resume_ts = 0U;
+
 static bool volvo_c1_brake_relay_ok(const CANPacket_t *msg) {
   // Fields OP may zero: BrakePress0 (byte 0 bits 1-0, byte 1), BrakeStatus (byte 2 bits 2-0), BrakePress1 (byte 4 bits 1-0, byte 5)
   static const uint8_t keep[8] = {0xFCU, 0x00U, 0xF8U, 0xFFU, 0xFCU, 0x00U, 0xFFU, 0xFFU};
@@ -524,17 +536,24 @@ static bool volvo_c1_tx_hook(const CANPacket_t *msg) {
 
   // Only ACC cancel (byte 7 = 0x10) and, at a held standstill, Resume (byte 7 = 0x20) may be synthesized.
   // Other bytes: all zero, or, for Resume only, the stock frame's own bytes 1-6 (what a real press carries).
-  if (msg->addr == VOLVO_C1_BUTTONS) {
+  if ((msg->addr == VOLVO_C1_BUTTONS) && (msg->bus == VOLVO_PARTY_BUS)) {
+    tx &= (msg->data[7] == 0x20U) && volvo_c1_buttons_match_stock(msg) &&
+          volvo_c1_recent(volvo_c1_resume_sent, volvo_c1_resume_ts, VOLVO_C1_BUTTON_RELAY_WINDOW_US);
+  } else if (msg->addr == VOLVO_C1_BUTTONS) {
     bool zero_shape = msg->data[6] == 0U;
     for (unsigned int i = 0U; i < 6U; i++) {
       zero_shape = zero_shape && (msg->data[i] == 0U);
     }
     const bool cancel_or_none = (msg->data[7] & 0xEFU) == 0U;
     bool resume_ok = false;
-    if (msg->data[7] == 0x20U) {
+    if (tx && (msg->data[7] == 0x20U)) {
       resume_ok = (zero_shape || volvo_c1_buttons_match_stock(msg)) && volvo_c1_resume_allowed();
     }
     tx &= (zero_shape && cancel_or_none) || resume_ok;
+    if (tx && resume_ok) {
+      volvo_c1_resume_sent = true;
+      volvo_c1_resume_ts = microsecond_timer_get();
+    }
   }
 
   if (msg->addr == VOLVO_C1_ACC_REQUEST) {
@@ -572,7 +591,10 @@ static bool volvo_c1_fwd_hook(int bus_num, int addr) {
                              volvo_c1_brake_test && volvo_c1_recent(volvo_c1_relayed, volvo_c1_relay_ts, VOLVO_C1_BRAKE_RELAY_HOLD_US);
   const bool relayed_fsm0 = ((unsigned int)bus_num == VOLVO_PARTY_BUS) && ((unsigned int)addr == VOLVO_C1_FSM_0) &&
                             volvo_c1_brake_test && volvo_c1_recent(volvo_c1_fsm0_relayed, volvo_c1_fsm0_relay_ts, VOLVO_C1_BRAKE_RELAY_HOLD_US);
-  return (((unsigned int)bus_num == VOLVO_PARTY_BUS) && acc_msg && volvo_c1_long_allowed()) || relayed_brake || relayed_fsm0;
+  const bool relayed_buttons = ((unsigned int)bus_num == VOLVO_MAIN_BUS) && ((unsigned int)addr == VOLVO_C1_BUTTONS) &&
+                               volvo_c1_recent(volvo_c1_resume_sent, volvo_c1_resume_ts, VOLVO_C1_BUTTON_RELAY_HOLD_US);
+  return (((unsigned int)bus_num == VOLVO_PARTY_BUS) && acc_msg && volvo_c1_long_allowed()) || relayed_brake || relayed_fsm0 ||
+         relayed_buttons;
 }
 static safety_config volvo_c1_init(uint16_t param) {
   volvo_c1_long = GET_FLAG(param, VOLVO_C1_PARAM_LONG);
@@ -591,6 +613,7 @@ static safety_config volvo_c1_init(uint16_t param) {
   volvo_c1_acc_braked = false;
   volvo_c1_resume_budget = VOLVO_C1_RESUME_MAX_FRAMES;
   volvo_c1_buttons_stock_valid = false;
+  volvo_c1_resume_sent = false;
   volvo_c1_aol_reset();
   volvo_c1_aol_enabled = (unsigned int)alternative_experience == 32U;
   if (volvo_c1_aol_enabled) {
@@ -606,12 +629,14 @@ static safety_config volvo_c1_init(uint16_t param) {
     {VOLVO_C1_FSM_1, VOLVO_MAIN_BUS, 8, .check_relay = true},
     {VOLVO_C1_PSCM_1, VOLVO_PARTY_BUS, 8, .check_relay = true},
     {VOLVO_C1_BUTTONS, VOLVO_MAIN_BUS, 8, .check_relay = false},
+    {VOLVO_C1_BUTTONS, VOLVO_PARTY_BUS, 8, .check_relay = false},
   };
   // check_relay off: the camera's own frames reach the car whenever OP may not send
   static const CanMsg VOLVO_C1_LONG_TX_MSGS[] = {
     {VOLVO_C1_FSM_1, VOLVO_MAIN_BUS, 8, .check_relay = true},
     {VOLVO_C1_PSCM_1, VOLVO_PARTY_BUS, 8, .check_relay = true},
     {VOLVO_C1_BUTTONS, VOLVO_MAIN_BUS, 8, .check_relay = false},
+    {VOLVO_C1_BUTTONS, VOLVO_PARTY_BUS, 8, .check_relay = false},
     {VOLVO_C1_ACC_REQUEST, VOLVO_MAIN_BUS, 8, .check_relay = false},
     {VOLVO_C1_ACC_MODE, VOLVO_MAIN_BUS, 8, .check_relay = false},
   };
@@ -619,6 +644,7 @@ static safety_config volvo_c1_init(uint16_t param) {
     {VOLVO_C1_FSM_1, VOLVO_MAIN_BUS, 8, .check_relay = true},
     {VOLVO_C1_PSCM_1, VOLVO_PARTY_BUS, 8, .check_relay = true},
     {VOLVO_C1_BUTTONS, VOLVO_MAIN_BUS, 8, .check_relay = false},
+    {VOLVO_C1_BUTTONS, VOLVO_PARTY_BUS, 8, .check_relay = false},
     {VOLVO_C1_ACC_REQUEST, VOLVO_MAIN_BUS, 8, .check_relay = false},
     {VOLVO_C1_ACC_MODE, VOLVO_MAIN_BUS, 8, .check_relay = false},
     {VOLVO_C1_BRAKE_MESSAGES, VOLVO_PARTY_BUS, 8, .check_relay = false},

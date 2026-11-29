@@ -23,7 +23,6 @@ class CarController(CarControllerBase):
     self.c1_resume_frames = 0  # V40 Resume burst, frames left
     self.c1_resume_done = False  # this hold already got its burst
     self.c1_resume_last_frame = None  # frame the last burst started
-    self.c1_resume_bursts = 0  # bursts started so far; odd ones use the plain frame, even ones the stock-shaped frame
     self.c1_accel = 0.0  # accel OP sent last, or the camera's while it owns the frames
     self.c1_long_mode = LongMode.COAST
     self.c1_cam_accel = 0.0
@@ -118,13 +117,14 @@ class CarController(CarControllerBase):
       self.c1_resume_frames = CarControllerParams.C1_RESUME_HOLD_FRAMES
       self.c1_resume_done = True
       self.c1_resume_last_frame = self.frame
-      self.c1_resume_bursts += 1
 
-    if self.c1_resume_frames > 0:
-      # Alternate the frame shape per burst to get an A/B record: the plain frame (bytes 0-6 zero) released the hold 2 of 3
-      # times on older routes, the stock-shaped one 0 of 1 on route 25. volvo_c1.h accepts both.
-      stock = CS.c1_buttons_stock if self.c1_resume_bursts % 2 == 0 else None
-      can_sends.append(create_c1_resume(self.packer, stock))
+    if self.c1_resume_frames > 0 and CS.c1_buttons_stock is not None:
+      # The stock-shaped frame only: the plain one (bytes 0-6 zero) did nothing on routes 00000022/24. The car side
+      # gets it first, then every car frame since the last update goes to the camera with the Resume bit set, so the
+      # camera sees the press too (route 00000024: it saw only the car's unpressed frames and dropped ACC).
+      can_sends.append(create_c1_resume(self.packer, CS.c1_buttons_stock))
+      for frame in CS.c1_button_frames:
+        can_sends.append(create_c1_resume(self.packer, frame, bus=2))
       self.c1_resume_frames -= 1
 
   def _c1_op_brake_allowed(self, CC, CS, cam_brakes) -> bool:

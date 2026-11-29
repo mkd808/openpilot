@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from opendbc.can import CANPacker, CANParser
-from opendbc.car import structs
+from opendbc.car import Bus, structs
 from opendbc.car.volvo.carcontroller import CarController
 from opendbc.car.volvo.eucd_params import LongMode
 from opendbc.car.volvo.interface import CarInterface
@@ -471,3 +471,51 @@ def test_op_brake_overshoot_release(op_flag):
   assert drive.cc.c1_ob_release and out[FSM2][2] & 0x20 == 0
   out = op_brake(drive, 1, a_ego=-0.95)
   assert not drive.cc.c1_ob_release and braking(out)
+
+
+# Resume Assist (route 00000024): the car's CCButtons pairs, byte 0 toggling, as the CEM sent them while ACC held
+CEM_BUTTONS = [bytes.fromhex("f9b1906f00008000"), bytes.fromhex("f8b1906f00008000")]
+HOLD = bytes.fromhex("0000e10000000000")  # 0x1B0: status 1, hold flag (byte 2 bit 6)
+
+
+def test_resume_reaches_the_car_and_the_camera():
+  cc = CarController(DBCS[CAR.VOLVO_V40], CarInterface.get_params(CAR.VOLVO_V40, {i: {} for i in range(8)}, [], False, False, False))
+  parser = CANParser(DBCS[CAR.VOLVO_V40][Bus.pt], [('CCButtons', 0)], 0)
+  assert lib.set_safety_hooks(36, 2) == 0
+  lib.init_tests()
+  lib.set_timer(1_000_000)
+  lib.safety_rx_hook(packet((0x30, bytes.fromhex("b1906f000000638f"), 2)))  # FSM0: ACC on and active
+  lib.safety_rx_hook(packet((BRAKE_MSGS, HOLD, 0)))
+  lib.set_controls_allowed(True)
+  control = structs.CarControl.new_message(enabled=True)
+  control.cruiseControl.resume = True
+  out = structs.CarState.new_message(standstill=True)
+  out.cruiseState.enabled = True
+  sent = {0: [], 2: []}
+  fwd_blocked = []
+  for frame in range(45):
+    lib.set_timer(1_000_000 + frame * 10_000)
+    cem = [CEM_BUTTONS[frame // 8 % 2]] if frame % 8 == 0 else []
+    for dat in cem:
+      lib.safety_rx_hook(packet((BUTTONS, dat, 0)))
+    parser.update([(frame * 10_000_000, [(BUTTONS, dat, 0) for dat in cem])])
+    frames = [{k: int(v[i]) for k, v in parser.vl_all['CCButtons'].items()} for i in range(len(parser.vl_all['CCButtons']['byte0']))]
+    cs = SimpleNamespace(out=out.as_reader(), c1_brake_hold=True, c1_buttons_stock=frames[-1] if frames else cc_stock(parser),
+                         c1_button_frames=frames)
+    sends = []
+    cc._c1_resume_buttons(control.as_reader(), cs, sends)
+    cc.frame += 1
+    for addr, dat, bus in sends:
+      assert addr == BUTTONS and dat[7] == 0x20
+      assert lib.safety_tx_hook(packet((addr, dat, bus))), (frame, bus, dat.hex())
+      sent[bus].append(dat)
+    fwd_blocked.append(lib.safety_fwd_hook(0, BUTTONS) == -1)
+  assert len(sent[0]) == CarControllerParams.C1_RESUME_HOLD_FRAMES  # one 0.3 s burst on the car side
+  assert all(d[1:4] == bytes.fromhex("b1906f") for d in sent[0])  # the stock shape, never the plain frame
+  assert {d[0] for d in sent[2]} == {0xF9, 0xF8} and len(sent[2]) == 4  # each car frame during the burst, relayed pressed
+  assert all(fwd_blocked[:CarControllerParams.C1_RESUME_HOLD_FRAMES])  # meanwhile the car's unpressed frames stay off the camera bus
+  assert not fwd_blocked[-1]  # and reach it again once the burst is over
+
+
+def cc_stock(parser):
+  return {k: int(v) for k, v in parser.vl['CCButtons'].items()}

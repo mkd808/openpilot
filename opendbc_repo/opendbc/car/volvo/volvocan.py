@@ -42,12 +42,13 @@ def create_c1_cancel(packer):
   return packer.make_can_msg("CCButtons", 0, {"ACCStopBtn": 1})
 
 
-def create_c1_resume(packer, stock: dict | None = None):
+def create_c1_resume(packer, stock: dict | None = None, bus: int = 0):
   """Resume button. With the stock frame's bytes 0-6 (carstate.c1_buttons_stock) it carries what a real press carries;
-  without them it falls back to the cancel frame's shape (all other bytes 0)."""
+  without them it falls back to the cancel frame's shape (all other bytes 0). On bus 2 it is the relay of one of the
+  car's frames to the camera."""
   values = {**stock} if stock else {}
   values["ACCResumeBtn"] = 1
-  return packer.make_can_msg("CCButtons", 0, values)
+  return packer.make_can_msg("CCButtons", bus, values)
 
 
 # V40 longitudinal: the camera's 0x160 (FSM2, accel request) and 0x280 (FSM4, mode and traction) carry no counter or

@@ -184,6 +184,48 @@ class TestVolvoC1V40(unittest.TestCase):
       sent += 1
     self.assertEqual(40, sent)
 
+  # ---- Resume relay to the camera (route 00000024: the camera never saw OP's Resume and dropped ACC) ----
+
+  def _relay(self, **over):
+    return tx('CCButtons', 2, {**STOCK_BTN, 'ACCResumeBtn': 1, **over})
+
+  def test_relay_needs_a_resume_the_car_side_accepted(self):
+    self._resume_ready()
+    self._stock_buttons()
+    self.assertFalse(self._relay())  # no Resume yet
+    self.assertTrue(self._stock_resume())
+    self.assertTrue(self._relay())
+    self.assertTrue(self._relay(byte0=0xF9))  # byte 0 is the CEM's own toggle
+    lib.set_timer(50001)
+    self.assertFalse(self._relay())  # the window closes with the burst
+
+  def test_relay_is_resume_with_the_stock_bytes_only(self):
+    self._resume_ready()
+    self._stock_buttons()
+    self.assertTrue(self._stock_resume())
+    for over in ({'ACCResumeBtn': 0}, {'ACCStopBtn': 1}, {'ACCSetBtn': 1}, {'byte1': 0xB2}, {'byte6': 0x11}):
+      self.assertFalse(self._relay(**over), over)
+    self.assertFalse(tx('CCButtons', 2, {'ACCStopBtn': 1}))
+    self.assertFalse(tx('CCButtons', 2, {'ACCResumeBtn': 1}))  # the plain shape stays on the car side
+
+  def test_a_rejected_resume_opens_no_relay(self):
+    self._resume_ready(hold=0)
+    self._stock_buttons()
+    self.assertFalse(self._stock_resume())
+    self.assertFalse(self._relay())
+    self.assertEqual(2, lib.safety_fwd_hook(0, 0x10))
+
+  def test_car_buttons_reach_the_camera_except_while_resume_is_relayed(self):
+    self._resume_ready()
+    self._stock_buttons()
+    self.assertEqual(2, lib.safety_fwd_hook(0, 0x10))
+    self.assertTrue(self._stock_resume())
+    self.assertEqual(-1, lib.safety_fwd_hook(0, 0x10))  # the camera gets OP's relayed copies instead
+    lib.set_timer(100000)
+    self.assertEqual(-1, lib.safety_fwd_hook(0, 0x10))
+    lib.set_timer(100001)
+    self.assertEqual(2, lib.safety_fwd_hook(0, 0x10))  # released: the camera sees the button let go
+
   def test_stock_bytes_do_not_open_up_cancel_or_other_buttons(self):
     self._resume_ready()
     self._stock_buttons()
