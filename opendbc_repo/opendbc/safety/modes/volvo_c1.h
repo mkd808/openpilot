@@ -158,8 +158,9 @@ static uint8_t volvo_c1_aol_permission(void) {
 #define VOLVO_C1_LONG_REQUEST_MAX 25    // +2.0 m/s^2
 // Brake test (param flag 32): OP may also send brake mode (traction 0) and both hydraulic flags, together and only with
 // a request at or below zero, down to VOLVO_C1_BRAKE_TEST_REQUEST_MIN, and still only while the camera isn't braking.
-// -16 counts (-1.28) is about -1.0 m/s^2 actual on the camera's own braking (0.084/count + 0.28, routes 12/13/16)
-#define VOLVO_C1_BRAKE_TEST_REQUEST_MIN (-16)
+// -16 counts (-1.28) is about -1.0 m/s^2 actual on the camera's own braking (0.084/count + 0.28, routes 12/13/16).
+// Step 2c stage 1 (v40op2c): -28 counts (-2.24), the brake table's -2.2 request for -2.0 actual, the deepest test.
+#define VOLVO_C1_BRAKE_TEST_REQUEST_MIN (-28)
 // OP's braking target (0x280 byte 5) is never below the current speed less this (the car code sends start speed - 15;
 // 2 km/h margin for speed jitter), so a bug can't send the camera's hard-stop target of 0-2
 #define VOLVO_C1_BRAKE_TARGET_MAX_DROP_KPH 17

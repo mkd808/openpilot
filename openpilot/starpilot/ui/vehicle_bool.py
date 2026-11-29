@@ -4,10 +4,18 @@ VEHICLE_BOOL_KEYS = frozenset(("AlphaLongitudinalEnabled", "SubaruAvhStartup", "
                               "GMPedalLongitudinal", "DisableOpenpilotLongitudinal", "LongPitch", "VoltSNG", "SNGHack", "GMAutoHold", "VoltOnePedalMode",
                               "TeslaCoopSteering", "TeslaAOLScreenTap", "TeslaAOLDisengageOnBrake",
                               "RemoteStartBootsComma", "HKGRemoteStartBootsComma", "IgnoreIgnitionLine", "TeslaWakeOnCAN",
-                              "VolvoC1ResumeAssist", "VolvoC1OpBraking"))
+                              "VolvoC1ResumeAssist", "VolvoC1BrakeTest", "VolvoC1OpBraking"))
 
 
 def confirmation_question(request):
+  if request.key == "VolvoC1BrakeTest":  # Off or a depth, not On/Off
+    if request.value not in ("Off", "-1.0", "-1.5", "-2.0"):
+      raise ValueError("Unsupported vehicle preference value")
+    if request.value != "Off":
+      return (f"Set the Volvo V40 brake test to {request.value} m/s^2? Flipping the LKA button with OP long active above " +
+              "30 km/h and no lead makes StarPilot brake at that depth for up to 4 s. Stock ACC may switch off until the " +
+              "next ignition cycle.")
+    return "Turn off the Volvo V40 brake test? The LKA button goes back to normal."
   if request.value not in ("On", "Off"):
     raise ValueError("Unsupported vehicle preference value")
   verb = "Enable" if request.value == "On" else "Disable"
