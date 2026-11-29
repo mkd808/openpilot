@@ -60,6 +60,11 @@ class CarControllerParams:
   # OP cancels stock ACC: the driver gets openpilot's disengage alert, the car coasts and the driver brakes. Until ACC
   # is off, OP's own frames keep going out, also at a standstill.
   C1_LONG_HANDOFF_SPEED = 14 * CV.KPH_TO_MS
+  # Only while moving: at a standstill the camera holds the car and OP's planner sits at its stopping accel (-2.0), so
+  # a lead pulling away (camera asking to go) looked like a stop to hand over (route 00000025 at 333.9 s).
+  C1_LONG_HANDOFF_MIN_SPEED = 2 * CV.KPH_TO_MS
+  # The handoff's cancels stop after this long if ACC is still on (route 00000025: 194 cancels over 19 s, all ignored)
+  C1_LONG_HANDOFF_MAX_FRAMES = 100
   # m/s^2: OP really wants to stop. -0.3 cancelled ACC on route 00000020 at 109.6 s: 6 km/h behind a lead pulling away,
   # the camera rightly asking to go, OP's planner still lagging at -0.46. Stopping for something the camera ignores
   # (a stopped car, a red light) needs -1.5 or more at that speed.

@@ -234,7 +234,7 @@ def test_handoff_cancels_acc_when_op_would_stop_against_the_camera():
 
 def test_handoff_keeps_op_frames_at_standstill():
   drive = Drive()
-  for _ in range(100):
+  for _ in range(50):  # within C1_LONG_HANDOFF_MAX_FRAMES
     drive.step(-1.0, v_ego=3.)
   out = drive.step(-1.0, standstill=True)
   assert (out[FSM2][7] & 0x7F) - 64 == -6 and out[FSM2][2] & 0x20 == 0  # still OP's coast, never the camera's +0.4
@@ -249,7 +249,22 @@ def test_handoff_ends_when_acc_is_off():
   assert not drive.cancels
 
 
+def test_handoff_gives_up_when_acc_stays_on():
+  # route 00000025: ACC ignored 194 cancels over 19 s. One second of cancels, then none until ACC is off
+  drive = Drive()
+  sent = 0
+  for _ in range(500):
+    drive.step(-1.0, v_ego=3.)
+    sent += len(drive.cancels)
+  assert sent == CarControllerParams.C1_LONG_HANDOFF_MAX_FRAMES // 10
+  drive.step(-1.0, long_active=False, enabled=False)
+  drive.step(-1.0, v_ego=3.)
+  assert drive.cancels  # a new engagement gets a new handoff
+
+
 @pytest.mark.parametrize("kwargs", [
+  dict(accel=-2.0, standstill=True),  # route 00000025 at 333.9 s: held by ACC, the lead pulls away, OP's planner still stopped
+  dict(accel=-2.0, v_ego=0.3),  # creeping
   dict(accel=-1.0, v_ego=5.),  # above 14 km/h
   dict(accel=-0.2, v_ego=3.),  # only gentle coasting
   dict(accel=-0.46, v_ego=1.7),  # route 00000020 at 109.6 s: the lead pulls away, OP's planner lags behind

@@ -30,6 +30,7 @@ class CarController(CarControllerBase):
     self.c1_long_was_active = False
     self.c1_handoff = False  # OP is cancelling stock ACC to hand a stop it can't finish to the driver
     self.c1_handoff_frame = None  # frame the handoff's first cancel went out
+    self.c1_handoff_gave_up = False  # ACC stayed on through C1_LONG_HANDOFF_MAX_FRAMES of cancels: none until ACC is off
     # OP's own braking: the panda allows it only with the C1_BRAKE_TEST safety flag
     self.c1_bt_capable = any(cfg.safetyParam & VolvoSafetyFlags.C1_BRAKE_TEST for cfg in CP.safetyConfigs)
     self.c1_bt_relay_until = -1  # last frame to relay 0x1B0 and FSM0
@@ -161,10 +162,13 @@ class CarController(CarControllerBase):
 
     # Stop handoff (see C1_LONG_HANDOFF_SPEED): latched until ACC is off
     if not CC.enabled:
-      self.c1_handoff = False
-    elif (CC.longActive and CS.out.vEgo < CCP.C1_LONG_HANDOFF_SPEED and CC.actuators.accel < CCP.C1_LONG_HANDOFF_ACCEL and
-          not cam_brakes and self.c1_cam_accel > 0.):
+      self.c1_handoff = self.c1_handoff_gave_up = False
+    elif (CC.longActive and not CS.out.standstill and CCP.C1_LONG_HANDOFF_MIN_SPEED <= CS.out.vEgo < CCP.C1_LONG_HANDOFF_SPEED and
+          CC.actuators.accel < CCP.C1_LONG_HANDOFF_ACCEL and not cam_brakes and self.c1_cam_accel > 0. and not self.c1_handoff_gave_up):
       self.c1_handoff = True
+    if self.c1_handoff and self.c1_handoff_frame is not None and self.frame - self.c1_handoff_frame >= CCP.C1_LONG_HANDOFF_MAX_FRAMES:
+      carlog.warning("volvo_c1_handoff gave up: stock ACC still on after the cancels")
+      self.c1_handoff, self.c1_handoff_gave_up = False, True
     cam_owns = cam_brakes or (CS.out.standstill and not self.c1_handoff)
     op_brake_ok = self._c1_op_brake_allowed(CC, CS, cam_brakes)
     if op_brake_ok and CC.actuators.accel < CCP.C1_OP_BRAKE_ENTER and not self.c1_ob_active:
