@@ -31,6 +31,8 @@ class CarController(CarControllerBase):
     self.c1_handoff = False  # OP is cancelling stock ACC to hand a stop it can't finish to the driver
     self.c1_handoff_frame = None  # frame the handoff's first cancel went out
     self.c1_handoff_gave_up = False  # ACC stayed on through C1_LONG_HANDOFF_MAX_FRAMES of cancels: none until ACC is off
+    self.c1_handoff_wish_frames = 0  # frames in a row the handoff's conditions have held
+    self.c1_cam_brake_frame = None  # last frame the camera braked
     # OP's own braking and the brake test: the panda allows them only with the C1_BRAKE_TEST safety flag
     self.c1_bt_capable = any(cfg.safetyParam & VolvoSafetyFlags.C1_BRAKE_TEST for cfg in CP.safetyConfigs)
     self.c1_bt_armed = False  # the flag file is on the device
@@ -246,11 +248,20 @@ class CarController(CarControllerBase):
     cam_hydraulic = any(f["ACC_BrakeRequest"] or f["ACC_BrakeRequest_B"] for f in request_frames)
     cam_brakes = cam_hydraulic or self.c1_cam_accel < CCP.C1_LONG_ACCEL_MIN
 
-    # Stop handoff (see C1_LONG_HANDOFF_SPEED): latched until ACC is off
+    # Stop handoff (see C1_LONG_HANDOFF_SPEED): latched until ACC is off, once OP's stop wish has lasted
+    # C1_LONG_HANDOFF_PERSIST_FRAMES and the camera hasn't braked for C1_LONG_HANDOFF_CAM_GRACE_FRAMES
+    if cam_brakes:
+      self.c1_cam_brake_frame = self.frame
+    cam_grace = self.c1_cam_brake_frame is not None and self.frame - self.c1_cam_brake_frame < CCP.C1_LONG_HANDOFF_CAM_GRACE_FRAMES
+    wish = (CC.enabled and CC.longActive and not CS.out.standstill and
+            CCP.C1_LONG_HANDOFF_MIN_SPEED <= CS.out.vEgo < CCP.C1_LONG_HANDOFF_SPEED and
+            CC.actuators.accel < CCP.C1_LONG_HANDOFF_ACCEL and not cam_brakes and not cam_grace and self.c1_cam_accel > 0.)
+    self.c1_handoff_wish_frames = self.c1_handoff_wish_frames + 1 if wish else 0
     if not CC.enabled:
       self.c1_handoff = self.c1_handoff_gave_up = False
-    elif (CC.longActive and not CS.out.standstill and CCP.C1_LONG_HANDOFF_MIN_SPEED <= CS.out.vEgo < CCP.C1_LONG_HANDOFF_SPEED and
-          CC.actuators.accel < CCP.C1_LONG_HANDOFF_ACCEL and not cam_brakes and self.c1_cam_accel > 0. and not self.c1_handoff_gave_up):
+    elif self.c1_handoff_wish_frames >= CCP.C1_LONG_HANDOFF_PERSIST_FRAMES and not self.c1_handoff_gave_up:
+      if not self.c1_handoff:
+        carlog.warning(f"volvo_c1_handoff at {CS.out.vEgo * 3.6:.1f} km/h, OP {CC.actuators.accel:+.2f}, camera {self.c1_cam_accel:+.2f}")
       self.c1_handoff = True
     if self.c1_handoff and self.c1_handoff_frame is not None and self.frame - self.c1_handoff_frame >= CCP.C1_LONG_HANDOFF_MAX_FRAMES:
       carlog.warning("volvo_c1_handoff gave up: stock ACC still on after the cancels")

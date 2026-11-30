@@ -65,6 +65,13 @@ class CarControllerParams:
   C1_LONG_HANDOFF_MIN_SPEED = 2 * CV.KPH_TO_MS
   # The handoff's cancels stop after this long if ACC is still on (route 00000025: 194 cancels over 19 s, all ignored)
   C1_LONG_HANDOFF_MAX_FRAMES = 100
+  # Route 00000027 at 33.97 s: right after the camera's hard braking OP's controller output, still catching up, crossed
+  # C1_LONG_HANDOFF_ACCEL for a moment (its plan wanted -0.08) as the lead pulled away, and the handoff cancelled ACC.
+  # The handoff now needs the stop wish to last C1_LONG_HANDOFF_PERSIST_FRAMES, and none within
+  # C1_LONG_HANDOFF_CAM_GRACE_FRAMES of the camera's own braking. A real stop (a stopped car, a red light, step 5's
+  # stops) keeps OP's wish there for seconds, so it still hands over, 0.5 s later.
+  C1_LONG_HANDOFF_PERSIST_FRAMES = 50
+  C1_LONG_HANDOFF_CAM_GRACE_FRAMES = 100
   # m/s^2: OP really wants to stop. -0.3 cancelled ACC on route 00000020 at 109.6 s: 6 km/h behind a lead pulling away,
   # the camera rightly asking to go, OP's planner still lagging at -0.46. Stopping for something the camera ignores
   # (a stopped car, a red light) needs -1.5 or more at that speed.

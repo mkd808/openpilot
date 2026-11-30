@@ -223,6 +223,9 @@ def test_controller_hands_standstill_to_camera():
 def test_handoff_cancels_acc_when_op_would_stop_against_the_camera():
   # slow, OP braking, the camera asking to accelerate (+0.4): OP cancels stock ACC and keeps its own frames
   drive = Drive()
+  for _ in range(CarControllerParams.C1_LONG_HANDOFF_PERSIST_FRAMES - 1):
+    drive.step(-1.0, v_ego=3.)
+    assert not drive.cancels  # the stop wish has to last 0.5 s
   drive.step(-1.0, v_ego=3.)
   assert drive.cancels and drive.cancels[0][1][7] == 0x10 and drive.cancels[0][2] == 0
   sent = 0
@@ -235,7 +238,7 @@ def test_handoff_cancels_acc_when_op_would_stop_against_the_camera():
 
 def test_handoff_keeps_op_frames_at_standstill():
   drive = Drive()
-  for _ in range(50):  # within C1_LONG_HANDOFF_MAX_FRAMES
+  for _ in range(70):  # latched after 0.5 s, still within C1_LONG_HANDOFF_MAX_FRAMES of cancels
     drive.step(-1.0, v_ego=3.)
   out = drive.step(-1.0, standstill=True)
   assert (out[FSM2][7] & 0x7F) - 64 == -6 and out[FSM2][2] & 0x20 == 0  # still OP's coast, never the camera's +0.4
@@ -279,7 +282,8 @@ def test_handoff_gives_up_when_acc_stays_on():
     sent += len(drive.cancels)
   assert sent == CarControllerParams.C1_LONG_HANDOFF_MAX_FRAMES // 10
   drive.step(-1.0, long_active=False, enabled=False)
-  drive.step(-1.0, v_ego=3.)
+  for _ in range(CarControllerParams.C1_LONG_HANDOFF_PERSIST_FRAMES):
+    drive.step(-1.0, v_ego=3.)
   assert drive.cancels  # a new engagement gets a new handoff
 
 
@@ -295,9 +299,38 @@ def test_handoff_gives_up_when_acc_stays_on():
 ])
 def test_no_handoff(kwargs):
   drive = Drive()
-  for _ in range(20):
+  for _ in range(150):
     drive.step(**kwargs)
     assert not drive.cancels
+
+
+def test_no_handoff_on_a_brief_stop_wish():
+  drive = Drive()
+  for _ in range(3):
+    for _ in range(CarControllerParams.C1_LONG_HANDOFF_PERSIST_FRAMES - 10):
+      drive.step(-1.0, v_ego=3.)
+    for _ in range(5):
+      drive.step(-0.5, v_ego=3.)  # the wish lapses: the count starts again
+      assert not drive.cancels
+  assert not drive.cc.c1_handoff
+
+
+def test_no_handoff_right_after_the_camera_braked():
+  # route 00000027 at 33.97 s: the camera braked hard for the lead, let go as it pulled away (asking to go again),
+  # and OP's output, still catching up, stayed below -0.8 a little longer. Within 1 s of the camera's braking: no
+  # handoff, however long OP's wish lasts; after that a real stop wish still hands over.
+  drive = Drive()
+  for _ in range(100):
+    drive.step(-2.0, request=FSM2_BRAKE, mode=FSM4_BRAKE[0], v_ego=3.)
+  sent = 0
+  for _ in range(CarControllerParams.C1_LONG_HANDOFF_CAM_GRACE_FRAMES - 1):
+    drive.step(-1.0, v_ego=3.)
+    sent += len(drive.cancels)
+  assert sent == 0
+  for _ in range(CarControllerParams.C1_LONG_HANDOFF_PERSIST_FRAMES + 5):
+    drive.step(-1.0, v_ego=3.)
+    sent += len(drive.cancels)
+  assert sent > 0
 
 
 def test_controller_jerk_limited():
