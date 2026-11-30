@@ -27,6 +27,7 @@ from openpilot.selfdrive.controls.lib.lateral_controller_factory import create_l
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
 from openpilot.selfdrive.controls.lib.volvo_resume_shadow import ResumeAssistFlag, VolvoResumeShadow
 from openpilot.selfdrive.controls.lib.volvo_stop_shadow import VolvoStopShadow
+from openpilot.selfdrive.controls.lib import volvo_stop_braking
 from openpilot.selfdrive.modeld.constants import LAT_SMOOTH_SECONDS, ModelConstants
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 from openpilot.starpilot.car.hyundai.lateral_fault import LateralFaultLatch
@@ -96,6 +97,7 @@ class Controls:
     # Volvo V40 stop-and-go Resume (see volvo_resume_shadow.py). The radar lead is optional: the shadow only logs
     # and requests a Resume when it is there.
     volvo_v40 = self.CP.carFingerprint == VOLVO_CAR.VOLVO_V40 and self.CP.pcmCruise
+    self.volvo_v40 = volvo_v40
     self.volvo_resume_shadow = VolvoResumeShadow() if volvo_v40 else None
     self.volvo_resume_assist_flag = ResumeAssistFlag()
     # Step 5 shadow (see volvo_stop_shadow.py): where the model would stop for a light or a sign, logged only
@@ -120,7 +122,7 @@ class Controls:
     optional = list(
       dict.fromkeys(
         self.longitudinal_inputs.optional_services + ['starpilotCarState', 'deviceState', 'autoSteeringLearning', 'starpilotSteeringTracking', 'pandaStates'] +
-        (['radarState'] if volvo_v40 else [])
+        (['radarState', 'slcState', 'starpilotLongitudinalPlan'] if volvo_v40 else [])
       )
     )
     if optional:
@@ -801,6 +803,8 @@ class Controls:
     hudControl.leadVisible = self.longitudinal_inputs.lead_visible(hudControl.leadVisible)
     hudControl.leadDistanceBars = self.sm['selfdriveState'].personality.raw + 1
     hudControl.leadBraking = self.sm['longitudinalPlan'].longitudinalPlanSource in LEAD_PLAN_SOURCES
+    if getattr(self, 'volvo_v40', False):
+      hudControl.stopBraking = volvo_stop_braking.from_sm(self.sm, time.monotonic_ns())
     hudControl.visualAlert = self.sm['selfdriveState'].alertHudVisual
 
     hudControl.rightLaneVisible = True

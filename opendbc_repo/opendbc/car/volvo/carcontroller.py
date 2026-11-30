@@ -47,6 +47,7 @@ class CarController(CarControllerBase):
     self.c1_bt_pressure_logged = False
     # step 2b: OP's planner braking (C1_OP_BRAKE_FLAG), same panda permission as the brake test
     self.c1_ob_armed = False  # the flag file is on the device
+    self.c1_osb_armed = False  # step 5 phase B: OP Braking for stops (its own flag file)
     self.c1_ob_check_frame = None
     self.c1_ob_active = False  # OP's planner brakes, or ramps back out of it
     self.c1_ob_release = False  # overshoot: flags dropped until the car is back near the target
@@ -210,10 +211,14 @@ class CarController(CarControllerBase):
       return False
     if self.c1_ob_check_frame is None or self.frame - self.c1_ob_check_frame >= CCP.C1_BRAKE_TEST_FLAG_CHECK_FRAMES:
       self.c1_ob_armed = os.path.exists(CCP.C1_OP_BRAKE_FLAG)
+      self.c1_osb_armed = os.path.exists(CCP.C1_OP_STOP_BRAKE_FLAG)
       self.c1_ob_check_frame = self.frame
-    return bool(self.c1_ob_armed and CC.longActive and CC.hudControl.leadVisible and CC.hudControl.leadBraking and
-                CS.out.vEgo >= CCP.C1_OP_BRAKE_MIN_SPEED and
-                not CS.out.gasPressed and not CS.out.brakePressed and not cam_brakes)
+    if not (CC.longActive and not CS.out.gasPressed and not CS.out.brakePressed and not cam_brakes):
+      return False
+    lead = (self.c1_ob_armed and CC.hudControl.leadVisible and CC.hudControl.leadBraking and
+            CS.out.vEgo >= CCP.C1_OP_BRAKE_MIN_SPEED)
+    stop = self.c1_osb_armed and CC.hudControl.stopBraking and CS.out.vEgo >= CCP.C1_OP_STOP_BRAKE_MIN_SPEED
+    return bool(lead or stop)
 
   def _c1_longitudinal(self, CC, CS):
     """V40 OP long: drive and coast, stock ACC engaged and keeping all braking (see C1_LONG_ACCEL_MIN).
@@ -255,7 +260,8 @@ class CarController(CarControllerBase):
     op_brake_ok = not brake_test and self._c1_op_brake_allowed(CC, CS, cam_brakes)
     if op_brake_ok and CC.actuators.accel < CCP.C1_OP_BRAKE_ENTER and not self.c1_ob_active:
       self.c1_ob_active, self.c1_ob_release = True, False
-      carlog.warning(f"volvo_c1_op_brake start at {CS.out.vEgo * 3.6:.1f} km/h, planner {CC.actuators.accel:+.2f}")
+      reason = "stop" if CC.hudControl.stopBraking and not CC.hudControl.leadBraking else "lead"
+      carlog.warning(f"volvo_c1_op_brake start at {CS.out.vEgo * 3.6:.1f} km/h, planner {CC.actuators.accel:+.2f}, {reason}")
     if brake_test or not CC.longActive:
       self.c1_ob_active = False
 

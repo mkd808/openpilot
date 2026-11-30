@@ -4,7 +4,7 @@ VEHICLE_BOOL_KEYS = frozenset(("AlphaLongitudinalEnabled", "SubaruAvhStartup", "
                               "GMPedalLongitudinal", "DisableOpenpilotLongitudinal", "LongPitch", "VoltSNG", "SNGHack", "GMAutoHold", "VoltOnePedalMode",
                               "TeslaCoopSteering", "TeslaAOLScreenTap", "TeslaAOLDisengageOnBrake",
                               "RemoteStartBootsComma", "HKGRemoteStartBootsComma", "IgnoreIgnitionLine", "TeslaWakeOnCAN",
-                              "VolvoC1ResumeAssist", "VolvoC1BrakeTest", "VolvoC1OpBraking"))
+                              "VolvoC1ResumeAssist", "VolvoC1BrakeTest", "VolvoC1OpBraking", "VolvoC1OpStopBraking"))
 
 
 def confirmation_question(request):
@@ -61,6 +61,11 @@ def confirmation_question(request):
     if request.value == "On":
       return "Turn on Volvo V40 Resume Assist? StarPilot will press Resume for stock ACC when the lead pulls away from a standstill."
     return "Turn off Volvo V40 Resume Assist? You will press Resume yourself after a stock ACC stop."
+  if request.key == "VolvoC1OpStopBraking":
+    if request.value == "On":
+      return ("Turn on Volvo V40 OP braking for stops (test)? When StarPilot slows for a stop sign or a red light it " +
+              "may brake itself above 15 km/h, then cancels stock ACC with an alert so you finish the stop.")
+    return "Turn off Volvo V40 OP braking for stops? StarPilot only coasts toward stops again."
   if request.key == "VolvoC1OpBraking":
     if request.value == "On":
       return ("Turn on Volvo V40 OP braking (alpha)? Behind a lead above 20 km/h StarPilot may brake itself down to about -1.5 m/s^2; " +

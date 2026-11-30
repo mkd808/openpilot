@@ -140,7 +140,7 @@ class Drive:
     lib.set_controls_allowed(True)
 
   def step(self, accel, request=FSM2_DRIVE, mode=FSM4_DRIVE_FRAME, long_active=True, enabled=True, standstill=False, v_ego=20.,
-           lka=False, lead=False, gas=False, brake_msg=None, fsm0=None, a_ego=0., lead_braking=None):
+           lka=False, lead=False, gas=False, brake_msg=None, fsm0=None, a_ego=0., lead_braking=None, stop_braking=False):
     for addr, dat in ((FSM2, request), (FSM4, mode)):
       lib.safety_rx_hook(packet((addr, dat, 2)))
     if brake_msg is not None:
@@ -158,6 +158,7 @@ class Drive:
     cc.actuators.accel = accel
     cc.hudControl.leadVisible = lead
     cc.hudControl.leadBraking = lead if lead_braking is None else lead_braking
+    cc.hudControl.stopBraking = stop_braking
     _, sends = self.cc.update(cc.as_reader(), cs, 0)
     long_sends = [(a, d, b) for a, d, b in sends if a in (FSM2, FSM4)]
     for msg in long_sends:
@@ -755,3 +756,58 @@ def test_resume_reaches_the_car_and_the_camera():
 
 def cc_stock(parser):
   return {k: int(v) for k, v in parser.vl['CCButtons'].items()}
+
+
+# Step 5 phase B: OP Braking for stops (its own flag file), while controlsd says the plan slows for a stop
+@pytest.fixture
+def stop_flag(monkeypatch):
+  import opendbc.car.volvo.carcontroller as carcontroller
+  monkeypatch.setattr(carcontroller.os.path, "exists", lambda path: path == CarControllerParams.C1_OP_STOP_BRAKE_FLAG)
+
+
+def stop_brake(drive, frames, accel=-1.5, **kwargs):
+  out = None
+  for _ in range(frames):
+    out = drive.step(accel, **{"v_ego": 10., "lead": False, "stop_braking": True, **kwargs})
+  return out
+
+
+def test_stop_braking_without_a_lead(stop_flag):
+  # a stop sign ahead, no lead: OP brakes like for a lead, to the same -1.5 cap
+  drive = Drive(param=50)
+  out = stop_brake(drive, 300, accel=-3.0)
+  assert drive.cc.c1_ob_active and braking(out) and (out[FSM2][7] & 0x7F) - 64 == -22
+
+
+@pytest.mark.parametrize("kwargs", [
+  dict(stop_braking=False),  # the plan slows for something else (a speed limit, a curve, the set speed)
+  dict(v_ego=4.),  # below 15 km/h the stop is the driver's
+  dict(gas=True),
+])
+def test_no_stop_braking(stop_flag, kwargs):
+  drive = Drive(param=50)
+  out = stop_brake(drive, 200, **kwargs)
+  assert not drive.cc.c1_ob_active and not braking(out)
+
+
+def test_stop_braking_needs_its_own_toggle(op_flag):
+  # OP Braking (behind a lead) alone doesn't brake for stops
+  drive = Drive(param=50)
+  out = stop_brake(drive, 200)
+  assert not drive.cc.c1_ob_active and not braking(out)
+
+
+def test_stop_braking_ramps_out_when_the_stop_goes(stop_flag):
+  drive = Drive(param=50)
+  stop_brake(drive, 200)
+  stop_brake(drive, 90, stop_braking=False)
+  out = stop_brake(drive, 1, stop_braking=False)
+  assert not drive.cc.c1_ob_active and not braking(out)
+
+
+def test_stop_braking_ends_at_15_kmh(stop_flag):
+  drive = Drive(param=50)
+  stop_brake(drive, 200)
+  stop_brake(drive, 90, v_ego=4.)  # below 15 km/h: not allowed any more, ramps back to coasting
+  out = stop_brake(drive, 1, v_ego=4.)
+  assert not drive.cc.c1_ob_active and not braking(out)

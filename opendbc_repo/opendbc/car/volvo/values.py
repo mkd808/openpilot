@@ -133,6 +133,12 @@ class CarControllerParams:
   C1_OP_BRAKE_ENTER = -0.55  # m/s^2: the planner wants more than coasting gives
   C1_OP_BRAKE_EXIT = -0.4  # m/s^2: the planner is back to coasting
   C1_OP_BRAKE_MIN_SPEED = 20 * CV.KPH_TO_MS
+  # Step 5 phase B (test): with its own flag file ("OP Braking for stops") OP's planner may also brake, the same way
+  # and to the same cap, while controlsd says the plan slows for a stop (hudControl.stopBraking: conditional mode's
+  # cem_stop or a Force Stop episode), down to C1_OP_STOP_BRAKE_MIN_SPEED. Below it the stop is the driver's: the
+  # stop handoff (C1_LONG_HANDOFF_SPEED) cancels stock ACC with openpilot's alert if OP still wants to stop.
+  C1_OP_STOP_BRAKE_FLAG = "/data/volvo_c1_op_stop_braking"
+  C1_OP_STOP_BRAKE_MIN_SPEED = 15 * CV.KPH_TO_MS
   C1_BRAKE_TEST_EASE = 0.5  # m/s^2
   C1_BRAKE_TEST_PRESSURE_SEEN = 10  # 0x1B0 BrakePress0 counts: pressure has started building
   # Test 5: while the camera brakes, 0x280 byte 5 (SpeedTarget) is the speed it brakes towards (about the lead's speed,
