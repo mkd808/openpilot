@@ -28,7 +28,7 @@ from openpilot.starpilot.gps.source import observation as gps_observation
 from openpilot.selfdrive.car.car_events import CarEvents
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 from openpilot.selfdrive.selfdrived.events import Events, ET, Alert, Priority as AlertPriority
-from openpilot.selfdrive.selfdrived.volvo_brake_gap import BrakeGapWarning
+from openpilot.selfdrive.selfdrived.volvo_brake_gap import BrakeGapWarning, StopHandoffAlert
 from openpilot.starpilot.longitudinal.force_stop_alert import HoldAlertState, EVENT_TYPE as FORCE_STOP_HOLD
 from openpilot.selfdrive.selfdrived.helpers import (ExcessiveActuationCheck, jetlink_in_control, jetlink_lost_alert, throttled_param,
                                                     update_big_model_status, update_jetlink_swaps)
@@ -108,6 +108,7 @@ class SelfdriveD:
     # V40 OP long can only coast and the stock ACC camera ignores stationary cars: warn when OP needs braking nobody gives
     volvo_v40_long = self.CP.carFingerprint == VOLVO_CAR.VOLVO_V40 and self.CP.openpilotLongitudinalControl
     self.volvo_brake_gap = BrakeGapWarning() if volvo_v40_long else None
+    self.volvo_stop_handoff = StopHandoffAlert() if volvo_v40_long else None
     from opendbc.car.volvo.values import CarControllerParams as VolvoCCP
     from openpilot.selfdrive.controls.lib.volvo_resume_shadow import ResumeAssistFlag
     self.volvo_op_braking_flag = ResumeAssistFlag(VolvoCCP.C1_OP_BRAKE_FLAG)  # step 2b's flag file, checked once a second
@@ -733,6 +734,10 @@ class SelfdriveD:
                                                  self.sm['carOutput'].actuatorsOutput.accel,
                                                  lead.present, lead.dRel, lead.vRel,
                                                  op_braking=self.volvo_op_braking_flag.enabled(time.monotonic()))
+    if self.volvo_stop_handoff is not None:
+      cc = self.sm['carControl']
+      planner_fcw |= self.volvo_stop_handoff.update(time.monotonic(), cc.longActive, CS.vEgo, cc.actuators.accel,
+                                                    cc.hudControl.stopBraking)
     if (planner_fcw or model_fcw) and not self.CP.notCar:
       self.events.add(EventName.fcw)
 

@@ -226,13 +226,35 @@ class TestVolvoC1V40(unittest.TestCase):
     lib.set_timer(100001)
     self.assertEqual(2, lib.safety_fwd_hook(0, 0x10))  # released: the camera sees the button let go
 
-  def test_stock_bytes_do_not_open_up_cancel_or_other_buttons(self):
+  def test_stock_bytes_open_up_cancel_only(self):
+    # route 0000002e: the car ignored the all-zero Cancel; a Cancel with the stock bytes, like a real press, is allowed
     self._resume_ready()
     self._stock_buttons()
-    for btn in ("ACCStopBtn", "ACCOnOffBtn", "ACCSetBtn"):
+    self.assertTrue(tx('CCButtons', 0, {**STOCK_BTN, 'ACCStopBtn': 1}))
+    self.assertFalse(tx('CCButtons', 0, {**STOCK_BTN, 'ACCStopBtn': 1, 'byte1': 0xB2}))  # not the stock frame
+    for btn in ("ACCOnOffBtn", "ACCSetBtn"):
       self.assertFalse(tx('CCButtons', 0, {**STOCK_BTN, btn: 1}), btn)
     self.assertFalse(self._stock_resume(ACCStopBtn=1))
     self.assertFalse(tx('CCButtons', 0, STOCK_BTN))
+
+  def test_stock_cancel_needs_no_resume_conditions(self):
+    for kwargs in (dict(hold=0), dict(kph=36, hold=0), dict(acc_active=False), dict(controls=False)):
+      self.setUp()
+      self._resume_ready(**kwargs)
+      self._stock_buttons()
+      self.assertTrue(tx('CCButtons', 0, {**STOCK_BTN, 'ACCStopBtn': 1}), kwargs)
+
+  def test_cancel_relay_to_the_camera(self):
+    self._resume_ready(kph=10, hold=0)
+    self._stock_buttons()
+    self.assertFalse(tx('CCButtons', 2, {**STOCK_BTN, 'ACCStopBtn': 1}))  # no Cancel on the car side yet
+    self.assertTrue(tx('CCButtons', 0, {**STOCK_BTN, 'ACCStopBtn': 1}))
+    self.assertTrue(tx('CCButtons', 2, {**STOCK_BTN, 'ACCStopBtn': 1}))
+    self.assertFalse(tx('CCButtons', 2, {**STOCK_BTN, 'ACCResumeBtn': 1}))  # only the button that was pressed
+    self.assertEqual(-1, lib.safety_fwd_hook(0, 0x10))
+    lib.set_timer(100001)
+    self.assertEqual(2, lib.safety_fwd_hook(0, 0x10))
+    self.assertFalse(tx('CCButtons', 2, {**STOCK_BTN, 'ACCStopBtn': 1}))
 
 
 class TestVolvoC1V40Aol(unittest.TestCase):

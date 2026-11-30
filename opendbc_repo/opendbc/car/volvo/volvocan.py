@@ -38,8 +38,12 @@ def create_c1_steering_control(packer, apply_angle: float, lat_active: bool):
   return packer.make_can_msg("FSM1", 0, values)
 
 
-def create_c1_cancel(packer):
-  return packer.make_can_msg("CCButtons", 0, {"ACCStopBtn": 1})
+def create_c1_cancel(packer, stock: dict | None = None, bus: int = 0):
+  """ACC Cancel. With the stock frame's bytes (carstate.c1_buttons_stock) it carries what a real press carries (route
+  0000002e: the car ignored the all-zero frame); on bus 2 it is the relay of one of the car's frames to the camera."""
+  values = {**stock} if stock else {}
+  values["ACCStopBtn"] = 1
+  return packer.make_can_msg("CCButtons", bus, values)
 
 
 def create_c1_resume(packer, stock: dict | None = None, bus: int = 0):

@@ -99,7 +99,7 @@ class CarController(CarControllerBase):
       self.apply_angle_last = apply_angle
 
     if CC.cruiseControl.cancel and self.frame % 10 == 0:
-      can_sends.append(create_c1_cancel(self.packer))
+      self._c1_cancel(CS, can_sends)
 
     self._c1_resume_buttons(CC, CS, can_sends)
     if self.CP.openpilotLongitudinalControl:
@@ -111,6 +111,17 @@ class CarController(CarControllerBase):
       new_actuators.accel = self.c1_accel
     self.frame += 1
     return new_actuators, can_sends
+
+  def _c1_cancel(self, CS, can_sends):
+    """Cancel like a real press: the stock frame's bytes on the car side, and the car's frames relayed pressed to the
+    camera (volvo_c1.h holds back their forwarding meanwhile), as for Resume."""
+    stock = getattr(CS, "c1_buttons_stock", None)
+    # an all-zero stock frame means the car's CCButtons haven't been seen yet: the plain Cancel only
+    stock = stock if stock is not None and any(v for k, v in stock.items() if k.startswith("byte")) else None
+    can_sends.append(create_c1_cancel(self.packer, stock))
+    if stock is not None:
+      for frame in getattr(CS, "c1_button_frames", []):
+        can_sends.append(create_c1_cancel(self.packer, frame, bus=2))
 
   def _c1_resume_buttons(self, CC, CS, can_sends):
     """Stop and go: one Resume burst per hold when controlsd asks for it (flag on, lead gone, stock ACC still holding).
@@ -367,10 +378,11 @@ class CarController(CarControllerBase):
         sends.append(create_c1_brake_relay(self.packer, frame))
       for frame in getattr(CS, "c1_fsm0_frames", []):
         sends.append(create_c1_fsm0_relay(self.packer, frame, self.c1_bt_flags))
-    if self.c1_handoff and (self.c1_handoff_frame is None or (self.frame - self.c1_handoff_frame) % 10 == 0):
+    if self.c1_handoff:
+      # every cycle while latched (at most C1_LONG_HANDOFF_MAX_FRAMES), so the camera's relay stays within its window
       if self.c1_handoff_frame is None:
         self.c1_handoff_frame = self.frame
-      sends.append(create_c1_cancel(self.packer))
+      self._c1_cancel(CS, sends)
     if not self.c1_handoff:
       self.c1_handoff_frame = None
     return sends

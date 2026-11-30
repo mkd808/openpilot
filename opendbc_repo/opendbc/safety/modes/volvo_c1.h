@@ -292,7 +292,7 @@ static bool volvo_c1_recent(bool seen, uint32_t ts, uint32_t max_us) {
   return seen && (safety_get_ts_elapsed(microsecond_timer_get(), ts) <= max_us);
 }
 
-// Resume relay to the camera. OP's Resume goes out on the car side (bus 0) only, and the car's own CCButtons keep
+// Resume (and Cancel) relay to the camera. OP's Resume goes out on the car side (bus 0) only, and the car's own CCButtons keep
 // reaching the camera unpressed: on route 00000024 the hold released, the car pulled away and the camera dropped
 // ACC 1.4 s later (FSM0 byte 3 = 0x10), while a driver's Resume, which the camera sees pressed, never did. While OP
 // sends Resume, the car's CCButtons aren't forwarded to the camera, and OP may relay them with the Resume bit set:
@@ -301,8 +301,9 @@ static bool volvo_c1_recent(bool seen, uint32_t ts, uint32_t max_us) {
 // the button released (the CEM sends 0x10 in pairs about every 80 ms).
 #define VOLVO_C1_BUTTON_RELAY_WINDOW_US 50000U
 #define VOLVO_C1_BUTTON_RELAY_HOLD_US 100000U
-static bool volvo_c1_resume_sent = false;
+static bool volvo_c1_resume_sent = false;  // a Resume or a Cancel press the car side accepted (relayed to the camera)
 static uint32_t volvo_c1_resume_ts = 0U;
+static uint8_t volvo_c1_relay_button = 0U;  // its byte 7: 0x20 Resume, 0x10 Cancel
 
 // Fail safe: the camera's 0x160/0x280 are held back only while OP actually sends its own. Route 00000026: card crashed
 // at the engage, OP sent nothing, the panda kept blocking the camera's frames because OP *could* send, and the camera
@@ -548,7 +549,8 @@ static bool volvo_c1_tx_hook(const CANPacket_t *msg) {
   // Only ACC cancel (byte 7 = 0x10) and, at a held standstill, Resume (byte 7 = 0x20) may be synthesized.
   // Other bytes: all zero, or, for Resume only, the stock frame's own bytes 1-6 (what a real press carries).
   if ((msg->addr == VOLVO_C1_BUTTONS) && (msg->bus == VOLVO_PARTY_BUS)) {
-    tx &= (msg->data[7] == 0x20U) && volvo_c1_buttons_match_stock(msg) &&
+    // the camera's copy of the press the car side just got: the same button, the stock bytes
+    tx &= (msg->data[7] == volvo_c1_relay_button) && volvo_c1_buttons_match_stock(msg) &&
           volvo_c1_recent(volvo_c1_resume_sent, volvo_c1_resume_ts, VOLVO_C1_BUTTON_RELAY_WINDOW_US);
   } else if (msg->addr == VOLVO_C1_BUTTONS) {
     bool zero_shape = msg->data[6] == 0U;
@@ -560,10 +562,14 @@ static bool volvo_c1_tx_hook(const CANPacket_t *msg) {
     if (tx && (msg->data[7] == 0x20U)) {
       resume_ok = (zero_shape || volvo_c1_buttons_match_stock(msg)) && volvo_c1_resume_allowed();
     }
-    tx &= (zero_shape && cancel_or_none) || resume_ok;
-    if (tx && resume_ok) {
+    // Cancel may also carry the stock bytes, like a real press (route 0000002e: the car ignored the all-zero Cancel at
+    // 10.5 km/h). Cancelling only ever hands ACC back to the driver.
+    const bool stock_cancel = (msg->data[7] == 0x10U) && volvo_c1_buttons_match_stock(msg);
+    tx &= (zero_shape && cancel_or_none) || resume_ok || stock_cancel;
+    if (tx && (resume_ok || (msg->data[7] == 0x10U))) {
       volvo_c1_resume_sent = true;
       volvo_c1_resume_ts = microsecond_timer_get();
+      volvo_c1_relay_button = msg->data[7];
     }
   }
 
@@ -636,6 +642,7 @@ static safety_config volvo_c1_init(uint16_t param) {
   volvo_c1_resume_budget = VOLVO_C1_RESUME_MAX_FRAMES;
   volvo_c1_buttons_stock_valid = false;
   volvo_c1_resume_sent = false;
+  volvo_c1_relay_button = 0U;
   volvo_c1_op_request_sent = false;
   volvo_c1_op_mode_sent = false;
   volvo_c1_aol_reset();

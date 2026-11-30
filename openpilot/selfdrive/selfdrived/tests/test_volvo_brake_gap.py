@@ -1,6 +1,6 @@
 import pytest
 
-from openpilot.selfdrive.selfdrived.volvo_brake_gap import BrakeGapWarning, HOLD_S, stopping_decel
+from openpilot.selfdrive.selfdrived.volvo_brake_gap import BrakeGapWarning, HOLD_S, STOP_HANDOFF_HOLD_S, StopHandoffAlert, stopping_decel
 
 DT = 0.01
 # route 00000016 at 126 s: 40 km/h, OP wants -0.94 but only its -0.48 coast goes out, stopped car 58 m ahead
@@ -56,3 +56,31 @@ def test_restarts_hold_when_condition_breaks():
   for _ in range(round(HOLD_S / DT) - 1):
     t += DT
     assert not warning.update(t, **RED_LIGHT)
+
+
+# route 0000002e at 190.4 s: OP braked for a stop sign down to 10.5 km/h and still wanted -1.85; its Cancel was ignored
+STOP_HANDOFF = {'long_active': True, 'v_ego': 10.5 / 3.6, 'desired_accel': -1.85, 'stop_braking': True}
+
+
+def run_handoff(seconds: float, **frame) -> bool:
+  alert = StopHandoffAlert()
+  fired = False
+  for i in range(round(seconds / DT)):
+    fired = alert.update(i * DT, **frame)
+  return fired
+
+
+def test_brake_alert_at_the_stop_handoff():
+  assert not run_handoff(STOP_HANDOFF_HOLD_S - 0.05, **STOP_HANDOFF)
+  assert run_handoff(STOP_HANDOFF_HOLD_S + 0.05, **STOP_HANDOFF)
+
+
+@pytest.mark.parametrize("change", [
+  {'stop_braking': False},  # slowing for a lead or a limit: the camera's stop, or no stop at all
+  {'v_ego': 20 / 3.6},  # above 15 km/h OP still brakes for the stop itself
+  {'v_ego': 1 / 3.6},  # stopped
+  {'desired_accel': -0.5},  # OP doesn't really want to stop
+  {'long_active': False},  # ACC off: the driver has it
+])
+def test_no_brake_alert(change):
+  assert not run_handoff(2.0, **{**STOP_HANDOFF, **change})

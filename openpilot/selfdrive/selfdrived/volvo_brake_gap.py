@@ -52,3 +52,28 @@ class BrakeGapWarning:
     if self.since is None:
       self.since = t
     return t - self.since >= HOLD_S
+
+
+# Step 5 phase B: below this OP doesn't brake for a stop any more; the stop handoff hands it to the driver by cancelling
+# stock ACC, but the car doesn't always take OP's Cancel (route 0000002e at 190.4 s: ACC stayed on, no alert, the car
+# coasted at 10 km/h until the driver braked). So the driver gets "BRAKE!" whenever OP still wants to stop for a stop
+# sign or a light there, whatever ACC does.
+STOP_HANDOFF_SPEED = 15 / 3.6  # m/s, CarControllerParams.C1_OP_STOP_BRAKE_MIN_SPEED
+STOP_HANDOFF_MIN_SPEED = 2 / 3.6
+STOP_HANDOFF_WANT = -0.8  # m/s^2, CarControllerParams.C1_LONG_HANDOFF_ACCEL
+STOP_HANDOFF_HOLD_S = 0.3
+
+
+class StopHandoffAlert:
+  def __init__(self):
+    self.since: float | None = None
+
+  def update(self, t: float, long_active: bool, v_ego: float, desired_accel: float, stop_braking: bool) -> bool:
+    want = (long_active and stop_braking and STOP_HANDOFF_MIN_SPEED <= v_ego < STOP_HANDOFF_SPEED and
+            desired_accel < STOP_HANDOFF_WANT)
+    if not want:
+      self.since = None
+      return False
+    if self.since is None:
+      self.since = t
+    return t - self.since >= STOP_HANDOFF_HOLD_S

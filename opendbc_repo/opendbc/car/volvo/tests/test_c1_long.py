@@ -232,7 +232,7 @@ def test_handoff_cancels_acc_when_op_would_stop_against_the_camera():
   for _ in range(30):
     out = drive.step(-1.0, v_ego=2.)
     sent += len(drive.cancels)
-  assert sent == 3  # every 10 frames while latched
+  assert sent == 30  # every frame while latched, so the camera's relay stays in its window
   assert (out[FSM2][7] & 0x7F) - 64 < 0  # OP's braking, not the camera's +0.4
 
 
@@ -280,7 +280,7 @@ def test_handoff_gives_up_when_acc_stays_on():
   for _ in range(500):
     drive.step(-1.0, v_ego=3.)
     sent += len(drive.cancels)
-  assert sent == CarControllerParams.C1_LONG_HANDOFF_MAX_FRAMES // 10
+  assert sent == CarControllerParams.C1_LONG_HANDOFF_MAX_FRAMES
   drive.step(-1.0, long_active=False, enabled=False)
   for _ in range(CarControllerParams.C1_LONG_HANDOFF_PERSIST_FRAMES):
     drive.step(-1.0, v_ego=3.)
@@ -844,3 +844,20 @@ def test_stop_braking_ends_at_15_kmh(stop_flag):
   stop_brake(drive, 90, v_ego=4.)  # below 15 km/h: not allowed any more, ramps back to coasting
   out = stop_brake(drive, 1, v_ego=4.)
   assert not drive.cc.c1_ob_active and not braking(out)
+
+
+def test_handoff_cancel_copies_the_car_buttons_and_relays_them():
+  # route 0000002e: the all-zero Cancel was ignored at 10.5 km/h. With the car's CCButtons seen, the Cancel carries
+  # their bytes on the car side and each of the car's frames goes to the camera pressed, as volvo_c1.h allows
+  stock = {"byte0": 0xF8, "byte1": 0xB1, "byte2": 0x90, "byte3": 0x6F, "byte4": 0, "byte5": 0, "byte6": 0,
+           "ACCMinusBtn": 0, "TimeGapIncreaseBtn": 0, "TimeGapDecreaseBtn": 0}
+  cc = CarController(DBCS[CAR.VOLVO_V40], long_params())
+  cs = SimpleNamespace(c1_buttons_stock=stock, c1_button_frames=[stock, {**stock, "byte0": 0xF9}])
+  sends = []
+  cc._c1_cancel(cs, sends)
+  assert [(a, b) for a, _, b in sends] == [(BUTTONS, 0), (BUTTONS, 2), (BUTTONS, 2)]
+  for _, dat, _ in sends:
+    assert dat[1:4] == bytes.fromhex("b1906f") and dat[7] == 0x10
+  sends = []
+  cc._c1_cancel(SimpleNamespace(c1_buttons_stock=dict.fromkeys(stock, 0), c1_button_frames=[stock]), sends)
+  assert [(a, d, b) for a, d, b in sends] == [(BUTTONS, bytes(7) + b"\x10", 0)]  # nothing seen yet: the plain Cancel
