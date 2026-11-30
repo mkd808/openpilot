@@ -54,6 +54,7 @@ class CarController(CarControllerBase):
     self.c1_ob_check_frame = None
     self.c1_ob_active = False  # OP's planner brakes, or ramps back out of it
     self.c1_ob_release = False  # overshoot: flags dropped until the car is back near the target
+    self.c1_ob_pressure = False  # this OP braking has built brake pressure (0x1B0)
 
   def update(self, CC, CS, now_nanos):
     can_sends = []
@@ -289,7 +290,7 @@ class CarController(CarControllerBase):
     if op_brake_ok and self.c1_ob_stop and stop_decel > 0.:
       op_want = min(op_want, -max(stop_decel, CCP.C1_OP_STOP_BRAKE_FLOOR))
     if op_brake_ok and op_want < CCP.C1_OP_BRAKE_ENTER and not self.c1_ob_active:
-      self.c1_ob_active, self.c1_ob_release = True, False
+      self.c1_ob_active, self.c1_ob_release, self.c1_ob_pressure = True, False, False
       reason = "stop" if CC.hudControl.stopBraking and not CC.hudControl.leadBraking else "lead"
       carlog.warning(f"volvo_c1_op_brake start at {CS.out.vEgo * 3.6:.1f} km/h, planner {CC.actuators.accel:+.2f}, {reason}")
     if brake_test or not CC.longActive:
@@ -330,8 +331,13 @@ class CarController(CarControllerBase):
       # ends or a condition fails, ramping up at the normal jerk limit, then the normal path takes over
       braking = op_brake_ok and op_want < CCP.C1_OP_BRAKE_EXIT
       target = max(op_want, CCP.C1_OP_BRAKE_ACCEL_MIN) if braking else CCP.C1_LONG_ACCEL_MIN
+      self.c1_ob_pressure |= getattr(CS, "c1_brake_pressure", 0) > CCP.C1_BRAKE_TEST_PRESSURE_SEEN
+      onset = braking and not self.c1_ob_pressure
       if braking:
-        goal = self._c1_brake_request(target, CS.out.aEgo)
+        # onset: the table's request, not eased while engine braking already slows the car as much, so brake mode and
+        # the brake module's 1.3-2.4 s build-up start at once (route 0000002e: eased, OP coasted 0.2-1.8 s first)
+        goal = (float(np.interp(target, CCP.C1_BRAKE_ACCEL_BP, CCP.C1_BRAKE_REQUEST_V)) if onset else
+                self._c1_brake_request(target, CS.out.aEgo))
         released = self._c1_brake_release(target, CS.out.aEgo, self.c1_ob_release)
         if released and not self.c1_ob_release:
           carlog.warning(f"volvo_c1_op_brake overshoot release at {CS.out.aEgo:+.2f} m/s^2, target {target:+.2f}")
@@ -341,6 +347,8 @@ class CarController(CarControllerBase):
         self.c1_ob_release = False
       self.c1_accel = min(max(goal, self.c1_accel - self._c1_brake_ramp() * DT_CTRL), self.c1_accel + CCP.C1_LONG_JERK_UP * DT_CTRL)
       self.c1_long_mode = c1_next_long_mode(self.c1_long_mode, self.c1_accel)
+      if onset and self.c1_accel < 0.:
+        self.c1_long_mode = LongMode.BRAKE  # brake mode from the first frame, as in the LKA brake tests
       if not braking and self.c1_accel >= CCP.C1_LONG_ACCEL_MIN:
         self.c1_ob_active = False
         self.c1_long_mode = LongMode.COAST if self.c1_long_mode == LongMode.BRAKE else self.c1_long_mode

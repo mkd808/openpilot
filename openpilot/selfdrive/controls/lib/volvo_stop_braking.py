@@ -40,15 +40,19 @@ def from_sm(sm, now_ns: int) -> bool:
 # then firmer near the line, still at 12-13 km/h there: it felt late). The model's planned path over its 10 s horizon
 # ends at the stop (standstill_clear_horizon), STOP_LINE_MARGIN_M past where the driver stopped on that route, so the
 # decel that stops at the line is v^2 / 2 (horizon - margin). Kept HOLD_S when the horizon drops out near the line.
+# The brake module builds pressure 1.3-2.4 s after OP's request (routes 28-2f), so the distance the car covers in
+# BRAKE_DELAY_S at the current speed doesn't count: the steady decel is firmer from the start (stop 2 of route
+# 0000002e: 1.33 instead of 1.11) and the car reaches the line slower.
 STOP_LINE_MARGIN_M = 15.0
 MIN_STOP_DISTANCE_M = 5.0
+BRAKE_DELAY_S = 1.0
 HOLD_NS = 1_000_000_000
 
 
 def stop_decel(v_ego: float, horizon_m: float | None) -> float:
   if horizon_m is None or v_ego <= 0.:
     return 0.
-  return v_ego ** 2 / (2. * max(horizon_m - STOP_LINE_MARGIN_M, MIN_STOP_DISTANCE_M))
+  return v_ego ** 2 / (2. * max(horizon_m - STOP_LINE_MARGIN_M - v_ego * BRAKE_DELAY_S, MIN_STOP_DISTANCE_M))
 
 
 class StopDecel:

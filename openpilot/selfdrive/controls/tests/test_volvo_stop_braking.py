@@ -34,8 +34,9 @@ def test_from_sm_freshness():
 
 
 def test_stop_decel_from_the_model_horizon():
-  # route 0000002e stop 2: 47 km/h, horizon 92 m -> about the 1.07 m/s^2 that stopped where the driver did
-  assert abs(sb.stop_decel(47 / 3.6, 92.) - 1.11) < 0.01
+  # route 0000002e stop 2: 47 km/h, horizon 92 m: the driver stopped at about 1.07 m/s^2 steady; less the ~13 m covered
+  # before the brakes build, 1.33
+  assert abs(sb.stop_decel(47 / 3.6, 92.) - 1.33) < 0.01
   assert sb.stop_decel(13., None) == 0. and sb.stop_decel(0., 50.) == 0.
   assert sb.stop_decel(5., 10.) == 25. / (2 * sb.MIN_STOP_DISTANCE_M)  # never closer than 5 m
 

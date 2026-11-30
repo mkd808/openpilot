@@ -881,3 +881,21 @@ def test_steady_stop_decel_not_used_for_a_lead(op_flag):
   drive = Drive(param=50)
   out = op_brake(drive, 300, accel=-0.75, stop_braking=True, stop_decel=1.5)
   assert braking(out) and (out[FSM2][7] & 0x7F) - 64 == -12
+
+
+def test_op_brake_onset_goes_straight_to_brake_mode(op_flag):
+  # route 0000002e: engine braking already near the planner's -0.8 eased the request above brake mode's -0.6, so OP
+  # coasted 0.2-1.8 s before the brake module's build-up even started. Until pressure builds: brake mode, no easing
+  drive = Drive(param=50)
+  out = op_brake(drive, 30, accel=-0.8, a_ego=-0.9)
+  assert drive.cc.c1_long_mode == LongMode.BRAKE and braking(out) and out[FSM4][7] == 0  # within 0.3 s
+  out = op_brake(drive, 120, accel=-0.8, a_ego=-0.9)
+  assert (out[FSM2][7] & 0x7F) - 64 == -13  # the table's -1.02 for -0.8, not eased
+
+
+def test_op_brake_eases_once_pressure_builds(op_flag):
+  drive = Drive(param=50)
+  op_brake(drive, 150, accel=-0.8, a_ego=-0.9)
+  drive.cc.c1_ob_pressure = True  # 0x1B0 pressure seen
+  out = op_brake(drive, 100, accel=-0.8, a_ego=-0.9)
+  assert (out[FSM2][7] & 0x7F) - 64 > -13  # eased while the car slows harder than asked
