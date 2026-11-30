@@ -28,6 +28,7 @@ from openpilot.selfdrive.controls.lib.longcontrol import LongControl
 from openpilot.selfdrive.controls.lib.volvo_resume_shadow import ResumeAssistFlag, VolvoResumeShadow
 from openpilot.selfdrive.controls.lib.volvo_stop_shadow import VolvoStopShadow
 from openpilot.selfdrive.controls.lib import volvo_stop_braking
+from openpilot.starpilot.model_geometry import standstill_clear_horizon
 from openpilot.selfdrive.modeld.constants import LAT_SMOOTH_SECONDS, ModelConstants
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 from openpilot.starpilot.car.hyundai.lateral_fault import LateralFaultLatch
@@ -98,6 +99,7 @@ class Controls:
     # and requests a Resume when it is there.
     volvo_v40 = self.CP.carFingerprint == VOLVO_CAR.VOLVO_V40 and self.CP.pcmCruise
     self.volvo_v40 = volvo_v40
+    self.volvo_stop_decel = volvo_stop_braking.StopDecel()
     self.volvo_resume_shadow = VolvoResumeShadow() if volvo_v40 else None
     self.volvo_resume_assist_flag = ResumeAssistFlag()
     # Step 5 shadow (see volvo_stop_shadow.py): where the model would stop for a light or a sign, logged only
@@ -804,7 +806,10 @@ class Controls:
     hudControl.leadDistanceBars = self.sm['selfdriveState'].personality.raw + 1
     hudControl.leadBraking = self.sm['longitudinalPlan'].longitudinalPlanSource in LEAD_PLAN_SOURCES
     if getattr(self, 'volvo_v40', False):
-      hudControl.stopBraking = volvo_stop_braking.from_sm(self.sm, time.monotonic_ns())
+      now_ns = time.monotonic_ns()
+      hudControl.stopBraking = volvo_stop_braking.from_sm(self.sm, now_ns)
+      horizon = standstill_clear_horizon(self.sm['modelV2']) if self.sm.valid['modelV2'] else None
+      hudControl.stopDecel = float(self.volvo_stop_decel.update(now_ns, hudControl.stopBraking, CS.vEgo, horizon))
     hudControl.visualAlert = self.sm['selfdriveState'].alertHudVisual
 
     hudControl.rightLaneVisible = True

@@ -31,3 +31,19 @@ def test_from_sm_freshness():
   assert sb.from_sm(SM(now, {}, idle, 5), now)
   assert not sb.from_sm(SM(now, {'starpilotLongitudinalPlan': sb.FRESH_NS + 1}, idle, 5), now)
   assert not sb.from_sm({}, now)  # nothing to read: never brakes
+
+
+def test_stop_decel_from_the_model_horizon():
+  # route 0000002e stop 2: 47 km/h, horizon 92 m -> about the 1.07 m/s^2 that stopped where the driver did
+  assert abs(sb.stop_decel(47 / 3.6, 92.) - 1.11) < 0.01
+  assert sb.stop_decel(13., None) == 0. and sb.stop_decel(0., 50.) == 0.
+  assert sb.stop_decel(5., 10.) == 25. / (2 * sb.MIN_STOP_DISTANCE_M)  # never closer than 5 m
+
+
+def test_stop_decel_holds_through_a_missing_horizon():
+  d = sb.StopDecel()
+  assert d.update(0, True, 13., 92.) > 1.
+  held = d.update(500_000_000, True, 12., None)
+  assert held > 1.  # kept within a second
+  assert d.update(1_100_000_000, True, 11., None) == 0.  # then gone
+  assert d.update(1_200_000_000, False, 11., 50.) == 0.  # never outside a stop

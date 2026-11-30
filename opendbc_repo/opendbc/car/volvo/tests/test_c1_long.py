@@ -140,7 +140,8 @@ class Drive:
     lib.set_controls_allowed(True)
 
   def step(self, accel, request=FSM2_DRIVE, mode=FSM4_DRIVE_FRAME, long_active=True, enabled=True, standstill=False, v_ego=20.,
-           lka=False, lead=False, gas=False, brake_msg=None, fsm0=None, a_ego=0., lead_braking=None, stop_braking=False):
+           lka=False, lead=False, gas=False, brake_msg=None, fsm0=None, a_ego=0., lead_braking=None, stop_braking=False,
+           stop_decel=0.):
     for addr, dat in ((FSM2, request), (FSM4, mode)):
       lib.safety_rx_hook(packet((addr, dat, 2)))
     if brake_msg is not None:
@@ -159,6 +160,7 @@ class Drive:
     cc.hudControl.leadVisible = lead
     cc.hudControl.leadBraking = lead if lead_braking is None else lead_braking
     cc.hudControl.stopBraking = stop_braking
+    cc.hudControl.stopDecel = stop_decel
     _, sends = self.cc.update(cc.as_reader(), cs, 0)
     long_sends = [(a, d, b) for a, d, b in sends if a in (FSM2, FSM4)]
     for msg in long_sends:
@@ -861,3 +863,21 @@ def test_handoff_cancel_copies_the_car_buttons_and_relays_them():
   sends = []
   cc._c1_cancel(SimpleNamespace(c1_buttons_stock=dict.fromkeys(stock, 0), c1_button_frames=[stock]), sends)
   assert [(a, d, b) for a, d, b in sends] == [(BUTTONS, bytes(7) + b"\x10", 0)]  # nothing seen yet: the plain Cancel
+
+
+@pytest.mark.parametrize("stop_decel, counts", [
+  (1.2, -18),  # the steady decel that stops at the line (route 0000002e: ~0.9-1.6), the planner only wanting -0.3
+  (0.3, -13),  # a far stop: never gentler than -0.8 (request -1.02)
+  (3.0, -22),  # a close stop: still capped at -1.5
+])
+def test_steady_stop_braking(stop_flag, stop_decel, counts):
+  drive = Drive(param=50)
+  out = stop_brake(drive, 300, accel=-0.3, stop_decel=stop_decel)
+  assert drive.cc.c1_ob_active and braking(out) and (out[FSM2][7] & 0x7F) - 64 == counts
+
+
+def test_steady_stop_decel_not_used_for_a_lead(op_flag):
+  # OP Braking behind a lead follows the planner; a stopDecel without the stop toggle changes nothing
+  drive = Drive(param=50)
+  out = op_brake(drive, 300, accel=-0.75, stop_braking=True, stop_decel=1.5)
+  assert braking(out) and (out[FSM2][7] & 0x7F) - 64 == -12

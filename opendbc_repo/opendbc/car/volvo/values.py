@@ -146,6 +146,10 @@ class CarControllerParams:
   # stop handoff (C1_LONG_HANDOFF_SPEED) cancels stock ACC with openpilot's alert if OP still wants to stop.
   C1_OP_STOP_BRAKE_FLAG = "/data/volvo_c1_op_stop_braking"
   C1_OP_STOP_BRAKE_MIN_SPEED = 15 * CV.KPH_TO_MS
+  # Steady stop braking (route 0000002e: stops felt late): for a stop OP brakes at least at the steady decel that stops
+  # at the line (hudControl.stopDecel, from the model's horizon), never gentler than C1_OP_STOP_BRAKE_FLOOR, still
+  # within C1_OP_BRAKE_ACCEL_MIN. It also starts at the stop signal rather than waiting for the planner's -0.55.
+  C1_OP_STOP_BRAKE_FLOOR = 0.8  # m/s^2
   C1_BRAKE_TEST_EASE = 0.5  # m/s^2
   C1_BRAKE_TEST_PRESSURE_SEEN = 10  # 0x1B0 BrakePress0 counts: pressure has started building
   # Test 5: while the camera brakes, 0x280 byte 5 (SpeedTarget) is the speed it brakes towards (about the lead's speed,

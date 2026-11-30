@@ -410,6 +410,7 @@ struct CarControl {
     leadDistanceBars @10: Int8;  # 1-3: 1 is closest, 3 is farthest. some ports may utilize 2-4 bars instead
     leadBraking @11: Bool;  # the longitudinal plan follows a lead (not the set speed, a speed limit or a curve)
     stopBraking @12: Bool;  # the longitudinal plan slows for a stop (a stop sign or a red light), not a lead
+    stopDecel @13: Float32;  # m/s^2 (positive), the steady decel that stops at that stop's line; 0 when unknown
 
     # not used with the dash, TODO: separate structs for dash UI and device UI
     audibleAlert @5: AudibleAlert;

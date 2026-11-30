@@ -34,3 +34,36 @@ def from_sm(sm, now_ns: int) -> bool:
                                   fresh(sm, 'starpilotLongitudinalPlan', now_ns), int(plan.forceStopEpisodeMonoTime))
   except (AttributeError, KeyError, TypeError, ValueError):
     return False
+
+
+# Steady stop braking (route 0000002e: OP started 47-79 m out where a steady -0.9..-1.6 would do, but braked gently,
+# then firmer near the line, still at 12-13 km/h there: it felt late). The model's planned path over its 10 s horizon
+# ends at the stop (standstill_clear_horizon), STOP_LINE_MARGIN_M past where the driver stopped on that route, so the
+# decel that stops at the line is v^2 / 2 (horizon - margin). Kept HOLD_S when the horizon drops out near the line.
+STOP_LINE_MARGIN_M = 15.0
+MIN_STOP_DISTANCE_M = 5.0
+HOLD_NS = 1_000_000_000
+
+
+def stop_decel(v_ego: float, horizon_m: float | None) -> float:
+  if horizon_m is None or v_ego <= 0.:
+    return 0.
+  return v_ego ** 2 / (2. * max(horizon_m - STOP_LINE_MARGIN_M, MIN_STOP_DISTANCE_M))
+
+
+class StopDecel:
+  """The steady decel for the current stop, held briefly when the model's horizon is missing; 0 outside a stop."""
+  def __init__(self):
+    self.value = 0.
+    self.at_ns = 0
+
+  def update(self, now_ns: int, stop_braking: bool, v_ego: float, horizon_m: float | None) -> float:
+    if not stop_braking:
+      self.value, self.at_ns = 0., 0
+      return 0.
+    decel = stop_decel(v_ego, horizon_m)
+    if decel > 0.:
+      self.value, self.at_ns = decel, now_ns
+    elif now_ns - self.at_ns > HOLD_NS:
+      self.value = 0.
+    return self.value

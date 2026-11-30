@@ -50,6 +50,7 @@ class CarController(CarControllerBase):
     # step 2b: OP's planner braking (C1_OP_BRAKE_FLAG), same panda permission as the brake test
     self.c1_ob_armed = False  # the flag file is on the device
     self.c1_osb_armed = False  # step 5 phase B: OP Braking for stops (its own flag file)
+    self.c1_ob_stop = False  # this frame OP may brake for a stop
     self.c1_ob_check_frame = None
     self.c1_ob_active = False  # OP's planner brakes, or ramps back out of it
     self.c1_ob_release = False  # overshoot: flags dropped until the car is back near the target
@@ -226,11 +227,13 @@ class CarController(CarControllerBase):
       self.c1_ob_armed = os.path.exists(CCP.C1_OP_BRAKE_FLAG)
       self.c1_osb_armed = os.path.exists(CCP.C1_OP_STOP_BRAKE_FLAG)
       self.c1_ob_check_frame = self.frame
+    self.c1_ob_stop = False
     if not (CC.longActive and not CS.out.gasPressed and not CS.out.brakePressed and not cam_brakes):
       return False
     lead = (self.c1_ob_armed and CC.hudControl.leadVisible and CC.hudControl.leadBraking and
             CS.out.vEgo >= CCP.C1_OP_BRAKE_MIN_SPEED)
     stop = self.c1_osb_armed and CC.hudControl.stopBraking and CS.out.vEgo >= CCP.C1_OP_STOP_BRAKE_MIN_SPEED
+    self.c1_ob_stop = bool(stop)
     return bool(lead or stop)
 
   def _c1_longitudinal(self, CC, CS):
@@ -280,7 +283,12 @@ class CarController(CarControllerBase):
     cam_owns = cam_brakes or not cam_mode_known or (CS.out.standstill and not self.c1_handoff)
     brake_test = self._c1_brake_test(CC, CS, cam_brakes)
     op_brake_ok = not brake_test and self._c1_op_brake_allowed(CC, CS, cam_brakes)
-    if op_brake_ok and CC.actuators.accel < CCP.C1_OP_BRAKE_ENTER and not self.c1_ob_active:
+    # what OP wants: the planner's accel, and for a stop at least the steady decel that stops at the line
+    op_want = CC.actuators.accel
+    stop_decel = float(getattr(CC.hudControl, 'stopDecel', 0.))
+    if op_brake_ok and self.c1_ob_stop and stop_decel > 0.:
+      op_want = min(op_want, -max(stop_decel, CCP.C1_OP_STOP_BRAKE_FLOOR))
+    if op_brake_ok and op_want < CCP.C1_OP_BRAKE_ENTER and not self.c1_ob_active:
       self.c1_ob_active, self.c1_ob_release = True, False
       reason = "stop" if CC.hudControl.stopBraking and not CC.hudControl.leadBraking else "lead"
       carlog.warning(f"volvo_c1_op_brake start at {CS.out.vEgo * 3.6:.1f} km/h, planner {CC.actuators.accel:+.2f}, {reason}")
@@ -320,8 +328,8 @@ class CarController(CarControllerBase):
     elif not cam_owns and self.c1_ob_active:
       # step 2b/2c: the planner's braking, never deeper than C1_OP_BRAKE_ACCEL_MIN actual; back to coasting once the need
       # ends or a condition fails, ramping up at the normal jerk limit, then the normal path takes over
-      braking = op_brake_ok and CC.actuators.accel < CCP.C1_OP_BRAKE_EXIT
-      target = max(CC.actuators.accel, CCP.C1_OP_BRAKE_ACCEL_MIN) if braking else CCP.C1_LONG_ACCEL_MIN
+      braking = op_brake_ok and op_want < CCP.C1_OP_BRAKE_EXIT
+      target = max(op_want, CCP.C1_OP_BRAKE_ACCEL_MIN) if braking else CCP.C1_LONG_ACCEL_MIN
       if braking:
         goal = self._c1_brake_request(target, CS.out.aEgo)
         released = self._c1_brake_release(target, CS.out.aEgo, self.c1_ob_release)
