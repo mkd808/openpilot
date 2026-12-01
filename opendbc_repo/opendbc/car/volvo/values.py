@@ -158,6 +158,11 @@ class CarControllerParams:
   # than C1_OP_BRAKE_DEEP_MIN (route 00000030 at 378 s: -2.6 wanted).
   C1_OP_BRAKE_DEEP_MIN = -2.0  # m/s^2
   C1_OP_STOP_DEEP_FROM = 1.5  # m/s^2 of hudControl.stopDecel
+  # Handback: the camera drops its brake flags while its request still eases up from below C1_LONG_ACCEL_MIN (engine
+  # braking). If OP may brake and wants at least C1_OP_TAKEOVER_MARGIN more than that request, OP brakes at once
+  # instead of waiting for the camera's request to rise (route 00000031 at 387.5 s: pressure fell to 0 for 0.7 s with
+  # OP's plan at -2.4 behind a slowing car).
+  C1_OP_TAKEOVER_MARGIN = 0.2  # m/s^2
   # City Safety: the camera's collision warning (FSM0 byte 3 bits 1-0) hands its frames back for this long (volvo_c1.h
   # VOLVO_C1_CAM_ALERT_HOLD_US refuses OP's meanwhile)
   C1_CAM_ALERT_FRAMES = 300

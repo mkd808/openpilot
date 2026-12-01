@@ -950,3 +950,33 @@ def test_camera_collision_warning_hands_its_frames_back(op_flag):
   assert op_brake(drive, 1, fsm0=FSM0_ACTIVE) == {}  # 3 s from the last warning frame here too
   out = op_brake(drive, CarControllerParams.C1_CAM_ALERT_FRAMES, fsm0=FSM0_ACTIVE)
   assert out  # OP is back, from the camera's request
+
+
+FSM2_EASING = FSM2_DRIVE[:7] + bytes([(FSM2_DRIVE[7] & 0x80) | (64 - 12)])  # no brake flags, request -0.96
+
+
+@pytest.mark.parametrize("planner, takes_over", [
+  (-2.4, True),  # route 00000031 at 387.5 s: the camera eases out at -0.96, OP's plan wants -2.4
+  (-1.0, False),  # about what the camera asks: the camera keeps it
+])
+def test_op_takes_over_when_the_camera_eases_out(op_flag, planner, takes_over):
+  drive = Drive(param=50)
+  for _ in range(5):
+    drive.step(planner, request=FSM2_BRAKE, v_ego=30 / 3.6, lead=True)  # the camera brakes: its frames go out
+  out = None
+  for _ in range(5):
+    out = drive.step(planner, request=FSM2_EASING, v_ego=30 / 3.6, lead=True)
+  assert drive.cc.c1_ob_active == takes_over
+  assert braking(out) == takes_over  # OP's flags at once, so pressure doesn't fall away
+  if not takes_over:
+    assert out[FSM2] == FSM2_EASING  # the camera's frame unchanged
+
+
+def test_no_takeover_without_op_braking(monkeypatch):
+  import opendbc.car.volvo.carcontroller as carcontroller
+  monkeypatch.setattr(carcontroller.os.path, "exists", lambda path: False)
+  drive = Drive(param=50)
+  out = None
+  for _ in range(5):
+    out = drive.step(-2.4, request=FSM2_EASING, v_ego=30 / 3.6, lead=True)
+  assert not drive.cc.c1_ob_active and out[FSM2] == FSM2_EASING

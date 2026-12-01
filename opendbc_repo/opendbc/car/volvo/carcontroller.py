@@ -278,6 +278,16 @@ class CarController(CarControllerBase):
         self.c1_cam_mode = LongMode(raw_mode)
     cam_hydraulic = any(f["ACC_BrakeRequest"] or f["ACC_BrakeRequest_B"] for f in request_frames)
     cam_brakes = cam_hydraulic or self.c1_cam_accel < CCP.C1_LONG_ACCEL_MIN
+    if cam_brakes and not cam_hydraulic and not self.c1_bt_active and self._c1_op_brake_allowed(CC, CS, False):
+      # the camera engine-brakes (or eases out of its braking): OP takes over if it wants clearly more (C1_OP_TAKEOVER_MARGIN)
+      want = CC.actuators.accel
+      if self.c1_ob_stop and getattr(CC.hudControl, 'stopDecel', 0.) > 0.:
+        want = min(want, -max(float(CC.hudControl.stopDecel), CCP.C1_OP_STOP_BRAKE_FLOOR))
+      if want < min(self.c1_cam_accel - CCP.C1_OP_TAKEOVER_MARGIN, CCP.C1_OP_BRAKE_ENTER):
+        if not self.c1_ob_active:
+          carlog.warning(f"volvo_c1_op_brake takes over from the camera at {CS.out.vEgo * 3.6:.1f} km/h, " +
+                         f"camera {self.c1_cam_accel:+.2f}, OP {want:+.2f}")
+        cam_brakes = False
 
     # Stop handoff (see C1_LONG_HANDOFF_SPEED): latched until ACC is off, once OP's stop wish has lasted
     # C1_LONG_HANDOFF_PERSIST_FRAMES and the camera hasn't braked for C1_LONG_HANDOFF_CAM_GRACE_FRAMES
