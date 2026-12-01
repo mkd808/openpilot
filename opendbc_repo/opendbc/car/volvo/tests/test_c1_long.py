@@ -679,7 +679,7 @@ def test_op_brake_behind_a_lead(op_flag):
 def test_op_brake_capped_at_minus_1_5(op_flag):
   # step 2c stage 2: OP's own braking goes to -1.5 actual at most; firmer is the camera's
   drive = Drive(param=50)
-  out = op_brake(drive, 300, accel=-3.0)
+  out = op_brake(drive, 300, accel=-1.9)  # more than -2.0 goes deeper (test_deeper_braking_when_needed)
   assert braking(out) and (out[FSM2][7] & 0x7F) - 64 == -22
 
 
@@ -810,7 +810,7 @@ def stop_brake(drive, frames, accel=-1.5, **kwargs):
 def test_stop_braking_without_a_lead(stop_flag):
   # a stop sign ahead, no lead: OP brakes like for a lead, to the same -1.5 cap
   drive = Drive(param=50)
-  out = stop_brake(drive, 300, accel=-3.0)
+  out = stop_brake(drive, 300, accel=-1.9)
   assert drive.cc.c1_ob_active and braking(out) and (out[FSM2][7] & 0x7F) - 64 == -22
 
 
@@ -840,11 +840,12 @@ def test_stop_braking_ramps_out_when_the_stop_goes(stop_flag):
   assert not drive.cc.c1_ob_active and not braking(out)
 
 
-def test_stop_braking_ends_at_15_kmh(stop_flag):
+def test_stop_braking_ends_below_the_handoff(stop_flag):
+  # it starts at 15 km/h or more, carries on below, and ends at C1_LONG_HANDOFF_MIN_SPEED (the handoff has it by then)
   drive = Drive(param=50)
   stop_brake(drive, 200)
-  stop_brake(drive, 90, v_ego=4.)  # below 15 km/h: not allowed any more, ramps back to coasting
-  out = stop_brake(drive, 1, v_ego=4.)
+  stop_brake(drive, 90, v_ego=0.4)
+  out = stop_brake(drive, 1, v_ego=0.4)
   assert not drive.cc.c1_ob_active and not braking(out)
 
 
@@ -868,7 +869,7 @@ def test_handoff_cancel_copies_the_car_buttons_and_relays_them():
 @pytest.mark.parametrize("stop_decel, counts", [
   (1.2, -18),  # the steady decel that stops at the line (route 0000002e: ~0.9-1.6), the planner only wanting -0.3
   (0.3, -13),  # a far stop: never gentler than -0.8 (request -1.02)
-  (3.0, -22),  # a close stop: still capped at -1.5
+  (3.0, -27),  # a close stop: deeper, to -2.0 (test_deeper_braking_when_needed)
 ])
 def test_steady_stop_braking(stop_flag, stop_decel, counts):
   drive = Drive(param=50)
@@ -899,3 +900,53 @@ def test_op_brake_eases_once_pressure_builds(op_flag):
   drive.cc.c1_ob_pressure = True  # 0x1B0 pressure seen
   out = op_brake(drive, 100, accel=-0.8, a_ego=-0.9)
   assert (out[FSM2][7] & 0x7F) - 64 > -13  # eased while the car slows harder than asked
+
+
+def test_op_brake_behind_a_lead_carries_on_below_20(op_flag):
+  # route 00000030 at 378.7 s: OP let go at 18.8 km/h with the car ahead slowing and the camera asking to accelerate
+  drive = Drive(param=50)
+  op_brake(drive, 200, accel=-1.5, v_ego=25 / 3.6)
+  out = op_brake(drive, 50, accel=-1.5, v_ego=16 / 3.6)
+  assert drive.cc.c1_ob_active and braking(out)
+  # but it never starts below 20 km/h
+  drive = Drive(param=50)
+  out = op_brake(drive, 200, accel=-1.5, v_ego=16 / 3.6)
+  assert not drive.cc.c1_ob_active and not braking(out)
+
+
+def test_stop_braking_carries_on_below_15(stop_flag):
+  drive = Drive(param=50)
+  stop_brake(drive, 200, accel=-1.2, v_ego=30 / 3.6)
+  out = stop_brake(drive, 50, accel=-1.2, v_ego=12 / 3.6)
+  assert drive.cc.c1_ob_active and braking(out)
+
+
+@pytest.mark.parametrize("accel, stop_decel, counts", [
+  (-2.6, 0., -27),  # the planner wants more than -2.0 (route 00000030 at 378 s): to -2.0 (-2.2 request)
+  (-1.0, 1.8, -25),  # a stop needing -1.8 (route 00000030 at 283 s): -1.8 (-2.02 request)
+  (-1.8, 1.2, -22),  # otherwise still the -1.5 cap
+])
+def test_deeper_braking_when_needed(op_flag, stop_flag, monkeypatch, accel, stop_decel, counts):
+  import opendbc.car.volvo.carcontroller as carcontroller
+  monkeypatch.setattr(carcontroller.os.path, "exists", lambda path: True)
+  drive = Drive(param=50)
+  out = None
+  for _ in range(600):
+    out = drive.step(accel, v_ego=40 / 3.6, lead=stop_decel == 0., stop_braking=stop_decel > 0., stop_decel=stop_decel)
+  assert braking(out) and (out[FSM2][7] & 0x7F) - 64 == counts
+
+
+def test_camera_collision_warning_hands_its_frames_back(op_flag):
+  # City Safety (route 00000030 at 379.1 s): from the camera's warning OP sends no 0x160/0x280 for 3 s, as volvo_c1.h
+  # refuses them, so the camera's own frames reach the car whatever bits its automatic braking uses
+  drive = Drive(param=50)
+  out = op_brake(drive, 200, fsm0=FSM0_ACTIVE)
+  assert braking(out)
+  warning = FSM0_ACTIVE[:3] + bytes([0x03]) + FSM0_ACTIVE[4:]
+  lib.safety_rx_hook(packet((FSM0_ID, warning, 2)))
+  for _ in range(CarControllerParams.C1_CAM_ALERT_FRAMES):
+    assert op_brake(drive, 1, fsm0=warning) == {} and drive.relays == [] and not drive.cc.c1_ob_active
+  lib.set_timer(1_000_000 + 3_100_000)  # the panda's 3 s, from the last warning frame
+  assert op_brake(drive, 1, fsm0=FSM0_ACTIVE) == {}  # 3 s from the last warning frame here too
+  out = op_brake(drive, CarControllerParams.C1_CAM_ALERT_FRAMES, fsm0=FSM0_ACTIVE)
+  assert out  # OP is back, from the camera's request

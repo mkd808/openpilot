@@ -514,5 +514,59 @@ class TestVolvoC1AccBrakeGrace(unittest.TestCase):
     self.assertTrue(self._state(0, True, True))
 
 
+def warning(dat: bytes) -> bytes:
+  return dat[:3] + bytes([dat[3] | 0x03]) + dat[4:]
+
+
+class TestVolvoC1CollisionWarning(TestVolvoC1Fsm0Relay):
+  """City Safety: from the camera's collision warning (FSM0 byte 3 bits 1-0, route 00000030 at 379.1 s) the camera's own
+  0x160, 0x280 and FSM0 reach the car untouched for 3 s, whatever bits its automatic braking uses."""
+  def _op_long(self):
+    self.assertTrue(lib.safety_tx_hook(packet((ACC_REQUEST, with_request(REQUEST, 0), 0))))
+    lib.safety_rx_hook(packet((ACC_MODE, MODE_DRIVE, 2)))
+    self.assertTrue(lib.safety_tx_hook(packet((ACC_MODE, with_mode(MODE_DRIVE, 2, 0), 0))))
+
+  def test_warning_hands_everything_to_the_camera(self):
+    self._fsm0(FSM0_ACTIVE)
+    self._op_long()
+    self.assertEqual(-1, lib.safety_fwd_hook(2, ACC_REQUEST))
+    self._fsm0(warning(FSM0_ACTIVE))
+    self.assertTrue(lib.get_controls_allowed())  # no disengagement: the camera simply has it
+    for addr in (ACC_REQUEST, ACC_MODE, FSM0):
+      self.assertEqual(0, lib.safety_fwd_hook(2, addr))  # OP's last frame was just now
+    self.assertFalse(lib.safety_tx_hook(packet((ACC_REQUEST, with_request(REQUEST, 0), 0))))
+    self.assertFalse(lib.safety_tx_hook(packet((ACC_MODE, with_mode(MODE_DRIVE, 2, 0), 0))))
+    self.assertFalse(lib.safety_tx_hook(packet((ACC_REQUEST, REQUEST, 0))))  # not even an unchanged copy
+
+  def test_warning_ends_op_braking_and_its_relays(self):
+    self._fsm0(FSM0_ACTIVE)
+    self._op_brakes()
+    self._car(BRAKE_ACC)
+    self.assertTrue(self._relay(masked(BRAKE_ACC)))
+    self.assertTrue(self._relay0(tracking(FSM0_ACTIVE)))
+    self._fsm0(warning(FSM0_ACTIVE))
+    self.assertFalse(self._relay(masked(BRAKE_ACC)))
+    self.assertFalse(self._relay0(tracking(warning(FSM0_ACTIVE))))
+    self.assertFalse(lib.safety_tx_hook(packet((ACC_REQUEST, with_flags(with_request(REQUEST, -12), 1, 1), 0))))
+    self.assertEqual(2, lib.safety_fwd_hook(0, BRAKE_MSGS))  # the car's real brake status reaches the camera
+    self.assertEqual(0, lib.safety_fwd_hook(2, FSM0))
+
+  def test_lockout_lasts_3_s_after_the_last_warning_frame(self):
+    self._fsm0(warning(FSM0_ACTIVE))
+    lib.set_timer(1_000_000 + 2_900_000)
+    self._fsm0(warning(FSM0_ACTIVE))  # still warning: the 3 s run from here
+    lib.set_timer(1_000_000 + 5_800_000)
+    self._fsm0(FSM0_ACTIVE)
+    lib.safety_rx_hook(packet((ACC_REQUEST, REQUEST, 2)))
+    self.assertFalse(lib.safety_tx_hook(packet((ACC_REQUEST, with_request(REQUEST, 0), 0))))
+    lib.set_timer(1_000_000 + 5_900_001)
+    lib.safety_rx_hook(packet((ACC_REQUEST, REQUEST, 2)))
+    self._op_long()
+
+  def test_self_cancel_code_is_not_a_warning(self):
+    self._fsm0(bytes.fromhex("b1906f100000638e"))  # byte 3 = 0x10, the camera's own cancel
+    self._op_long()
+
+
 if __name__ == "__main__":
   unittest.main()

@@ -55,6 +55,8 @@ class CarController(CarControllerBase):
     self.c1_ob_active = False  # OP's planner brakes, or ramps back out of it
     self.c1_ob_release = False  # overshoot: flags dropped until the car is back near the target
     self.c1_ob_pressure = False  # this OP braking has built brake pressure (0x1B0)
+    self.c1_ob_deep = False  # this OP braking may go to C1_OP_BRAKE_DEEP_MIN
+    self.c1_cam_alert_frame = None  # the camera's last collision warning (City Safety)
 
   def update(self, CC, CS, now_nanos):
     can_sends = []
@@ -231,9 +233,12 @@ class CarController(CarControllerBase):
     self.c1_ob_stop = False
     if not (CC.longActive and not CS.out.gasPressed and not CS.out.brakePressed and not cam_brakes):
       return False
+    # starts at the minimum speed; once braking it carries on down to the handoff
+    keep_on = self.c1_ob_active and CS.out.vEgo >= CCP.C1_LONG_HANDOFF_MIN_SPEED
     lead = (self.c1_ob_armed and CC.hudControl.leadVisible and CC.hudControl.leadBraking and
-            CS.out.vEgo >= CCP.C1_OP_BRAKE_MIN_SPEED)
-    stop = self.c1_osb_armed and CC.hudControl.stopBraking and CS.out.vEgo >= CCP.C1_OP_STOP_BRAKE_MIN_SPEED
+            (CS.out.vEgo >= CCP.C1_OP_BRAKE_MIN_SPEED or keep_on))
+    stop = (self.c1_osb_armed and CC.hudControl.stopBraking and
+            (CS.out.vEgo >= CCP.C1_OP_STOP_BRAKE_MIN_SPEED or keep_on))
     self.c1_ob_stop = bool(stop)
     return bool(lead or stop)
 
@@ -250,6 +255,17 @@ class CarController(CarControllerBase):
     stock ACC (C1_LONG_HANDOFF_SPEED); until ACC is off OP's frames keep going out, also at a standstill."""
     CCP = CarControllerParams
     request_frames, mode_frames = CS.c1_stock_acc_request_frames, CS.c1_stock_acc_mode_frames
+    # City Safety: from the camera's collision warning its own frames reach the car untouched (volvo_c1.h refuses OP's
+    # 0x160/0x280 and relays meanwhile), so OP sends none and picks up from the camera's request afterwards
+    if any(int(f["FCWSomething"]) >> 1 for f in getattr(CS, "c1_fsm0_frames", [])):
+      if self.c1_cam_alert_frame is None:
+        carlog.warning(f"volvo_c1_cam_alert at {CS.out.vEgo * 3.6:.1f} km/h: the camera's frames go out untouched")
+      self.c1_cam_alert_frame = self.frame
+    if self.c1_cam_alert_frame is not None:
+      if self.frame - self.c1_cam_alert_frame <= CCP.C1_CAM_ALERT_FRAMES:
+        self.c1_ob_active = self.c1_long_was_active = self.c1_handoff = False
+        return []
+      self.c1_cam_alert_frame = None
     if request_frames:
       self.c1_cam_accel = float(request_frames[-1]["ACC_AccelRequest"])
     # route 00000026 at 506.6 s: at the engage the camera sent ACC_Mode 3 for 0.3 s, which isn't a LongMode and crashed
@@ -290,7 +306,7 @@ class CarController(CarControllerBase):
     if op_brake_ok and self.c1_ob_stop and stop_decel > 0.:
       op_want = min(op_want, -max(stop_decel, CCP.C1_OP_STOP_BRAKE_FLOOR))
     if op_brake_ok and op_want < CCP.C1_OP_BRAKE_ENTER and not self.c1_ob_active:
-      self.c1_ob_active, self.c1_ob_release, self.c1_ob_pressure = True, False, False
+      self.c1_ob_active, self.c1_ob_release, self.c1_ob_pressure, self.c1_ob_deep = True, False, False, False
       reason = "stop" if CC.hudControl.stopBraking and not CC.hudControl.leadBraking else "lead"
       carlog.warning(f"volvo_c1_op_brake start at {CS.out.vEgo * 3.6:.1f} km/h, planner {CC.actuators.accel:+.2f}, {reason}")
     if brake_test or not CC.longActive:
@@ -330,7 +346,13 @@ class CarController(CarControllerBase):
       # step 2b/2c: the planner's braking, never deeper than C1_OP_BRAKE_ACCEL_MIN actual; back to coasting once the need
       # ends or a condition fails, ramping up at the normal jerk limit, then the normal path takes over
       braking = op_brake_ok and op_want < CCP.C1_OP_BRAKE_EXIT
-      target = max(op_want, CCP.C1_OP_BRAKE_ACCEL_MIN) if braking else CCP.C1_LONG_ACCEL_MIN
+      deep = (CC.actuators.accel < CCP.C1_OP_BRAKE_DEEP_MIN or (self.c1_ob_stop and stop_decel > CCP.C1_OP_STOP_DEEP_FROM))
+      if braking and deep and not self.c1_ob_deep:
+        self.c1_ob_deep = True
+        carlog.warning(f"volvo_c1_op_brake deep at {CS.out.vEgo * 3.6:.1f} km/h, planner {CC.actuators.accel:+.2f}, " +
+                       f"stop decel {stop_decel:.2f}")
+      floor = CCP.C1_OP_BRAKE_DEEP_MIN if self.c1_ob_deep else CCP.C1_OP_BRAKE_ACCEL_MIN
+      target = max(op_want, floor) if braking else CCP.C1_LONG_ACCEL_MIN
       self.c1_ob_pressure |= getattr(CS, "c1_brake_pressure", 0) > CCP.C1_BRAKE_TEST_PRESSURE_SEEN
       onset = braking and not self.c1_ob_pressure
       if braking:

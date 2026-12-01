@@ -181,6 +181,16 @@ static bool volvo_c1_brake_test = false;
 // forwarded to the camera.
 #define VOLVO_C1_BRAKE_RELAY_WINDOW_US 300000U  // after OP's last braking 0x160
 #define VOLVO_C1_BRAKE_RELAY_HOLD_US 25000U     // forwarding pauses this long after each relayed frame (0x1B0 is 50 Hz)
+
+// City Safety / collision warning lockout. The camera's FSM0 (0x30) byte 3 bits 1-0 (FCWSomething) are set while it
+// warns of a collision (route 00000030 at 379.1 s, the car's red warning lights; never set otherwise, while a
+// self-cancel shows as 0x10). Its automatic braking follows the warning, and we have never logged which bits of
+// 0x160/0x280 it uses. So from the warning on, for VOLVO_C1_CAM_ALERT_HOLD_US, the camera's own 0x160, 0x280 and FSM0
+// reach the car untouched, and the car's 0x1B0 the camera: OP's frames and relays are refused and nothing is blocked.
+#define VOLVO_C1_CAM_ALERT_BITS 0x03U
+#define VOLVO_C1_CAM_ALERT_HOLD_US 3000000U
+static bool volvo_c1_cam_alert = false;
+static uint32_t volvo_c1_cam_alert_ts = 0U;
 static VolvoC1CamFrames volvo_c1_brake_frames;
 static bool volvo_c1_op_braked = false;
 static uint32_t volvo_c1_op_brake_ts = 0U;
@@ -292,6 +302,10 @@ static bool volvo_c1_recent(bool seen, uint32_t ts, uint32_t max_us) {
   return seen && (safety_get_ts_elapsed(microsecond_timer_get(), ts) <= max_us);
 }
 
+static bool volvo_c1_cam_alert_active(void) {
+  return volvo_c1_recent(volvo_c1_cam_alert, volvo_c1_cam_alert_ts, VOLVO_C1_CAM_ALERT_HOLD_US);
+}
+
 // Resume (and Cancel) relay to the camera. OP's Resume goes out on the car side (bus 0) only, and the car's own CCButtons keep
 // reaching the camera unpressed: on route 00000024 the hold released, the car pulled away and the camera dropped
 // ACC 1.4 s later (FSM0 byte 3 = 0x10), while a driver's Resume, which the camera sees pressed, never did. While OP
@@ -398,6 +412,10 @@ static void volvo_c1_rx_hook(const CANPacket_t *msg) {
     volvo_c1_cam_frames_store(&volvo_c1_fsm0_frames, msg);
   }
   if ((msg->bus == VOLVO_PARTY_BUS) && (msg->addr == VOLVO_C1_FSM_0)) {
+    if ((msg->data[3] & VOLVO_C1_CAM_ALERT_BITS) != 0U) {
+      volvo_c1_cam_alert = true;
+      volvo_c1_cam_alert_ts = microsecond_timer_get();
+    }
     // Signals: ACCStatusOnOff (bit 57), ACCStatusActive (bit 58)
     acc_main_on = GET_BIT(msg, 57U);
     volvo_c1_acc_active = GET_BIT(msg, 58U);
@@ -573,6 +591,12 @@ static bool volvo_c1_tx_hook(const CANPacket_t *msg) {
     }
   }
 
+  if ((msg->addr == VOLVO_C1_ACC_REQUEST) || (msg->addr == VOLVO_C1_ACC_MODE) ||
+      ((msg->addr == VOLVO_C1_BRAKE_MESSAGES) && (msg->bus == VOLVO_PARTY_BUS)) ||
+      ((msg->addr == VOLVO_C1_FSM_0) && (msg->bus == VOLVO_MAIN_BUS))) {
+    tx &= !volvo_c1_cam_alert_active();
+  }
+
   if (msg->addr == VOLVO_C1_ACC_REQUEST) {
     tx &= volvo_c1_long_allowed() && volvo_c1_acc_request_tx_ok(msg);
     if (tx) {
@@ -621,6 +645,9 @@ static bool volvo_c1_fwd_hook(int bus_num, int addr) {
                             volvo_c1_brake_test && volvo_c1_recent(volvo_c1_fsm0_relayed, volvo_c1_fsm0_relay_ts, VOLVO_C1_BRAKE_RELAY_HOLD_US);
   const bool relayed_buttons = ((unsigned int)bus_num == VOLVO_MAIN_BUS) && ((unsigned int)addr == VOLVO_C1_BUTTONS) &&
                                volvo_c1_recent(volvo_c1_resume_sent, volvo_c1_resume_ts, VOLVO_C1_BUTTON_RELAY_HOLD_US);
+  if (volvo_c1_cam_alert_active() && ((op_sends && ((unsigned int)bus_num == VOLVO_PARTY_BUS)) || relayed_brake || relayed_fsm0)) {
+    return false;  // the collision warning lockout: the camera's frames and the car's 0x1B0 always get through
+  }
   return (((unsigned int)bus_num == VOLVO_PARTY_BUS) && op_sends && volvo_c1_long_allowed()) || relayed_brake || relayed_fsm0 ||
          relayed_buttons;
 }
@@ -632,6 +659,7 @@ static safety_config volvo_c1_init(uint16_t param) {
   volvo_c1_cam_frames_clear(&volvo_c1_brake_frames);
   volvo_c1_cam_frames_clear(&volvo_c1_fsm0_frames);
   volvo_c1_fsm0_relayed = false;
+  volvo_c1_cam_alert = false;
   volvo_c1_op_braked = false;
   volvo_c1_relayed = false;
   volvo_c1_pressure_bits = false;

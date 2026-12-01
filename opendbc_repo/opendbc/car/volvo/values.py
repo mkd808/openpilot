@@ -150,6 +150,17 @@ class CarControllerParams:
   # at the line (hudControl.stopDecel, from the model's horizon), never gentler than C1_OP_STOP_BRAKE_FLOOR, still
   # within C1_OP_BRAKE_ACCEL_MIN. It also starts at the stop signal rather than waiting for the planner's -0.55.
   C1_OP_STOP_BRAKE_FLOOR = 0.8  # m/s^2
+  # Once braking, OP keeps on below C1_OP_BRAKE_MIN_SPEED / C1_OP_STOP_BRAKE_MIN_SPEED down to C1_LONG_HANDOFF_MIN_SPEED
+  # (route 00000030 at 378.7 s: OP let go at 18.8 km/h behind a slowing car while the camera asked to accelerate; FCW,
+  # the driver braked hard). Below C1_LONG_HANDOFF_SPEED the handoff hands a stop the camera won't make to the driver.
+  # Deeper braking, to C1_OP_BRAKE_DEEP_MIN (tested in 2c stage 1, "firm"), for the rest of that braking once a stop
+  # needs more than C1_OP_STOP_DEEP_FROM (route 00000030 at 283 s: seen 61 m out at 40 km/h) or the planner wants more
+  # than C1_OP_BRAKE_DEEP_MIN (route 00000030 at 378 s: -2.6 wanted).
+  C1_OP_BRAKE_DEEP_MIN = -2.0  # m/s^2
+  C1_OP_STOP_DEEP_FROM = 1.5  # m/s^2 of hudControl.stopDecel
+  # City Safety: the camera's collision warning (FSM0 byte 3 bits 1-0) hands its frames back for this long (volvo_c1.h
+  # VOLVO_C1_CAM_ALERT_HOLD_US refuses OP's meanwhile)
+  C1_CAM_ALERT_FRAMES = 300
   C1_BRAKE_TEST_EASE = 0.5  # m/s^2
   C1_BRAKE_TEST_PRESSURE_SEEN = 10  # 0x1B0 BrakePress0 counts: pressure has started building
   # Test 5: while the camera brakes, 0x280 byte 5 (SpeedTarget) is the speed it brakes towards (about the lead's speed,
