@@ -411,6 +411,7 @@ struct CarControl {
     leadBraking @11: Bool;  # the longitudinal plan follows a lead (not the set speed, a speed limit or a curve)
     stopBraking @12: Bool;  # the longitudinal plan slows for a stop (a stop sign or a red light), not a lead
     stopDecel @13: Float32;  # m/s^2 (positive), the steady decel that stops at that stop's line; 0 when unknown
+    planAccelAhead @14: Float32;  # m/s^2, the longitudinal plan's lowest accel 0.5-2 s ahead; 0 when unknown
 
     # not used with the dash, TODO: separate structs for dash UI and device UI
     audibleAlert @5: AudibleAlert;

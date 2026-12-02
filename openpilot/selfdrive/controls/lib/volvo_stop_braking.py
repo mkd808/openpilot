@@ -8,6 +8,8 @@ for a stop. Two Starpilot signals count, each only while fresh:
   - Force Stop (Enhanced Stops) is forcing a stop (a confirmed stop sign or light): its episode is running
 """
 
+import numpy as np
+
 FRESH_NS = 500_000_000
 CEM_STOP_REASON = 'cem_stop'
 
@@ -71,3 +73,20 @@ class StopDecel:
     elif now_ns - self.at_ns > HOLD_NS:
       self.value = 0.
     return self.value
+
+
+# Easing in (V40): OP's hydraulic braking from cruising builds pressure 1.4-2.5 s later, but 0.26-0.5 s once the car
+# already slows (routes 2e-31; the camera engine-brakes first, then adds its flags). The plan's lowest accel 0.5-2 s ahead
+# tells the car side braking is coming, so it can engine-brake first.
+AHEAD_FROM_S, AHEAD_TO_S = 0.5, 2.0
+
+
+def plan_accel_ahead(accels, t_idxs) -> float:
+  try:
+    n = len(accels)
+    if n < 2:
+      return 0.
+    ts = [AHEAD_FROM_S + (AHEAD_TO_S - AHEAD_FROM_S) * i / 6 for i in range(7)]
+    return float(min(np.interp(ts, t_idxs[:n], list(accels))))
+  except (TypeError, ValueError):
+    return 0.

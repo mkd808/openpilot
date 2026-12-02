@@ -141,7 +141,7 @@ class Drive:
 
   def step(self, accel, request=FSM2_DRIVE, mode=FSM4_DRIVE_FRAME, long_active=True, enabled=True, standstill=False, v_ego=20.,
            lka=False, lead=False, gas=False, brake_msg=None, fsm0=None, a_ego=0., lead_braking=None, stop_braking=False,
-           stop_decel=0.):
+           stop_decel=0., plan_ahead=0.):
     for addr, dat in ((FSM2, request), (FSM4, mode)):
       lib.safety_rx_hook(packet((addr, dat, 2)))
     if brake_msg is not None:
@@ -161,6 +161,7 @@ class Drive:
     cc.hudControl.leadBraking = lead if lead_braking is None else lead_braking
     cc.hudControl.stopBraking = stop_braking
     cc.hudControl.stopDecel = stop_decel
+    cc.hudControl.planAccelAhead = plan_ahead
     _, sends = self.cc.update(cc.as_reader(), cs, 0)
     long_sends = [(a, d, b) for a, d, b in sends if a in (FSM2, FSM4)]
     for msg in long_sends:
@@ -980,3 +981,50 @@ def test_no_takeover_without_op_braking(monkeypatch):
   for _ in range(5):
     out = drive.step(-2.4, request=FSM2_EASING, v_ego=30 / 3.6, lead=True)
   assert not drive.cc.c1_ob_active and out[FSM2] == FSM2_EASING
+
+
+
+def flags(out) -> bool:
+  return bool(out[FSM2][2] & 0x20 or out[FSM2][5] & 0x20)
+
+
+def test_ease_in_engine_brakes_before_op_braking(op_flag):
+  # routes 2e-31: from cruising OP's hydraulic braking built pressure 1.4-2.5 s later, once the car already slowed
+  # 0.26-0.5 s. With braking expected 0.5-2 s ahead, OP engine-brakes first like the camera: brake mode, no flags
+  drive = Drive(param=50)
+  out = op_brake(drive, 100, accel=-0.2, v_ego=40 / 3.6, plan_ahead=-0.6)
+  assert drive.cc.c1_ease_in and not drive.cc.c1_ob_active
+  assert out[FSM4][6] & 0x3 == LongMode.BRAKE and out[FSM4][7] == 0 and not flags(out)
+  assert (out[FSM2][7] & 0x7F) - 64 == -6  # C1_LONG_ACCEL_MIN, -0.48
+  # then the plan brakes: OP's braking carries on from there, flags at once
+  out = op_brake(drive, 5, accel=-0.8, v_ego=40 / 3.6, plan_ahead=-0.9)
+  assert drive.cc.c1_ob_active and not drive.cc.c1_ease_in and braking(out)
+
+
+def test_ease_in_ends_when_the_plan_clears(op_flag):
+  drive = Drive(param=50)
+  op_brake(drive, 50, accel=-0.2, v_ego=40 / 3.6, plan_ahead=-0.6)
+  op_brake(drive, 5, accel=-0.2, v_ego=40 / 3.6, plan_ahead=-0.35)
+  assert drive.cc.c1_ease_in  # hysteresis
+  out = op_brake(drive, 5, accel=0.3, v_ego=40 / 3.6, plan_ahead=-0.1)
+  assert not drive.cc.c1_ease_in and out[FSM4][6] & 0x3 != LongMode.BRAKE and not flags(out)
+
+
+@pytest.mark.parametrize("kwargs", [
+  dict(plan_ahead=-0.3),  # nothing much expected
+  dict(plan_ahead=-0.6, v_ego=15 / 3.6),  # below OP braking's 20 km/h
+  dict(plan_ahead=-0.6, lead=False),  # no lead
+  dict(plan_ahead=-0.6, gas=True),
+])
+def test_no_ease_in(op_flag, kwargs):
+  drive = Drive(param=50)
+  out = op_brake(drive, 100, **{"accel": -0.2, "v_ego": 40 / 3.6, **kwargs})
+  assert not drive.cc.c1_ease_in and not flags(out)
+
+
+def test_no_ease_in_without_op_braking(monkeypatch):
+  import opendbc.car.volvo.carcontroller as carcontroller
+  monkeypatch.setattr(carcontroller.os.path, "exists", lambda path: False)
+  drive = Drive(param=50)
+  out = op_brake(drive, 100, accel=-0.2, v_ego=40 / 3.6, plan_ahead=-0.6)
+  assert not drive.cc.c1_ease_in and out[FSM4][6] & 0x3 != LongMode.BRAKE

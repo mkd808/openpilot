@@ -48,3 +48,9 @@ def test_stop_decel_holds_through_a_missing_horizon():
   assert held > 1.  # kept within a second
   assert d.update(1_100_000_000, True, 11., None) == 0.  # then gone
   assert d.update(1_200_000_000, False, 11., 50.) == 0.  # never outside a stop
+
+
+def test_plan_accel_ahead():
+  t = [0., 0.5, 1.0, 1.5, 2.0, 2.5]
+  assert sb.plan_accel_ahead([0., 0., -0.2, -0.6, -0.9, -1.2], t) == -0.9  # lowest within 0.5-2 s
+  assert sb.plan_accel_ahead([], t) == 0.

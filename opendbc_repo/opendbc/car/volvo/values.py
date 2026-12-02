@@ -163,6 +163,12 @@ class CarControllerParams:
   # instead of waiting for the camera's request to rise (route 00000031 at 387.5 s: pressure fell to 0 for 0.7 s with
   # OP's plan at -2.4 behind a slowing car).
   C1_OP_TAKEOVER_MARGIN = 0.2  # m/s^2
+  # Easing in: OP's braking from cruising builds pressure 1.4-2.5 s after its request, but 0.26-0.5 s once the car
+  # already slows (routes 2e-31; the camera engine-brakes first, then adds its flags). So once the plan expects braking
+  # behind a lead (hudControl.planAccelAhead below C1_EASE_IN_FROM), OP engine-brakes first: brake mode without the
+  # hydraulic flags at C1_LONG_ACCEL_MIN, as the camera does. No brake lights; it ends once the plan clears C1_EASE_IN_EXIT.
+  C1_EASE_IN_FROM = -0.4  # m/s^2
+  C1_EASE_IN_EXIT = -0.3
   # City Safety: the camera's collision warning (FSM0 byte 3 bits 1-0) hands its frames back for this long (volvo_c1.h
   # VOLVO_C1_CAM_ALERT_HOLD_US refuses OP's meanwhile)
   C1_CAM_ALERT_FRAMES = 300

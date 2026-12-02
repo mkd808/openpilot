@@ -57,6 +57,7 @@ class CarController(CarControllerBase):
     self.c1_ob_pressure = False  # this OP braking has built brake pressure (0x1B0)
     self.c1_ob_deep = False  # this OP braking may go to C1_OP_BRAKE_DEEP_MIN
     self.c1_cam_alert_frame = None  # the camera's last collision warning (City Safety)
+    self.c1_ease_in = False  # engine braking ahead of OP's braking behind a lead (C1_EASE_IN_FROM)
 
   def update(self, CC, CS, now_nanos):
     can_sends = []
@@ -322,6 +323,14 @@ class CarController(CarControllerBase):
     if brake_test or not CC.longActive:
       self.c1_ob_active = False
 
+    # easing in ahead of OP's braking behind a lead: allowed as OP braking is, but not braking yet
+    ahead = float(getattr(CC.hudControl, 'planAccelAhead', 0.))
+    lead_ok = op_brake_ok and not self.c1_ob_stop and not cam_brakes
+    ease_in = lead_ok and not self.c1_ob_active and ahead < (CCP.C1_EASE_IN_EXIT if self.c1_ease_in else CCP.C1_EASE_IN_FROM)
+    if ease_in and not self.c1_ease_in:
+      carlog.warning(f"volvo_c1_ease_in at {CS.out.vEgo * 3.6:.1f} km/h, plan {CC.actuators.accel:+.2f}, ahead {ahead:+.2f}")
+    self.c1_ease_in = ease_in
+
     if not CC.longActive:
       self.c1_long_was_active = False
       if not CC.enabled:
@@ -387,6 +396,8 @@ class CarController(CarControllerBase):
         carlog.warning(f"volvo_c1_op_brake end at {CS.out.vEgo * 3.6:.1f} km/h")
     elif not cam_owns:
       accel = min(max(CC.actuators.accel, CCP.C1_LONG_ACCEL_MIN), CCP.C1_LONG_ACCEL_MAX)
+      if self.c1_ease_in:
+        accel = CCP.C1_LONG_ACCEL_MIN
       if CCP.C1_LONG_CAMERA_CAP:
         accel = min(accel, max(self.c1_cam_accel, CCP.C1_LONG_ACCEL_MIN))
       # ramp from the last request, within OP's range: after the camera's braking that is OP's floor
@@ -395,6 +406,8 @@ class CarController(CarControllerBase):
       self.c1_accel = accel
       mode = c1_next_long_mode(self.c1_long_mode, accel)
       self.c1_long_mode = LongMode.COAST if mode == LongMode.BRAKE else mode
+      if self.c1_ease_in and accel < 0.:
+        self.c1_long_mode = LongMode.BRAKE  # engine braking in brake mode, without the hydraulic flags
 
     test_flags = brake_test and not self.c1_bt_release
     op_flags = self.c1_ob_active and not self.c1_ob_release
