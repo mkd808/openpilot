@@ -168,6 +168,10 @@ class CarControllerParams:
   # behind a lead (hudControl.planAccelAhead below C1_EASE_IN_FROM), OP engine-brakes first: brake mode without the
   # hydraulic flags at C1_LONG_ACCEL_MIN, as the camera does. No brake lights; it ends once the plan clears C1_EASE_IN_EXIT.
   C1_EASE_IN_FROM = -0.4  # m/s^2
+  # OP braking's overshoot limiter drops the hydraulic flags only this much past the target. Below it the request is only
+  # eased: route 00000032 at 230.5 s, flags dropped at 0.36 past -1.14 vented the pressure (65 -> 0) and it took 2 s
+  # to come back with OP asking -1.6 to -1.9. The LKA brake test keeps C1_BRAKE_TEST_OVERSHOOT.
+  C1_OP_BRAKE_OVERSHOOT = 0.8  # m/s^2 (route 0000001b: -0.96 asked, -2.4 reached)
   C1_EASE_IN_EXIT = -0.3
   # City Safety: the camera's collision warning (FSM0 byte 3 bits 1-0) hands its frames back for this long (volvo_c1.h
   # VOLVO_C1_CAM_ALERT_HOLD_US refuses OP's meanwhile)

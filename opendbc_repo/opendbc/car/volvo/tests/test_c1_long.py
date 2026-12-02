@@ -738,9 +738,11 @@ def test_op_brake_ramps_out_when_the_lead_goes(op_flag):
 def test_op_brake_overshoot_release(op_flag):
   drive = Drive(param=50)
   op_brake(drive, 200)
-  out = op_brake(drive, 1, a_ego=-1.9)  # 0.4 harder than the -1.5 target: eased off, flags kept (release at 0.45)
+  # route 00000032 at 230.5 s: flags dropped at 0.36 past the target vented the pressure for 2 s. Now only eased up
+  # to C1_OP_BRAKE_OVERSHOOT (0.8) past it
+  out = op_brake(drive, 1, a_ego=-2.2)  # 0.7 harder than the -1.5 target: eased off, flags kept
   assert not drive.cc.c1_ob_release and braking(out)
-  out = op_brake(drive, 1, a_ego=-2.0)  # 0.5 harder
+  out = op_brake(drive, 1, a_ego=-2.4)  # 0.9 harder
   assert drive.cc.c1_ob_release and out[FSM2][2] & 0x20 == 0
   out = op_brake(drive, 1, a_ego=-1.45)
   assert not drive.cc.c1_ob_release and braking(out)
@@ -1028,3 +1030,15 @@ def test_no_ease_in_without_op_braking(monkeypatch):
   drive = Drive(param=50)
   out = op_brake(drive, 100, accel=-0.2, v_ego=40 / 3.6, plan_ahead=-0.6)
   assert not drive.cc.c1_ease_in and out[FSM4][6] & 0x3 != LongMode.BRAKE
+
+
+
+def test_stop_braking_holds_on_when_the_model_loses_the_line(stop_flag):
+  # route 00000033 at 115.8 s: at 11 km/h stopDecel was gone and the planner asked -0.5; OP let go, no handoff, the
+  # car coasted 2 s. While the stop signal lasts OP keeps at least -0.8, and the handoff hands the stop over
+  drive = Drive(param=50)
+  stop_brake(drive, 200, accel=-1.2, v_ego=30 / 3.6, stop_decel=1.2)
+  out = stop_brake(drive, 30, accel=-0.5, v_ego=11 / 3.6, stop_decel=0.)
+  assert drive.cc.c1_ob_active and braking(out)
+  stop_brake(drive, CarControllerParams.C1_LONG_HANDOFF_PERSIST_FRAMES, accel=-0.5, v_ego=11 / 3.6, stop_decel=0.)
+  assert drive.cc.c1_handoff

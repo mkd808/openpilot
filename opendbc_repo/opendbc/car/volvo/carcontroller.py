@@ -207,10 +207,12 @@ class CarController(CarControllerBase):
     return float(np.interp(target, CCP.C1_BRAKE_ACCEL_BP, CCP.C1_BRAKE_REQUEST_V)) + ease
 
   @staticmethod
-  def _c1_brake_release(target, a_ego, released) -> bool:
+  def _c1_brake_release(target, a_ego, released, overshoot=None) -> bool:
     """Overshoot limiter: the flags drop while the car brakes much harder than target, and come back near it."""
     CCP = CarControllerParams
-    if a_ego < target - max(CCP.C1_BRAKE_TEST_OVERSHOOT, CCP.C1_BRAKE_OVERSHOOT_PER_MPS2 * abs(target)):
+    if overshoot is None:
+      overshoot = max(CCP.C1_BRAKE_TEST_OVERSHOOT, CCP.C1_BRAKE_OVERSHOOT_PER_MPS2 * abs(target))
+    if a_ego < target - overshoot:
       return True
     if a_ego > target - max(CCP.C1_BRAKE_TEST_REAPPLY, CCP.C1_BRAKE_REAPPLY_PER_MPS2 * abs(target)):
       return False
@@ -297,7 +299,8 @@ class CarController(CarControllerBase):
     cam_grace = self.c1_cam_brake_frame is not None and self.frame - self.c1_cam_brake_frame < CCP.C1_LONG_HANDOFF_CAM_GRACE_FRAMES
     wish = (CC.enabled and CC.longActive and not CS.out.standstill and
             CCP.C1_LONG_HANDOFF_MIN_SPEED <= CS.out.vEgo < CCP.C1_LONG_HANDOFF_SPEED and
-            CC.actuators.accel < CCP.C1_LONG_HANDOFF_ACCEL and not cam_brakes and not cam_grace and self.c1_cam_accel > 0.)
+            (CC.actuators.accel < CCP.C1_LONG_HANDOFF_ACCEL or (self.c1_ob_active and self.c1_ob_stop)) and
+            not cam_brakes and not cam_grace and self.c1_cam_accel > 0.)
     self.c1_handoff_wish_frames = self.c1_handoff_wish_frames + 1 if wish else 0
     if not CC.enabled:
       self.c1_handoff = self.c1_handoff_gave_up = False
@@ -314,7 +317,9 @@ class CarController(CarControllerBase):
     # what OP wants: the planner's accel, and for a stop at least the steady decel that stops at the line
     op_want = CC.actuators.accel
     stop_decel = float(getattr(CC.hudControl, 'stopDecel', 0.))
-    if op_brake_ok and self.c1_ob_stop and stop_decel > 0.:
+    # for a stop at least C1_OP_STOP_BRAKE_FLOOR until its signal ends, also once the model loses the line close to it
+    # (route 00000033 at 115.8 s: stopDecel gone at 11 km/h, the planner at -0.5, OP let go and the car coasted)
+    if op_brake_ok and self.c1_ob_stop:
       op_want = min(op_want, -max(stop_decel, CCP.C1_OP_STOP_BRAKE_FLOOR))
     if op_brake_ok and op_want < CCP.C1_OP_BRAKE_ENTER and not self.c1_ob_active:
       self.c1_ob_active, self.c1_ob_release, self.c1_ob_pressure, self.c1_ob_deep = True, False, False, False
@@ -379,7 +384,7 @@ class CarController(CarControllerBase):
         # the brake module's 1.3-2.4 s build-up start at once (route 0000002e: eased, OP coasted 0.2-1.8 s first)
         goal = (float(np.interp(target, CCP.C1_BRAKE_ACCEL_BP, CCP.C1_BRAKE_REQUEST_V)) if onset else
                 self._c1_brake_request(target, CS.out.aEgo))
-        released = self._c1_brake_release(target, CS.out.aEgo, self.c1_ob_release)
+        released = self._c1_brake_release(target, CS.out.aEgo, self.c1_ob_release, CCP.C1_OP_BRAKE_OVERSHOOT)
         if released and not self.c1_ob_release:
           carlog.warning(f"volvo_c1_op_brake overshoot release at {CS.out.aEgo:+.2f} m/s^2, target {target:+.2f}")
         self.c1_ob_release = released

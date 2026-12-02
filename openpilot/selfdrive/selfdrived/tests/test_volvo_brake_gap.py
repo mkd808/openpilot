@@ -79,7 +79,7 @@ def test_brake_alert_at_the_stop_handoff():
   {'stop_braking': False},  # slowing for a lead or a limit: the camera's stop, or no stop at all
   {'v_ego': 20 / 3.6},  # above 15 km/h OP still brakes for the stop itself
   {'v_ego': 1 / 3.6},  # stopped
-  {'desired_accel': -0.5},  # OP doesn't really want to stop
+  {'desired_accel': -0.2},  # OP doesn't really want to stop
   {'long_active': False},  # ACC off: the driver has it
 ])
 def test_no_brake_alert(change):

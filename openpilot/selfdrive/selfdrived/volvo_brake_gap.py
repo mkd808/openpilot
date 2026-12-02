@@ -60,7 +60,9 @@ class BrakeGapWarning:
 # sign or a light there, whatever ACC does.
 STOP_HANDOFF_SPEED = 15 / 3.6  # m/s, CarControllerParams.C1_OP_STOP_BRAKE_MIN_SPEED
 STOP_HANDOFF_MIN_SPEED = 2 / 3.6
-STOP_HANDOFF_WANT = -0.8  # m/s^2, CarControllerParams.C1_LONG_HANDOFF_ACCEL
+# any real stop wish: near the line the planner may ask only -0.4 to -0.6 while OP still brakes for the stop (route
+# 00000033 at 115.8 s), and the car side hands a stop over whatever the planner asks
+STOP_HANDOFF_WANT = -0.3  # m/s^2
 STOP_HANDOFF_HOLD_S = 0.3
 
 
