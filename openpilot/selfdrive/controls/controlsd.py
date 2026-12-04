@@ -805,6 +805,10 @@ class Controls:
     hudControl.leadVisible = self.longitudinal_inputs.lead_visible(hudControl.leadVisible)
     hudControl.leadDistanceBars = self.sm['selfdriveState'].personality.raw + 1
     hudControl.leadBraking = self.sm['longitudinalPlan'].longitudinalPlanSource in LEAD_PLAN_SOURCES
+    if getattr(self, 'volvo_v40', False) and not hudControl.leadBraking and self.sm.seen['radarState']:
+      lead_one = self.sm['radarState'].leadOne
+      hudControl.leadBraking = volvo_stop_braking.closing_lead(bool(lead_one.present), float(lead_one.vRel),
+                                                               float(CC.actuators.accel))
     if getattr(self, 'volvo_v40', False):
       now_ns = time.monotonic_ns()
       hudControl.stopBraking = volvo_stop_braking.from_sm(self.sm, now_ns)

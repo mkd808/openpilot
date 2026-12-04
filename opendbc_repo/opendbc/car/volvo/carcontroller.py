@@ -58,6 +58,7 @@ class CarController(CarControllerBase):
     self.c1_ob_deep = False  # this OP braking may go to C1_OP_BRAKE_DEEP_MIN
     self.c1_cam_alert_frame = None  # the camera's last collision warning (City Safety)
     self.c1_ease_in = False  # engine braking ahead of OP's braking behind a lead (C1_EASE_IN_FROM)
+    self.c1_cam_hydraulic_frame = None  # the camera's last hydraulic braking frame (C1_CAM_RELEASE_GUARD_FRAMES)
 
   def update(self, CC, CS, now_nanos):
     can_sends = []
@@ -281,7 +282,12 @@ class CarController(CarControllerBase):
         self.c1_cam_mode = LongMode(raw_mode)
     cam_hydraulic = any(f["ACC_BrakeRequest"] or f["ACC_BrakeRequest_B"] for f in request_frames)
     cam_brakes = cam_hydraulic or self.c1_cam_accel < CCP.C1_LONG_ACCEL_MIN
-    if cam_brakes and not cam_hydraulic and not self.c1_bt_active and self._c1_op_brake_allowed(CC, CS, False):
+    if cam_hydraulic:
+      self.c1_cam_hydraulic_frame = self.frame
+    cam_releasing = (self.c1_cam_hydraulic_frame is not None and
+                     self.frame - self.c1_cam_hydraulic_frame <= CCP.C1_CAM_RELEASE_GUARD_FRAMES)
+    if (cam_brakes and not cam_hydraulic and not cam_releasing and not self.c1_bt_active and
+        self._c1_op_brake_allowed(CC, CS, False)):
       # the camera engine-brakes (or eases out of its braking): OP takes over if it wants clearly more (C1_OP_TAKEOVER_MARGIN)
       want = CC.actuators.accel
       if self.c1_ob_stop and getattr(CC.hudControl, 'stopDecel', 0.) > 0.:
@@ -415,7 +421,7 @@ class CarController(CarControllerBase):
         self.c1_long_mode = LongMode.BRAKE  # engine braking in brake mode, without the hydraulic flags
 
     test_flags = brake_test and not self.c1_bt_release
-    op_flags = self.c1_ob_active and not self.c1_ob_release
+    op_flags = self.c1_ob_active and not self.c1_ob_release and not cam_releasing
     self.c1_bt_flags = (test_flags or op_flags) and not cam_owns and self.c1_long_mode == LongMode.BRAKE and self.c1_accel < 0.
     sends = []
     for frame in request_frames:
