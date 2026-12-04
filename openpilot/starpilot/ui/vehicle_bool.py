@@ -4,7 +4,8 @@ VEHICLE_BOOL_KEYS = frozenset(("AlphaLongitudinalEnabled", "SubaruAvhStartup", "
                               "GMPedalLongitudinal", "DisableOpenpilotLongitudinal", "LongPitch", "VoltSNG", "SNGHack", "GMAutoHold", "VoltOnePedalMode",
                               "TeslaCoopSteering", "TeslaAOLScreenTap", "TeslaAOLDisengageOnBrake",
                               "RemoteStartBootsComma", "HKGRemoteStartBootsComma", "IgnoreIgnitionLine", "TeslaWakeOnCAN",
-                              "VolvoC1ResumeAssist", "VolvoC1BrakeTest", "VolvoC1OpBraking", "VolvoC1OpStopBraking"))
+                              "VolvoC1ResumeAssist", "VolvoC1BrakeTest", "VolvoC1OpBraking", "VolvoC1OpStopBraking",
+                              "VolvoNvmeStorage"))
 
 
 def confirmation_question(request):
@@ -61,6 +62,11 @@ def confirmation_question(request):
     if request.value == "On":
       return "Turn on Volvo V40 Resume Assist? StarPilot will press Resume for stock ACC when the lead pulls away from a standstill."
     return "Turn off Volvo V40 Resume Assist? You will press Resume yourself after a stock ACC stop."
+  if request.key == "VolvoNvmeStorage":
+    if request.value == "On":
+      return ("Record drives to the NVMe drive after the next reboot? If openpilot then reports loggerd not running " +
+              "or won't engage right after going onroad, turn this off again.")
+    return "Record drives to internal storage after the next reboot? Drives on the NVMe drive stay on it."
   if request.key == "VolvoC1OpStopBraking":
     if request.value == "On":
       return ("Turn on Volvo V40 OP braking for stops (test)? When StarPilot slows for a stop sign or a red light it " +

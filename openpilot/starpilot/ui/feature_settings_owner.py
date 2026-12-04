@@ -1010,6 +1010,10 @@ class FeatureSettingsOwner:
       volvo_op_stop_braking_capability = volvo_op_stop_braking.capability(self)
       if volvo_op_stop_braking_capability is not None:
         rows.append(volvo_op_stop_braking.row(self, parked, volvo_op_stop_braking_capability))
+      from openpilot.starpilot.car.volvo import nvme_storage_settings as volvo_nvme
+      volvo_nvme_capability = volvo_nvme.capability(self)
+      if volvo_nvme_capability is not None:
+        rows.append(volvo_nvme.row(self, parked, volvo_nvme_capability))
       software_capability = self._subaru_software_capability()
       if software_capability is not None:
         row = self._bool_row("SubaruRedneckCruise", "Software Cruise Control", parked and self.authority("parked_preferences"),
@@ -1517,6 +1521,9 @@ class FeatureSettingsOwner:
       return apply(self, request)
     if key == "VolvoC1OpStopBraking":
       from openpilot.starpilot.car.volvo.op_stop_braking_settings import apply
+      return apply(self, request)
+    if key == "VolvoNvmeStorage":
+      from openpilot.starpilot.car.volvo.nvme_storage_settings import apply
       return apply(self, request)
     if key in ("VoltSNG", "GMAutoHold", "VoltOnePedalMode"):
       return self._apply_gm_stop(request)
