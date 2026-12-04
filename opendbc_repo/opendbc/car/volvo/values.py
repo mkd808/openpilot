@@ -163,6 +163,12 @@ class CarControllerParams:
   # instead of waiting for the camera's request to rise (route 00000031 at 387.5 s: pressure fell to 0 for 0.7 s with
   # OP's plan at -2.4 behind a slowing car).
   C1_OP_TAKEOVER_MARGIN = 0.2  # m/s^2
+  # ... but never within this long of the camera's own hydraulic braking ending. Route 00000035 at 848.6 s: as the camera
+  # released (its flags and ACCStatusTracking off for a frame before OP's relay set it again) OP's braking carried on; the
+  # brake module had ended the ACC braking (0x1B0 status 5 -> 1, pressure to 0) and ignored it, the ECM flagged (0xB0
+  # byte 2 bit 2) and the camera cancelled with its fault (FSM0 byte 3 0x10), ACC unavailable until an ignition cycle.
+  # The brake module was back to idle (status 0) 1.3 s after the release. OP may still engine-brake meanwhile.
+  C1_CAM_RELEASE_GUARD_FRAMES = 150
   # Easing in: OP's braking from cruising builds pressure 1.4-2.5 s after its request, but 0.26-0.5 s once the car
   # already slows (routes 2e-31; the camera engine-brakes first, then adds its flags). So once the plan expects braking
   # behind a lead (hudControl.planAccelAhead below C1_EASE_IN_FROM), OP engine-brakes first: brake mode without the

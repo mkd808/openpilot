@@ -54,3 +54,12 @@ def test_plan_accel_ahead():
   t = [0., 0.5, 1.0, 1.5, 2.0, 2.5]
   assert sb.plan_accel_ahead([0., 0., -0.2, -0.6, -0.9, -1.2], t) == -0.9  # lowest within 0.5-2 s
   assert sb.plan_accel_ahead([], t) == 0.
+
+
+
+def test_closing_lead():
+  # route 00000035 at 67.8 s: 76 m out, closing at 13.6 m/s, the plan slowing as "cruise"
+  assert sb.closing_lead(True, -13.6, -0.66)
+  assert not sb.closing_lead(True, -1.0, -0.66)  # an ordinary follow: the plan's source decides
+  assert not sb.closing_lead(True, -13.6, 0.2)  # the plan doesn't slow
+  assert not sb.closing_lead(False, -13.6, -0.66)

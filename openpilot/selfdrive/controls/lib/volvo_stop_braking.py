@@ -90,3 +90,13 @@ def plan_accel_ahead(accels, t_idxs) -> float:
     return float(min(np.interp(ts, t_idxs[:n], list(accels))))
   except (TypeError, ValueError):
     return 0.
+
+
+# A car ahead closing fast counts as a lead for OP's braking even while the plan's source is still cruise (route
+# 00000035 at 67.8 s: a car waiting at a roundabout seen 76 m out closing at 13.6 m/s, the plan slowed as "cruise" for
+# 1.2 s before switching to lead0, and OP's lead braking only started then).
+CLOSING_V_REL = -3.0  # m/s
+
+
+def closing_lead(present: bool, v_rel: float, plan_accel: float) -> bool:
+  return bool(present and v_rel < CLOSING_V_REL and plan_accel < 0.)

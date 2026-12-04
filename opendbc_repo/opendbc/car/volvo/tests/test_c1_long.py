@@ -967,7 +967,7 @@ def test_op_takes_over_when_the_camera_eases_out(op_flag, planner, takes_over):
   for _ in range(5):
     drive.step(planner, request=FSM2_BRAKE, v_ego=30 / 3.6, lead=True)  # the camera brakes: its frames go out
   out = None
-  for _ in range(5):
+  for _ in range(CarControllerParams.C1_CAM_RELEASE_GUARD_FRAMES + 5):  # past the camera's release
     out = drive.step(planner, request=FSM2_EASING, v_ego=30 / 3.6, lead=True)
   assert drive.cc.c1_ob_active == takes_over
   assert braking(out) == takes_over  # OP's flags at once, so pressure doesn't fall away
@@ -1042,3 +1042,18 @@ def test_stop_braking_holds_on_when_the_model_loses_the_line(stop_flag):
   assert drive.cc.c1_ob_active and braking(out)
   stop_brake(drive, CarControllerParams.C1_LONG_HANDOFF_PERSIST_FRAMES, accel=-0.5, v_ego=11 / 3.6, stop_decel=0.)
   assert drive.cc.c1_handoff
+
+
+
+def test_no_op_hydraulic_braking_while_the_camera_releases(op_flag):
+  # route 00000035 at 848.6 s: OP's braking right on the camera's release; the brake module ignored it, the ECM flagged
+  # and the camera cancelled with its fault (ACC unavailable until an ignition cycle). No OP flags for 1.5 s after
+  drive = Drive(param=50)
+  for _ in range(5):
+    drive.step(-2.4, request=FSM2_BRAKE, v_ego=30 / 3.6, lead=True)
+  for _ in range(CarControllerParams.C1_CAM_RELEASE_GUARD_FRAMES - 10):
+    out = drive.step(-2.4, request=FSM2_DRIVE, v_ego=30 / 3.6, lead=True)  # released, asking to drive again
+    assert not flags(out)
+  for _ in range(20):
+    out = drive.step(-2.4, request=FSM2_DRIVE, v_ego=30 / 3.6, lead=True)
+  assert braking(out)  # then OP brakes as usual
