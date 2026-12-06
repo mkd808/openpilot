@@ -816,6 +816,10 @@ class Controls:
       hudControl.stopDecel = float(self.volvo_stop_decel.update(now_ns, hudControl.stopBraking, CS.vEgo, horizon))
       hudControl.planAccelAhead = volvo_stop_braking.plan_accel_ahead(self.sm['longitudinalPlan'].accels, ModelConstants.T_IDXS)
       hudControl.planAccel = float(self.sm['longitudinalPlan'].aTarget)
+      if self.sm.seen['radarState']:
+        lead_one = self.sm['radarState'].leadOne
+        hudControl.stoppedLeadDecel = float(volvo_stop_braking.stopped_lead_decel(bool(lead_one.present), float(lead_one.dRel),
+                                                                                  float(CS.vEgo), float(lead_one.vRel)))
     hudControl.visualAlert = self.sm['selfdriveState'].alertHudVisual
 
     hudControl.rightLaneVisible = True

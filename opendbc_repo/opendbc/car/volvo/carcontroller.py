@@ -336,6 +336,11 @@ class CarController(CarControllerBase):
     # (route 00000033 at 115.8 s: stopDecel gone at 11 km/h, the planner at -0.5, OP let go and the car coasted)
     if op_brake_ok and self.c1_ob_stop:
       op_want = min(op_want, -max(stop_decel, CCP.C1_OP_STOP_BRAKE_FLOOR))
+    # a stopped lead: at least the steady decel to the FSM's approach speed, while the plan agrees
+    lead_decel = float(getattr(CC.hudControl, 'stoppedLeadDecel', 0.))
+    stopped_lead = op_brake_ok and not self.c1_ob_stop and lead_decel > 0. and self.c1_want < CCP.C1_STOPPED_LEAD_PLAN
+    if stopped_lead:
+      op_want = min(op_want, -lead_decel)
     if op_brake_ok and op_want < CCP.C1_OP_BRAKE_ENTER and not self.c1_ob_active:
       self.c1_ob_active, self.c1_ob_release, self.c1_ob_pressure, self.c1_ob_deep = True, False, False, False
       reason = "stop" if CC.hudControl.stopBraking and not CC.hudControl.leadBraking else "lead"
@@ -385,7 +390,8 @@ class CarController(CarControllerBase):
       # step 2b/2c: the planner's braking, never deeper than C1_OP_BRAKE_ACCEL_MIN actual; back to coasting once the need
       # ends or a condition fails, ramping up at the normal jerk limit, then the normal path takes over
       braking = op_brake_ok and op_want < CCP.C1_OP_BRAKE_EXIT
-      deep = (self.c1_want < CCP.C1_OP_BRAKE_DEEP_MIN or (self.c1_ob_stop and stop_decel > CCP.C1_OP_STOP_DEEP_FROM))
+      deep = (self.c1_want < CCP.C1_OP_BRAKE_DEEP_MIN or (self.c1_ob_stop and stop_decel > CCP.C1_OP_STOP_DEEP_FROM) or
+              (stopped_lead and lead_decel > CCP.C1_OP_STOP_DEEP_FROM))
       if braking and deep and not self.c1_ob_deep:
         self.c1_ob_deep = True
         carlog.warning(f"volvo_c1_op_brake deep at {CS.out.vEgo * 3.6:.1f} km/h, planner {self.c1_want:+.2f}, " +

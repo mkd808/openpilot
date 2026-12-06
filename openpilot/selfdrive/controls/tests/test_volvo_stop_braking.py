@@ -63,3 +63,13 @@ def test_closing_lead():
   assert not sb.closing_lead(True, -1.0, -0.66)  # an ordinary follow: the plan's source decides
   assert not sb.closing_lead(True, -13.6, 0.2)  # the plan doesn't slow
   assert not sb.closing_lead(False, -13.6, -0.66)
+
+
+
+def test_stopped_lead_decel():
+  # route 00000035 at 135.8 s (FSM stopped and held): 25 km/h, already below the approach speed -> 0, the FSM's
+  assert sb.stopped_lead_decel(True, 32., 25 / 3.6, -25 / 3.6) == 0.
+  # 50 km/h, a stopped car 100 m out: (13.9^2 - 8.3^2) / 2 (100 - 35 - 13.9) = 1.21
+  assert abs(sb.stopped_lead_decel(True, 100., 50 / 3.6, -50 / 3.6) - 1.21) < 0.01
+  assert sb.stopped_lead_decel(True, 100., 50 / 3.6, -5.) == 0.  # the lead moves at 8.9 m/s: not stopped
+  assert sb.stopped_lead_decel(False, 100., 50 / 3.6, -50 / 3.6) == 0.

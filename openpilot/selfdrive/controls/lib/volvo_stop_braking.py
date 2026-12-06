@@ -100,3 +100,19 @@ CLOSING_V_REL = -3.0  # m/s
 
 def closing_lead(present: bool, v_rel: float, plan_accel: float) -> bool:
   return bool(present and v_rel < CLOSING_V_REL and plan_accel < 0.)
+
+
+# Stopped lead (step B): the FSM stops and holds behind a stopped car itself once it is at about 40 km/h or less within
+# about 50 m (routes 25-37: 5 full stops, 3 held, gaps 5-13 m), but at 45-50 km/h it is late or never reacts (route
+# 00000035 at 68 s: 51 km/h, 70 m, the driver braked). So OP brings the car to APPROACH_V by APPROACH_GAP before a
+# stopped lead at the steady decel that does it, allowing BRAKE_DELAY_S at the current speed, and the FSM finishes.
+STOPPED_LEAD_V = 1.5  # m/s, the lead's own speed
+APPROACH_V = 30 / 3.6  # m/s
+APPROACH_GAP = 35.  # m
+
+
+def stopped_lead_decel(present: bool, d_rel: float, v_ego: float, v_rel: float) -> float:
+  if not present or v_ego + v_rel >= STOPPED_LEAD_V or v_ego <= APPROACH_V or d_rel <= 0.:
+    return 0.
+  room = max(d_rel - APPROACH_GAP - v_ego * BRAKE_DELAY_S, MIN_STOP_DISTANCE_M)
+  return (v_ego ** 2 - APPROACH_V ** 2) / (2. * room)
