@@ -58,6 +58,8 @@ class CarController(CarControllerBase):
     self.c1_ob_deep = False  # this OP braking may go to C1_OP_BRAKE_DEEP_MIN
     self.c1_cam_alert_frame = None  # the camera's last collision warning (City Safety)
     self.c1_ease_in = False  # engine braking ahead of OP's braking behind a lead (C1_EASE_IN_FROM)
+    self.c1_want = 0.  # what OP's braking follows: the controller's accel, wind-up limited (C1_PLAN_WINDUP_MARGIN)
+    self.c1_ob_lead_frame = None  # the last frame OP's lead braking had its lead (C1_OP_LEAD_HOLD_FRAMES)
     self.c1_cam_hydraulic_frame = None  # the camera's last hydraulic braking frame (C1_CAM_RELEASE_GUARD_FRAMES)
 
   def update(self, CC, CS, now_nanos):
@@ -241,6 +243,11 @@ class CarController(CarControllerBase):
     keep_on = self.c1_ob_active and CS.out.vEgo >= CCP.C1_LONG_HANDOFF_MIN_SPEED
     lead = (self.c1_ob_armed and CC.hudControl.leadVisible and CC.hudControl.leadBraking and
             (CS.out.vEgo >= CCP.C1_OP_BRAKE_MIN_SPEED or keep_on))
+    if lead:
+      self.c1_ob_lead_frame = self.frame
+    elif (self.c1_ob_armed and keep_on and self.c1_ob_lead_frame is not None and
+          self.frame - self.c1_ob_lead_frame <= CCP.C1_OP_LEAD_HOLD_FRAMES and self.c1_want < CCP.C1_OP_BRAKE_EXIT):
+      lead = True  # the lead dropped out a moment ago and the plan still brakes: carry on
     stop = (self.c1_osb_armed and CC.hudControl.stopBraking and
             (CS.out.vEgo >= CCP.C1_OP_STOP_BRAKE_MIN_SPEED or keep_on))
     self.c1_ob_stop = bool(stop)
@@ -259,6 +266,8 @@ class CarController(CarControllerBase):
     stock ACC (C1_LONG_HANDOFF_SPEED); until ACC is off OP's frames keep going out, also at a standstill."""
     CCP = CarControllerParams
     request_frames, mode_frames = CS.c1_stock_acc_request_frames, CS.c1_stock_acc_mode_frames
+    plan = getattr(CC.hudControl, 'planAccel', None)
+    self.c1_want = CC.actuators.accel if plan is None else max(CC.actuators.accel, float(plan) - CCP.C1_PLAN_WINDUP_MARGIN)
     # City Safety: from the camera's collision warning its own frames reach the car untouched (volvo_c1.h refuses OP's
     # 0x160/0x280 and relays meanwhile), so OP sends none and picks up from the camera's request afterwards
     if any(int(f["FCWSomething"]) >> 1 for f in getattr(CS, "c1_fsm0_frames", [])):
@@ -289,7 +298,7 @@ class CarController(CarControllerBase):
     if (cam_brakes and not cam_hydraulic and not cam_releasing and not self.c1_bt_active and
         self._c1_op_brake_allowed(CC, CS, False)):
       # the camera engine-brakes (or eases out of its braking): OP takes over if it wants clearly more (C1_OP_TAKEOVER_MARGIN)
-      want = CC.actuators.accel
+      want = self.c1_want
       if self.c1_ob_stop and getattr(CC.hudControl, 'stopDecel', 0.) > 0.:
         want = min(want, -max(float(CC.hudControl.stopDecel), CCP.C1_OP_STOP_BRAKE_FLOOR))
       if want < min(self.c1_cam_accel - CCP.C1_OP_TAKEOVER_MARGIN, CCP.C1_OP_BRAKE_ENTER):
@@ -305,7 +314,7 @@ class CarController(CarControllerBase):
     cam_grace = self.c1_cam_brake_frame is not None and self.frame - self.c1_cam_brake_frame < CCP.C1_LONG_HANDOFF_CAM_GRACE_FRAMES
     wish = (CC.enabled and CC.longActive and not CS.out.standstill and
             CCP.C1_LONG_HANDOFF_MIN_SPEED <= CS.out.vEgo < CCP.C1_LONG_HANDOFF_SPEED and
-            (CC.actuators.accel < CCP.C1_LONG_HANDOFF_ACCEL or (self.c1_ob_active and self.c1_ob_stop)) and
+            (self.c1_want < CCP.C1_LONG_HANDOFF_ACCEL or (self.c1_ob_active and self.c1_ob_stop)) and
             not cam_brakes and not cam_grace and self.c1_cam_accel > 0.)
     self.c1_handoff_wish_frames = self.c1_handoff_wish_frames + 1 if wish else 0
     if not CC.enabled:
@@ -321,7 +330,7 @@ class CarController(CarControllerBase):
     brake_test = self._c1_brake_test(CC, CS, cam_brakes)
     op_brake_ok = not brake_test and self._c1_op_brake_allowed(CC, CS, cam_brakes)
     # what OP wants: the planner's accel, and for a stop at least the steady decel that stops at the line
-    op_want = CC.actuators.accel
+    op_want = self.c1_want
     stop_decel = float(getattr(CC.hudControl, 'stopDecel', 0.))
     # for a stop at least C1_OP_STOP_BRAKE_FLOOR until its signal ends, also once the model loses the line close to it
     # (route 00000033 at 115.8 s: stopDecel gone at 11 km/h, the planner at -0.5, OP let go and the car coasted)
@@ -330,7 +339,7 @@ class CarController(CarControllerBase):
     if op_brake_ok and op_want < CCP.C1_OP_BRAKE_ENTER and not self.c1_ob_active:
       self.c1_ob_active, self.c1_ob_release, self.c1_ob_pressure, self.c1_ob_deep = True, False, False, False
       reason = "stop" if CC.hudControl.stopBraking and not CC.hudControl.leadBraking else "lead"
-      carlog.warning(f"volvo_c1_op_brake start at {CS.out.vEgo * 3.6:.1f} km/h, planner {CC.actuators.accel:+.2f}, {reason}")
+      carlog.warning(f"volvo_c1_op_brake start at {CS.out.vEgo * 3.6:.1f} km/h, planner {self.c1_want:+.2f}, {reason}")
     if brake_test or not CC.longActive:
       self.c1_ob_active = False
 
@@ -376,10 +385,10 @@ class CarController(CarControllerBase):
       # step 2b/2c: the planner's braking, never deeper than C1_OP_BRAKE_ACCEL_MIN actual; back to coasting once the need
       # ends or a condition fails, ramping up at the normal jerk limit, then the normal path takes over
       braking = op_brake_ok and op_want < CCP.C1_OP_BRAKE_EXIT
-      deep = (CC.actuators.accel < CCP.C1_OP_BRAKE_DEEP_MIN or (self.c1_ob_stop and stop_decel > CCP.C1_OP_STOP_DEEP_FROM))
+      deep = (self.c1_want < CCP.C1_OP_BRAKE_DEEP_MIN or (self.c1_ob_stop and stop_decel > CCP.C1_OP_STOP_DEEP_FROM))
       if braking and deep and not self.c1_ob_deep:
         self.c1_ob_deep = True
-        carlog.warning(f"volvo_c1_op_brake deep at {CS.out.vEgo * 3.6:.1f} km/h, planner {CC.actuators.accel:+.2f}, " +
+        carlog.warning(f"volvo_c1_op_brake deep at {CS.out.vEgo * 3.6:.1f} km/h, planner {self.c1_want:+.2f}, " +
                        f"stop decel {stop_decel:.2f}")
       floor = CCP.C1_OP_BRAKE_DEEP_MIN if self.c1_ob_deep else CCP.C1_OP_BRAKE_ACCEL_MIN
       target = max(op_want, floor) if braking else CCP.C1_LONG_ACCEL_MIN
