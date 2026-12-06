@@ -179,6 +179,14 @@ class CarControllerParams:
   # to come back with OP asking -1.6 to -1.9. The LKA brake test keeps C1_BRAKE_TEST_OVERSHOOT.
   C1_OP_BRAKE_OVERSHOOT = 0.8  # m/s^2 (route 0000001b: -0.96 asked, -2.4 reached)
   C1_EASE_IN_EXIT = -0.3
+  # OP's braking follows the long controller's accel, but never more than this below the plan's own target
+  # (hudControl.planAccel). Above the set speed OP may only coast, so the controller winds up (routes 00000037/38: set
+  # speed 33-42 km/h at 50-54 km/h after the gas, -2.8 to -3.5 commanded against a -1.2 plan); a red light's stop braking
+  # then started at the -2.0 cap ("deep") instead of the steady stop decel the stop signs used (route 00000031 at 166 s).
+  C1_PLAN_WINDUP_MARGIN = 0.3  # m/s^2
+  # Lead braking carries on through a lead dropout this long while the plan still wants to brake (route 00000037 at
+  # 122.8 s: cars queued at a red light lost for a moment, OP let go just as the pressure came)
+  C1_OP_LEAD_HOLD_FRAMES = 150
   # City Safety: the camera's collision warning (FSM0 byte 3 bits 1-0) hands its frames back for this long (volvo_c1.h
   # VOLVO_C1_CAM_ALERT_HOLD_US refuses OP's meanwhile)
   C1_CAM_ALERT_FRAMES = 300

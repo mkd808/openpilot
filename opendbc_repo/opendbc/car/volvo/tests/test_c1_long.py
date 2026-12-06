@@ -141,7 +141,7 @@ class Drive:
 
   def step(self, accel, request=FSM2_DRIVE, mode=FSM4_DRIVE_FRAME, long_active=True, enabled=True, standstill=False, v_ego=20.,
            lka=False, lead=False, gas=False, brake_msg=None, fsm0=None, a_ego=0., lead_braking=None, stop_braking=False,
-           stop_decel=0., plan_ahead=0.):
+           stop_decel=0., plan_ahead=0., plan_accel=None):
     for addr, dat in ((FSM2, request), (FSM4, mode)):
       lib.safety_rx_hook(packet((addr, dat, 2)))
     if brake_msg is not None:
@@ -162,6 +162,7 @@ class Drive:
     cc.hudControl.stopBraking = stop_braking
     cc.hudControl.stopDecel = stop_decel
     cc.hudControl.planAccelAhead = plan_ahead
+    cc.hudControl.planAccel = accel if plan_accel is None else plan_accel
     _, sends = self.cc.update(cc.as_reader(), cs, 0)
     long_sends = [(a, d, b) for a, d, b in sends if a in (FSM2, FSM4)]
     for msg in long_sends:
@@ -707,7 +708,8 @@ def test_no_op_brake_slowing_for_the_set_speed(op_flag):
 def test_op_brake_ramps_out_when_the_planner_stops_following_the_lead(op_flag):
   drive = Drive(param=50)
   op_brake(drive, 200)
-  op_brake(drive, 90, lead_braking=False)  # -1.75 -> -0.48 at 2 m/s^3 takes ~0.65 s
+  # held C1_OP_LEAD_HOLD_FRAMES while the plan still brakes, then -1.75 -> -0.48 at 2 m/s^3 takes ~0.65 s
+  op_brake(drive, CarControllerParams.C1_OP_LEAD_HOLD_FRAMES + 90, lead_braking=False)
   out = op_brake(drive, 1, lead_braking=False)
   assert not drive.cc.c1_ob_active and not braking(out)
 
@@ -728,8 +730,8 @@ def test_op_brake_hands_to_the_camera_braking(op_flag):
 def test_op_brake_ramps_out_when_the_lead_goes(op_flag):
   drive = Drive(param=50)
   op_brake(drive, 200)
-  out = op_brake(drive, 30, lead=False)
-  assert drive.cc.c1_ob_active  # still ramping back up at 2 m/s^3 (-1.75 -> -0.48 takes ~0.65 s)
+  out = op_brake(drive, CarControllerParams.C1_OP_LEAD_HOLD_FRAMES + 30, lead=False)
+  assert drive.cc.c1_ob_active  # held, then still ramping back up at 2 m/s^3 (-1.75 -> -0.48 takes ~0.65 s)
   out = op_brake(drive, 50, lead=False)
   assert not drive.cc.c1_ob_active and not braking(out)
   assert (out[FSM2][7] & 0x7F) - 64 >= -6  # back on the coast floor
@@ -1057,3 +1059,34 @@ def test_no_op_hydraulic_braking_while_the_camera_releases(op_flag):
   for _ in range(20):
     out = drive.step(-2.4, request=FSM2_DRIVE, v_ego=30 / 3.6, lead=True)
   assert braking(out)  # then OP brakes as usual
+
+
+
+def test_lead_braking_holds_through_a_lead_dropout(op_flag):
+  # route 00000037 at 122.8 s: the queued cars at a red light dropped out a moment; OP let go as the pressure came
+  drive = Drive(param=50)
+  op_brake(drive, 200, accel=-1.2, v_ego=40 / 3.6)
+  out = op_brake(drive, CarControllerParams.C1_OP_LEAD_HOLD_FRAMES - 10, accel=-1.2, v_ego=40 / 3.6, lead=False)
+  assert drive.cc.c1_ob_active and braking(out)
+  op_brake(drive, 200, accel=-1.2, v_ego=40 / 3.6, lead=False)
+  assert not drive.cc.c1_ob_active  # gone for longer: released
+
+
+def test_lead_hold_ends_when_the_plan_stops_braking(op_flag):
+  drive = Drive(param=50)
+  op_brake(drive, 200, accel=-1.2, v_ego=40 / 3.6)
+  op_brake(drive, 100, accel=0.2, v_ego=40 / 3.6, lead=False)
+  assert not drive.cc.c1_ob_active
+
+
+def test_red_light_brakes_like_a_stop_sign_despite_controller_windup(stop_flag):
+  # routes 00000037/38: above the set speed OP may only coast, so the controller wound up to -2.8 against a -1.2 plan;
+  # the red light's stop braking then started at the -2.0 cap. It follows the steady stop decel instead, like route
+  # 00000031's stop sign: the wound-up accel counts only to 0.3 below the plan's own target
+  drive = Drive(param=50)
+  out = stop_brake(drive, 300, accel=-2.8, plan_accel=-1.2, v_ego=50 / 3.6, stop_decel=1.3)
+  assert not drive.cc.c1_ob_deep
+  assert (out[FSM2][7] & 0x7F) - 64 == -22  # -1.5 (the plan's -1.2 less 0.3) at the -1.5 cap, not -2.0 deep
+  drive = Drive(param=50)
+  out = stop_brake(drive, 300, accel=-2.8, plan_accel=-2.8, v_ego=50 / 3.6, stop_decel=1.3)
+  assert drive.cc.c1_ob_deep  # a plan that really wants -2.8 still goes deeper
