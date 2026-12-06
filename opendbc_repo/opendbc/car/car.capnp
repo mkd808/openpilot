@@ -413,6 +413,7 @@ struct CarControl {
     stopDecel @13: Float32;  # m/s^2 (positive), the steady decel that stops at that stop's line; 0 when unknown
     planAccelAhead @14: Float32;  # m/s^2, the longitudinal plan's lowest accel 0.5-2 s ahead; 0 when unknown
     planAccel @15: Float32;  # m/s^2, the longitudinal plan's target accel (aTarget), before the long controller
+    stoppedLeadDecel @16: Float32;  # m/s^2 (positive), the steady decel that reaches the approach speed before a stopped lead; 0 when none
 
     # not used with the dash, TODO: separate structs for dash UI and device UI
     audibleAlert @5: AudibleAlert;

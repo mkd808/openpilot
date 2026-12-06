@@ -184,6 +184,10 @@ class CarControllerParams:
   # speed 33-42 km/h at 50-54 km/h after the gas, -2.8 to -3.5 commanded against a -1.2 plan); a red light's stop braking
   # then started at the -2.0 cap ("deep") instead of the steady stop decel the stop signs used (route 00000031 at 166 s).
   C1_PLAN_WINDUP_MARGIN = 0.3  # m/s^2
+  # Stopped lead (hudControl.stoppedLeadDecel): behind a lead OP brakes at least at the steady decel that brings the car to
+  # 30 km/h 35 m before it, for the FSM to finish the stop and hold, while the plan agrees (below C1_STOPPED_LEAD_PLAN)
+  # so a parked car the model doesn't stop for is left alone. Deeper than -1.5 as for stops (C1_OP_STOP_DEEP_FROM).
+  C1_STOPPED_LEAD_PLAN = -0.3  # m/s^2
   # Lead braking carries on through a lead dropout this long while the plan still wants to brake (route 00000037 at
   # 122.8 s: cars queued at a red light lost for a moment, OP let go just as the pressure came)
   C1_OP_LEAD_HOLD_FRAMES = 150
