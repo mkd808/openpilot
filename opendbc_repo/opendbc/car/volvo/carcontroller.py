@@ -58,6 +58,8 @@ class CarController(CarControllerBase):
     self.c1_ob_deep = False  # this OP braking may go to C1_OP_BRAKE_DEEP_MIN
     self.c1_cam_alert_frame = None  # the camera's last collision warning (City Safety)
     self.c1_ease_in = False  # engine braking ahead of OP's braking behind a lead (C1_EASE_IN_FROM)
+    self.c1_ease_in_frame = 0
+    self.c1_ease_in_clear = 0
     self.c1_want = 0.  # what OP's braking follows: the controller's accel, wind-up limited (C1_PLAN_WINDUP_MARGIN)
     self.c1_ob_lead_frame = None  # the last frame OP's lead braking had its lead (C1_OP_LEAD_HOLD_FRAMES)
     self.c1_cam_hydraulic_frame = None  # the camera's last hydraulic braking frame (C1_CAM_RELEASE_GUARD_FRAMES)
@@ -351,9 +353,17 @@ class CarController(CarControllerBase):
     # easing in ahead of OP's braking behind a lead: allowed as OP braking is, but not braking yet
     ahead = float(getattr(CC.hudControl, 'planAccelAhead', 0.))
     lead_ok = op_brake_ok and not self.c1_ob_stop and not cam_brakes
-    ease_in = lead_ok and not self.c1_ob_active and ahead < (CCP.C1_EASE_IN_EXIT if self.c1_ease_in else CCP.C1_EASE_IN_FROM)
-    if ease_in and not self.c1_ease_in:
-      carlog.warning(f"volvo_c1_ease_in at {CS.out.vEgo * 3.6:.1f} km/h, plan {CC.actuators.accel:+.2f}, ahead {ahead:+.2f}")
+    allowed = lead_ok and not self.c1_ob_active
+    if not self.c1_ease_in:
+      ease_in = allowed and ahead < CCP.C1_EASE_IN_FROM and self.c1_want < 0.1
+      if ease_in:
+        self.c1_ease_in_frame = self.frame
+        self.c1_ease_in_clear = 0
+        carlog.warning(f"volvo_c1_ease_in at {CS.out.vEgo * 3.6:.1f} km/h, plan {self.c1_want:+.2f}, ahead {ahead:+.2f}")
+    else:
+      self.c1_ease_in_clear = self.c1_ease_in_clear + 1 if ahead > CCP.C1_EASE_IN_EXIT else 0
+      held = self.frame - self.c1_ease_in_frame < CCP.C1_EASE_IN_MIN_FRAMES
+      ease_in = allowed and (held or self.c1_ease_in_clear < CCP.C1_EASE_IN_CLEAR_FRAMES)
     self.c1_ease_in = ease_in
 
     if not CC.longActive:

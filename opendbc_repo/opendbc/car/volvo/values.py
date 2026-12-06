@@ -22,6 +22,14 @@ class VolvoSafetyFlags(IntFlag):
   C1_BRAKE_TEST = 32  # test branch only, with C1_LONG: OP's own braking for the button-triggered brake test
 
 
+# V40 distance (time gap) buttons: the car keeps a tap's bit on about 1.7 s (route 0000003a: two taps, 1.69 s each), so
+# StarPilot's 0.5 s long press fired for every tap. A press that ends within C1_GAP_TAP_S is a tap (a short press);
+# held longer, it is a press from C1_GAP_TAP_S on (long 0.5 s and very long 2.5 s later). A release counts after
+# C1_GAP_RELEASE_FRAMES without the bit.
+C1_GAP_TAP_S = 1.8
+C1_GAP_RELEASE_FRAMES = 5
+
+
 class CarControllerParams:
   C1_N_ZERO_TORQUE = 12
   C1_ANGLE_ERROR = 20.0
@@ -173,7 +181,13 @@ class CarControllerParams:
   # already slows (routes 2e-31; the camera engine-brakes first, then adds its flags). So once the plan expects braking
   # behind a lead (hudControl.planAccelAhead below C1_EASE_IN_FROM), OP engine-brakes first: brake mode without the
   # hydraulic flags at C1_LONG_ACCEL_MIN, as the camera does. No brake lights; it ends once the plan clears C1_EASE_IN_EXIT.
-  C1_EASE_IN_FROM = -0.4  # m/s^2
+  # Routes 0000003b/3c: at -0.4 the look-ahead hovered on the threshold in traffic and the ease-in switched 45 times in
+  # 2 min, at times while the plan accelerated (+0.4), flipping 0x280 between brake, coast and drive (28 a minute, jerky
+  # braking and accel). It starts below C1_EASE_IN_FROM with the plan not accelerating, lasts at least
+  # C1_EASE_IN_MIN_FRAMES and ends once the look-ahead has been above C1_EASE_IN_EXIT for C1_EASE_IN_CLEAR_FRAMES.
+  C1_EASE_IN_FROM = -0.6  # m/s^2
+  C1_EASE_IN_MIN_FRAMES = 100
+  C1_EASE_IN_CLEAR_FRAMES = 50
   # OP braking's overshoot limiter drops the hydraulic flags only this much past the target. Below it the request is only
   # eased: route 00000032 at 230.5 s, flags dropped at 0.36 past -1.14 vented the pressure (65 -> 0) and it took 2 s
   # to come back with OP asking -1.6 to -1.9. The LKA brake test keeps C1_BRAKE_TEST_OVERSHOOT.

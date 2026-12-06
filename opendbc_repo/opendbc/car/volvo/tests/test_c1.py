@@ -215,3 +215,27 @@ class TestVolvoC1Host(unittest.TestCase):
           _, messages = controller.update(cc.as_reader(), cs, frame * 10000000)
           for message in messages:
             assert native.lib.safety_tx_hook(native.packet(message)), (active, frame, message)
+
+
+def _gap_events(held_s):
+  cp = params()
+  cs = CarState(cp)
+  parsers = cs.get_can_parsers(cp)
+  events, t = [], 1_000_000_000
+  for frame in range(int((held_s + 0.5) * 100) + 40):
+    t += 10_000_000
+    pressed = 20 <= frame < 20 + int(held_s * 100)
+    feed(parsers, time=t, buttons={'TimeGapDecreaseBtn': 1} if pressed else {})
+    out = cs.update(parsers)
+    events += [(frame, e.pressed) for e in out.buttonEvents if e.type == structs.CarState.ButtonEvent.Type.gapAdjustCruise]
+  return events
+
+
+@pytest.mark.parametrize("held_s, short", [(1.69, True), (0.3, True), (2.39, False), (3.29, False)])
+def test_distance_button_tap_and_hold(held_s, short):
+  # route 0000003a: the car keeps a tap's bit on 1.69 s, so every tap was a long press. A tap is now a press and a
+  # release one update apart (StarPilot's short press); a hold is a press from 1.8 s on (long 0.5 s later)
+  events = _gap_events(held_s)
+  assert [p for _, p in events] == [True, False]
+  gap = events[1][0] - events[0][0]
+  assert (gap == 1) if short else (gap >= 50)

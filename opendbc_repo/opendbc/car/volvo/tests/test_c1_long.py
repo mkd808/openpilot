@@ -997,7 +997,7 @@ def test_ease_in_engine_brakes_before_op_braking(op_flag):
   # routes 2e-31: from cruising OP's hydraulic braking built pressure 1.4-2.5 s later, once the car already slowed
   # 0.26-0.5 s. With braking expected 0.5-2 s ahead, OP engine-brakes first like the camera: brake mode, no flags
   drive = Drive(param=50)
-  out = op_brake(drive, 100, accel=-0.2, v_ego=40 / 3.6, plan_ahead=-0.6)
+  out = op_brake(drive, 100, accel=-0.2, v_ego=40 / 3.6, plan_ahead=-0.8)
   assert drive.cc.c1_ease_in and not drive.cc.c1_ob_active
   assert out[FSM4][6] & 0x3 == LongMode.BRAKE and out[FSM4][7] == 0 and not flags(out)
   assert (out[FSM2][7] & 0x7F) - 64 == -6  # C1_LONG_ACCEL_MIN, -0.48
@@ -1008,18 +1008,35 @@ def test_ease_in_engine_brakes_before_op_braking(op_flag):
 
 def test_ease_in_ends_when_the_plan_clears(op_flag):
   drive = Drive(param=50)
-  op_brake(drive, 50, accel=-0.2, v_ego=40 / 3.6, plan_ahead=-0.6)
-  op_brake(drive, 5, accel=-0.2, v_ego=40 / 3.6, plan_ahead=-0.35)
-  assert drive.cc.c1_ease_in  # hysteresis
-  out = op_brake(drive, 5, accel=0.3, v_ego=40 / 3.6, plan_ahead=-0.1)
+  op_brake(drive, 5, accel=-0.2, v_ego=40 / 3.6, plan_ahead=-0.8)
+  op_brake(drive, 50, accel=-0.2, v_ego=40 / 3.6, plan_ahead=-0.1)
+  assert drive.cc.c1_ease_in  # held at least C1_EASE_IN_MIN_FRAMES
+  op_brake(drive, 100, accel=-0.2, v_ego=40 / 3.6, plan_ahead=-0.35)
+  assert drive.cc.c1_ease_in  # not clear yet
+  out = op_brake(drive, CarControllerParams.C1_EASE_IN_CLEAR_FRAMES + 5, accel=0.3, v_ego=40 / 3.6, plan_ahead=-0.1)
   assert not drive.cc.c1_ease_in and out[FSM4][6] & 0x3 != LongMode.BRAKE and not flags(out)
 
 
+def test_ease_in_does_not_flap(op_flag):
+  # routes 0000003b/3c: the look-ahead hovering around the old -0.4 switched the ease-in 45 times in 2 minutes, at
+  # times while the plan accelerated, flipping brake / coast / drive (jerky)
+  drive = Drive(param=50)
+  starts = 0
+  for i in range(600):
+    was = drive.cc.c1_ease_in
+    op_brake(drive, 1, accel=-0.1, v_ego=40 / 3.6, plan_ahead=-0.65 if i % 20 < 10 else -0.25)
+    starts += drive.cc.c1_ease_in and not was
+  assert starts <= 2
+  drive = Drive(param=50)
+  op_brake(drive, 100, accel=0.4, v_ego=40 / 3.6, plan_ahead=-0.9)  # the plan accelerating: no ease-in
+  assert not drive.cc.c1_ease_in
+
+
 @pytest.mark.parametrize("kwargs", [
-  dict(plan_ahead=-0.3),  # nothing much expected
-  dict(plan_ahead=-0.6, v_ego=15 / 3.6),  # below OP braking's 20 km/h
-  dict(plan_ahead=-0.6, lead=False),  # no lead
-  dict(plan_ahead=-0.6, gas=True),
+  dict(plan_ahead=-0.5),  # nothing much expected
+  dict(plan_ahead=-0.8, v_ego=15 / 3.6),  # below OP braking's 20 km/h
+  dict(plan_ahead=-0.8, lead=False),  # no lead
+  dict(plan_ahead=-0.8, gas=True),
 ])
 def test_no_ease_in(op_flag, kwargs):
   drive = Drive(param=50)
@@ -1031,7 +1048,7 @@ def test_no_ease_in_without_op_braking(monkeypatch):
   import opendbc.car.volvo.carcontroller as carcontroller
   monkeypatch.setattr(carcontroller.os.path, "exists", lambda path: False)
   drive = Drive(param=50)
-  out = op_brake(drive, 100, accel=-0.2, v_ego=40 / 3.6, plan_ahead=-0.6)
+  out = op_brake(drive, 100, accel=-0.2, v_ego=40 / 3.6, plan_ahead=-0.8)
   assert not drive.cc.c1_ease_in and out[FSM4][6] & 0x3 != LongMode.BRAKE
 
 
