@@ -270,6 +270,27 @@ def ensure_running(procs: ValuesView[ManagerProcess], started: bool, params: Par
   for p in running:
     if isinstance(p, PythonProcess) and not p.recover():
       continue
+    _restart_if_dead(p)
     p.start()
 
   return running
+
+
+# The V40 comma's NVMe at /data/media has dropped out onroad (2026-11-15/18, 2026-12-07): loggerd and navtilesd
+# crashed on the read-only filesystem and, as native processes that are never restarted, kept OP from engaging until a
+# reboot. /data/nvme_guard.py unmounts a failed NVMe so /data/media is internal storage again; restarting these two
+# (at most every RESTART_DEAD_S) then brings them back on it.
+RESTART_IF_DEAD = frozenset(("loggerd", "navtilesd"))
+RESTART_DEAD_S = 2.0
+_restart_dead_at: dict[str, float] = {}
+
+
+def _restart_if_dead(p: ManagerProcess) -> None:
+  if p.name not in RESTART_IF_DEAD or p.proc is None or p.proc.exitcode is None:
+    return
+  now = time.monotonic()
+  if now - _restart_dead_at.get(p.name, 0.) < RESTART_DEAD_S:
+    return
+  _restart_dead_at[p.name] = now
+  cloudlog.warning(f"restarting {p.name}, exited with {p.proc.exitcode}")
+  p.stop(block=False)
