@@ -161,6 +161,7 @@ static uint8_t volvo_c1_aol_permission(void) {
 // -16 counts (-1.28) is about -1.0 m/s^2 actual on the camera's own braking (0.084/count + 0.28, routes 12/13/16).
 // Step 2c stage 1 (v40op2c): -28 counts (-2.24), the brake table's -2.2 request for -2.0 actual, the deepest test.
 #define VOLVO_C1_BRAKE_TEST_REQUEST_MIN (-28)
+#define VOLVO_C1_FULLSTOP_KPH 5.0f   // Phase C: OP's stopping bit only below this
 // OP's braking target (0x280 byte 5) is never below the current speed less this (the car code sends start speed - 15;
 // 2 km/h margin for speed jitter), so a bug can't send the camera's hard-stop target of 0-2
 #define VOLVO_C1_BRAKE_TARGET_MAX_DROP_KPH 17
@@ -238,7 +239,15 @@ static bool volvo_c1_acc_request_tx_ok(const CANPacket_t *msg) {
   // Signals: ACC_BrakeRequest (byte 2 bit 5), ACC_BrakeRequest_B (byte 5 bit 5)
   const bool op_brake = (msg->data[2] & 0x20U) != 0U;
   const bool op_brake_b = (msg->data[5] & 0x20U) != 0U;
-  const bool brake_ok = (op_brake == op_brake_b) && (!op_brake || (volvo_c1_brake_test && (request <= 0)));
+  // Phase C full stop (with the brake test permission): below VOLVO_C1_FULLSTOP_KPH OP may set the camera's "stopping" bit
+  // (byte 0 bit 3, set by the camera itself ~1.5 s before its own standstill) with flag B on and a request at or below 0;
+  // at a standstill it may then drop flag A and keep B with a zero request, the camera's hold pattern (route 00000035:
+  // 0x1B0 then shows the brake hold). Nothing else in byte 0 may differ from the camera's.
+  const bool stopping_bit = (msg->data[0] & 0x08U) != 0U;
+  const bool fullstop_ok = volvo_c1_brake_test && stopping_bit && op_brake_b && (request <= 0) &&
+                           (vehicle_speed.max < (VOLVO_C1_FULLSTOP_KPH * VEHICLE_SPEED_FACTOR / 3.6f));
+  const bool hold_flags = fullstop_ok && !op_brake && !vehicle_moving && (request == 0);
+  const bool brake_ok = ((op_brake == op_brake_b) && (!op_brake || (volvo_c1_brake_test && (request <= 0)))) || hold_flags;
   const bool in_limits = (request >= request_min) && (request <= VOLVO_C1_LONG_REQUEST_MAX) && brake_ok;
   // without the brake test the flags are part of the camera's bytes OP must copy
   const unsigned int flag_keep = volvo_c1_brake_test ? 0xDFU : 0xFFU;
@@ -249,7 +258,10 @@ static bool volvo_c1_acc_request_tx_ok(const CANPacket_t *msg) {
       bool same = (msg->data[7] & 0x80U) == (cam[7] & 0x80U);
       bool same_but_flags = same;
       for (uint8_t byte = 0U; byte < 7U; byte++) {
-        const unsigned int keep = ((byte == 2U) || (byte == 5U)) ? flag_keep : 0xFFU;
+        unsigned int keep = ((byte == 2U) || (byte == 5U)) ? flag_keep : 0xFFU;
+        if ((byte == 0U) && fullstop_ok && ((cam[0] & 0x08U) == 0U)) {
+          keep = 0xF7U;  // the stopping bit, set by OP only (above)
+        }
         same = same && (msg->data[byte] == cam[byte]);
         same_but_flags = same_but_flags && ((msg->data[byte] & keep) == (cam[byte] & keep));
       }

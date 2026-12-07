@@ -94,6 +94,14 @@ def create_c1_acc_request(packer, stock_fsm2: dict, accel: float, brake: bool | 
   return packer.make_can_msg("FSM2", 0, values)
 
 
+def create_c1_fullstop_request(packer, stock_fsm2: dict, accel: float, flag_a: bool, flag_b: bool):
+  """Phase C: 0x160 as the camera sends it at its own standstill, the stopping bit (byte 0 bit 3) set, flags A/B as given."""
+  values = {**stock_fsm2, "Byte_0": int(stock_fsm2["Byte_0"]) | 0x08,
+            "ACC_AccelRequest": min(max(accel, CarControllerParams.C1_ACCEL_REQUEST_MIN), 0.),
+            "ACC_BrakeRequest": int(flag_a), "ACC_BrakeRequest_B": int(flag_b)}
+  return packer.make_can_msg("FSM2", 0, values)
+
+
 def create_c1_brake_relay(packer, stock: dict):
   # The car's 0x1B0 for the camera (bus 2): while the car reports ACC braking (status 5), with the status and both
   # pressures zeroed so the camera doesn't see braking it didn't ask for; otherwise unchanged

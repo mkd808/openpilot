@@ -141,15 +141,18 @@ class Drive:
 
   def step(self, accel, request=FSM2_DRIVE, mode=FSM4_DRIVE_FRAME, long_active=True, enabled=True, standstill=False, v_ego=20.,
            lka=False, lead=False, gas=False, brake_msg=None, fsm0=None, a_ego=0., lead_braking=None, stop_braking=False,
-           stop_decel=0., plan_ahead=0., plan_accel=None, stopped_lead_decel=0., signal_ahead=0.):
+           stop_decel=0., plan_ahead=0., plan_accel=None, stopped_lead_decel=0., signal_ahead=0., brake_hold=False,
+           resume=False, brake=False):
     for addr, dat in ((FSM2, request), (FSM4, mode)):
       lib.safety_rx_hook(packet((addr, dat, 2)))
     if brake_msg is not None:
       lib.safety_rx_hook(packet((BRAKE_MSGS, brake_msg, 0)))
     if fsm0 is not None:
       lib.safety_rx_hook(packet((FSM0_ID, fsm0, 2)))
-    out = structs.CarState.new_message(standstill=standstill, vEgo=0. if standstill else v_ego, gasPressed=gas, aEgo=a_ego).as_reader()
-    cs = SimpleNamespace(out=out, c1_lka_torque=0, c1_brake_hold=False, c1_buttons_stock=None, c1_lka_on=lka,
+    buttons = [structs.CarState.ButtonEvent(pressed=True, type=structs.CarState.ButtonEvent.Type.resumeCruise)] if resume else []
+    out = structs.CarState.new_message(standstill=standstill, vEgo=0. if standstill else v_ego, gasPressed=gas, aEgo=a_ego,
+                                       brakePressed=brake, buttonEvents=buttons).as_reader()
+    cs = SimpleNamespace(out=out, c1_lka_torque=0, c1_brake_hold=brake_hold, c1_buttons_stock=None, c1_lka_on=lka,
                          c1_msg_pscm={'SteeringAngleServo': 0, 'byte0': 0, 'byte3': 0, 'byte4': 0, 'byte7': 0, 'LKAActive': 0},
                          c1_stock_acc_request_frames=[parse("FSM2", FSM2, 50, request)],
                          c1_stock_acc_mode_frames=[parse("FSM4", FSM4, 40, mode)],
@@ -1214,3 +1217,77 @@ def test_no_signal_ease_in_without_the_stop_toggle(op_flag):
   drive = Drive(param=50)
   stop_brake(drive, 50, accel=-0.2, v_ego=50 / 3.6, stop_braking=False, signal_ahead=120., plan_ahead=-0.4, lead=False)
   assert not drive.cc.c1_signal_ease
+
+
+# Phase C: OP's full stop and hold (C1_OP_FULLSTOP_FLAG)
+@pytest.fixture
+def fullstop_flags(monkeypatch):
+  import opendbc.car.volvo.carcontroller as carcontroller
+  flags = (CarControllerParams.C1_OP_STOP_BRAKE_FLAG, CarControllerParams.C1_OP_FULLSTOP_FLAG)
+  monkeypatch.setattr(carcontroller.os.path, "exists", lambda path: path in flags)
+
+
+def fs_bits(out):
+  d = out[FSM2]
+  return bool(d[0] & 0x08), bool(d[2] & 0x20), bool(d[5] & 0x20), (d[7] & 0x7F) - 64
+
+
+def to_hold(drive):
+  stop_brake(drive, 200, v_ego=6.)  # approach, below the old handoff
+  assert drive.cc.c1_fs_stage == 1 and not drive.cc.c1_handoff
+  out = stop_brake(drive, 20, v_ego=0.5)
+  assert drive.cc.c1_fs_stage == 2 and fs_bits(out) == (True, True, True, -5)  # stopping: -0.4 with both flags
+  out = stop_brake(drive, 50, standstill=True)
+  assert drive.cc.c1_fs_stage == 3 and fs_bits(out) == (True, True, True, 0)
+  out = stop_brake(drive, 60, standstill=True)
+  assert fs_bits(out) == (True, False, True, 0)  # the camera's hold pattern
+  assert out[FSM4][6] & 0x3 == LongMode.BRAKE
+  out = stop_brake(drive, 1, standstill=True, brake_hold=True)
+  assert drive.cc.c1_fs_stage == 4
+  return out
+
+
+def test_full_stop_stops_and_holds_without_a_handoff(fullstop_flags):
+  drive = Drive(param=50)
+  to_hold(drive)
+  out = stop_brake(drive, 500, standstill=True, brake_hold=True)
+  assert drive.cc.c1_fs_stage == 4 and not drive.cc.c1_handoff and fs_bits(out)[:3] == (True, False, True)
+
+
+def test_full_stop_resume_only_after_2_s(fullstop_flags):
+  drive = Drive(param=50)
+  to_hold(drive)
+  stop_brake(drive, 50, standstill=True, brake_hold=True, resume=True)
+  assert drive.cc.c1_fs_stage == 4  # too soon: still held
+  stop_brake(drive, 150, standstill=True, brake_hold=True)
+  out = stop_brake(drive, 1, standstill=True, brake_hold=True, resume=True)
+  assert drive.cc.c1_fs_stage == 0 and not fs_bits(out)[0]  # the camera's frames again
+
+
+def test_full_stop_ends_on_the_gas(fullstop_flags):
+  drive = Drive(param=50)
+  to_hold(drive)
+  out = stop_brake(drive, 1, standstill=True, brake_hold=True, gas=True)
+  assert drive.cc.c1_fs_stage == 0 and not fs_bits(out)[0]
+
+
+@pytest.mark.parametrize("why", ["no hold", "creeping"])
+def test_full_stop_falls_back_to_the_handoff(fullstop_flags, why):
+  drive = Drive(param=50)
+  stop_brake(drive, 200, v_ego=6.)
+  stop_brake(drive, 20, v_ego=0.5)
+  stop_brake(drive, 1, standstill=True)
+  if why == "no hold":
+    out = stop_brake(drive, 260, standstill=True)
+  else:
+    stop_brake(drive, 110, standstill=True, brake_hold=True)
+    out = stop_brake(drive, 1, v_ego=0.6, brake_hold=True)
+  assert drive.cc.c1_fs_stage == 5 and drive.cc.c1_handoff
+  assert fs_bits(out)[:3] == (True, True, True) and fs_bits(out)[3] < -15  # brakes kept on while ACC is cancelled
+  assert drive.cancels
+
+
+def test_no_full_stop_behind_a_lead_or_without_its_toggle(stop_flag):
+  drive = Drive(param=50)
+  stop_brake(drive, 200, v_ego=6.)
+  assert drive.cc.c1_fs_stage == 0
