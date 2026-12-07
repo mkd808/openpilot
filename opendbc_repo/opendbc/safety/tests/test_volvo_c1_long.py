@@ -274,6 +274,43 @@ def with_target(dat: bytes, kph: int) -> bytes:
   return dat[:5] + bytes([kph]) + dat[6:]
 
 
+class TestVolvoC1Deepen(unittest.TestCase):
+  """Stage B: while the camera brakes, OP may deepen its request in the camera's own frame, never lessen it."""
+  def setUp(self, param=C1_BRAKE_TEST):
+    lib.set_alternative_experience(0)
+    self.assertEqual(0, lib.set_safety_hooks(VOLVO, param))
+    lib.init_tests()
+    lib.set_timer(1_000_000)
+    lib.set_controls_allowed(True)
+    self.cam = with_request(REQUEST_BRAKE, -10)  # the camera braking gently, flags on (-0.8)
+    lib.safety_rx_hook(packet((ACC_REQUEST, self.cam, 2)))
+
+  def _tx(self, dat):
+    return bool(lib.safety_tx_hook(packet((ACC_REQUEST, dat, 0))))
+
+  def test_deeper_allowed(self):
+    for counts in (-10, -15, -22, -28):
+      self.assertTrue(self._tx(with_request(self.cam, counts)), counts)
+
+  def test_never_weaker(self):
+    for counts in (-9, -5, 0, 10):
+      self.assertFalse(self._tx(with_request(self.cam, counts)), counts)
+
+  def test_not_beyond_the_brake_limit(self):
+    self.assertFalse(self._tx(with_request(self.cam, -29)))
+
+  def test_only_the_cameras_own_frame(self):
+    no_flags = with_flags(with_request(self.cam, -15), 0, 0)
+    self.assertFalse(self._tx(no_flags))  # flags dropped: not the camera's braking frame
+    other = bytes([self.cam[0], self.cam[1] ^ 0x01]) + with_request(self.cam, -15)[2:]
+    self.assertFalse(self._tx(other))
+
+  def test_not_without_the_brake_test_permission(self):
+    self.setUp(C1_LONG)
+    self.assertFalse(self._tx(with_request(self.cam, -15)))
+    self.assertTrue(self._tx(self.cam))  # the unchanged copy as before
+
+
 class TestVolvoC1BrakeTarget(unittest.TestCase):
   """Test 5: in OP's brake mode 0x280 byte 5 (SpeedTarget) may be lowered below the camera's, never raised."""
   def setUp(self, param=C1_BRAKE_TEST):

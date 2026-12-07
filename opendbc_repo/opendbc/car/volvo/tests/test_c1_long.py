@@ -1128,3 +1128,57 @@ def test_stopped_lead_needs_the_plan_to_agree(op_flag):
   drive = Drive(param=50)
   out = op_brake(drive, 300, accel=0.0, v_ego=50 / 3.6, stopped_lead_decel=1.2)
   assert not drive.cc.c1_ob_active and not braking(out)
+
+
+FSM2_CAM_GENTLE = FSM2_BRAKE[:7] + bytes([(FSM2_BRAKE[7] & 0x80) | (64 - 10)])  # the camera braking gently: -0.8
+
+
+@pytest.fixture
+def deepen_flags(monkeypatch):
+  import opendbc.car.volvo.carcontroller as carcontroller
+  flags_on = {CarControllerParams.C1_OP_BRAKE_FLAG, CarControllerParams.C1_OP_STOP_BRAKE_FLAG, CarControllerParams.C1_OP_DEEPEN_FLAG}
+  monkeypatch.setattr(carcontroller.os.path, "exists", lambda path: path in flags_on)
+
+
+def deepen(drive, frames, **kwargs):
+  out = None
+  for _ in range(frames):
+    args = {"request": FSM2_CAM_GENTLE, "v_ego": 45 / 3.6, "lead": True, **kwargs}
+    out = drive.step(args.pop("accel", -0.6), **args)
+  return out
+
+
+def test_deepens_the_cameras_gentle_braking_for_a_stopped_car(deepen_flags):
+  # route 0000003e at 09:14:09: a stopped car 92 m ahead, the camera braking at -0.8 to -1.1 and OP (wanting -1.8 and
+  # more) locked out until the driver braked. Now the camera's frame, flags on, with OP's deeper request
+  drive = Drive(param=50)
+  out = deepen(drive, 1, accel=-0.6, stopped_lead_decel=1.8)
+  assert out[FSM2] == FSM2_CAM_GENTLE  # starts from the camera's request
+  out = deepen(drive, 200, accel=-0.6, stopped_lead_decel=1.8)
+  assert out[FSM2][:7] == FSM2_CAM_GENTLE[:7]  # the camera's bytes and brake flags
+  assert (out[FSM2][7] & 0x7F) - 64 == -25  # -1.8 deep: the brake table's -2.02, from the camera's -0.8
+
+
+def test_deepen_ramps_down(deepen_flags):
+  drive = Drive(param=50)
+  deepen(drive, 1, accel=-0.6, stopped_lead_decel=1.8)
+  out = deepen(drive, 25, accel=-0.6, stopped_lead_decel=1.8)
+  counts = (out[FSM2][7] & 0x7F) - 64
+  assert -14 <= counts <= -11  # 0.25 s at 1 m/s^3 below -0.8
+
+
+@pytest.mark.parametrize("kwargs", [
+  dict(accel=-0.3),  # OP wants less than the camera: the camera's frame unchanged
+  dict(accel=-1.5, gas=True),
+  dict(accel=-1.5, lead=False, lead_braking=False),  # no reason for OP braking
+])
+def test_never_weaker_or_without_reason(deepen_flags, kwargs):
+  drive = Drive(param=50)
+  out = deepen(drive, 200, **kwargs)
+  assert out[FSM2] == FSM2_CAM_GENTLE
+
+
+def test_no_deepen_without_its_toggle(op_flag):
+  drive = Drive(param=50)
+  out = deepen(drive, 200, accel=-1.5, stopped_lead_decel=1.8)
+  assert out[FSM2] == FSM2_CAM_GENTLE

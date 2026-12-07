@@ -5,7 +5,7 @@ VEHICLE_BOOL_KEYS = frozenset(("AlphaLongitudinalEnabled", "SubaruAvhStartup", "
                               "TeslaCoopSteering", "TeslaAOLScreenTap", "TeslaAOLDisengageOnBrake",
                               "RemoteStartBootsComma", "HKGRemoteStartBootsComma", "IgnoreIgnitionLine", "TeslaWakeOnCAN",
                               "VolvoC1ResumeAssist", "VolvoC1BrakeTest", "VolvoC1OpBraking", "VolvoC1OpStopBraking",
-                              "VolvoNvmeStorage"))
+                              "VolvoNvmeStorage", "VolvoC1OpDeepen"))
 
 
 def confirmation_question(request):
@@ -62,6 +62,11 @@ def confirmation_question(request):
     if request.value == "On":
       return "Turn on Volvo V40 Resume Assist? StarPilot will press Resume for stock ACC when the lead pulls away from a standstill."
     return "Turn off Volvo V40 Resume Assist? You will press Resume yourself after a stock ACC stop."
+  if request.key == "VolvoC1OpDeepen":
+    if request.value == "On":
+      return ("Turn on Volvo V40 'OP brakes harder than ACC' (test)? While stock ACC brakes, OP may brake harder when it " +
+              "needs to, never softer. Always be ready to brake.")
+    return "Turn off 'OP brakes harder than ACC'? Stock ACC's braking goes through unchanged again."
   if request.key == "VolvoNvmeStorage":
     if request.value == "On":
       return ("Record drives to the NVMe drive after the next reboot? If openpilot then reports loggerd not running " +

@@ -50,6 +50,8 @@ class CarController(CarControllerBase):
     # step 2b: OP's planner braking (C1_OP_BRAKE_FLAG), same panda permission as the brake test
     self.c1_ob_armed = False  # the flag file is on the device
     self.c1_osb_armed = False  # step 5 phase B: OP Braking for stops (its own flag file)
+    self.c1_deepen_armed = False  # stage B: OP deepens the camera's braking (its own flag file)
+    self.c1_deepen_req = None  # OP's deeper request while the camera brakes, None while it doesn't deepen
     self.c1_ob_stop = False  # this frame OP may brake for a stop
     self.c1_ob_check_frame = None
     self.c1_ob_active = False  # OP's planner brakes, or ramps back out of it
@@ -237,6 +239,7 @@ class CarController(CarControllerBase):
     if self.c1_ob_check_frame is None or self.frame - self.c1_ob_check_frame >= CCP.C1_BRAKE_TEST_FLAG_CHECK_FRAMES:
       self.c1_ob_armed = os.path.exists(CCP.C1_OP_BRAKE_FLAG)
       self.c1_osb_armed = os.path.exists(CCP.C1_OP_STOP_BRAKE_FLAG)
+      self.c1_deepen_armed = os.path.exists(CCP.C1_OP_DEEPEN_FLAG)
       self.c1_ob_check_frame = self.frame
     self.c1_ob_stop = False
     if not (CC.longActive and not CS.out.gasPressed and not CS.out.brakePressed and not cam_brakes):
@@ -254,6 +257,36 @@ class CarController(CarControllerBase):
             (CS.out.vEgo >= CCP.C1_OP_STOP_BRAKE_MIN_SPEED or keep_on))
     self.c1_ob_stop = bool(stop)
     return bool(lead or stop)
+
+  def _c1_deepen(self, CC, CS, cam_braking: bool) -> None:
+    """Stage B (C1_OP_DEEPEN_FLAG): while the camera brakes hydraulically, the request OP would send for its own braking
+    (lead, stop or stopped lead, as OP braking), when deeper than the camera's; it moves down from the camera's at
+    C1_DEEPEN_RAMP. None when OP doesn't deepen."""
+    CCP = CarControllerParams
+    target = None
+    allowed = cam_braking and self._c1_op_brake_allowed(CC, CS, False)  # also refreshes the flag files
+    if allowed and self.c1_deepen_armed:
+      want = self.c1_want
+      stop_decel = float(getattr(CC.hudControl, 'stopDecel', 0.))
+      lead_decel = float(getattr(CC.hudControl, 'stoppedLeadDecel', 0.))
+      if self.c1_ob_stop:
+        want = min(want, -max(stop_decel, CCP.C1_OP_STOP_BRAKE_FLOOR))
+      elif lead_decel > 0. and self.c1_want < CCP.C1_STOPPED_LEAD_PLAN:
+        want = min(want, -lead_decel)
+      deep = (self.c1_want < CCP.C1_OP_BRAKE_DEEP_MIN or stop_decel > CCP.C1_OP_STOP_DEEP_FROM or
+              lead_decel > CCP.C1_OP_STOP_DEEP_FROM)
+      floor = CCP.C1_OP_BRAKE_DEEP_MIN if deep else CCP.C1_OP_BRAKE_ACCEL_MIN
+      if want < CCP.C1_OP_BRAKE_ENTER:
+        target = self._c1_brake_request(max(want, floor), CS.out.aEgo)
+    if target is None or target >= self.c1_cam_accel:
+      if self.c1_deepen_req is not None:
+        carlog.warning(f"volvo_c1_deepen end at {CS.out.vEgo * 3.6:.1f} km/h, camera {self.c1_cam_accel:+.2f}")
+      self.c1_deepen_req = None
+      return
+    if self.c1_deepen_req is None:
+      carlog.warning(f"volvo_c1_deepen start at {CS.out.vEgo * 3.6:.1f} km/h, camera {self.c1_cam_accel:+.2f}, OP {target:+.2f}")
+      self.c1_deepen_req = self.c1_cam_accel
+    self.c1_deepen_req = min(max(target, self.c1_deepen_req - CCP.C1_DEEPEN_RAMP * DT_CTRL), self.c1_cam_accel)
 
   def _c1_longitudinal(self, CC, CS):
     """V40 OP long: drive and coast, stock ACC engaged and keeping all braking (see C1_LONG_ACCEL_MIN).
@@ -329,6 +362,7 @@ class CarController(CarControllerBase):
       carlog.warning("volvo_c1_handoff gave up: stock ACC still on after the cancels")
       self.c1_handoff, self.c1_handoff_gave_up = False, True
     cam_owns = cam_brakes or not cam_mode_known or (CS.out.standstill and not self.c1_handoff)
+    self._c1_deepen(CC, CS, cam_hydraulic and cam_owns and cam_mode_known and not CS.out.standstill)
     brake_test = self._c1_brake_test(CC, CS, cam_brakes)
     op_brake_ok = not brake_test and self._c1_op_brake_allowed(CC, CS, cam_brakes)
     # what OP wants: the planner's accel, and for a stop at least the steady decel that stops at the line
@@ -451,7 +485,11 @@ class CarController(CarControllerBase):
     sends = []
     for frame in request_frames:
       if cam_owns:
-        sends.append(create_c1_acc_request(self.packer, frame, float(frame["ACC_AccelRequest"])))
+        cam_request = float(frame["ACC_AccelRequest"])
+        cam_flags = bool(frame["ACC_BrakeRequest"] or frame["ACC_BrakeRequest_B"])
+        if self.c1_deepen_req is not None and cam_flags and self.c1_deepen_req < cam_request:
+          cam_request = self.c1_deepen_req  # stage B: the camera's frame and flags, OP's deeper request
+        sends.append(create_c1_acc_request(self.packer, frame, cam_request))
       else:
         brake = self.c1_bt_flags
         sends.append(create_c1_acc_request(self.packer, frame, self.c1_accel, brake))

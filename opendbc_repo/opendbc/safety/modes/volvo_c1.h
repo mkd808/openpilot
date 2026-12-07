@@ -255,7 +255,13 @@ static bool volvo_c1_acc_request_tx_ok(const CANPacket_t *msg) {
       }
       const bool cam_brakes = ((cam[2] & 0x20U) != 0U) || ((cam[5] & 0x20U) != 0U);
       const bool unchanged = same && (msg->data[7] == cam[7]);
-      ok = ok || unchanged || (same_but_flags && in_limits && !cam_brakes);
+      // Stage B: while the camera brakes, OP may deepen its request (never lessen it), in the camera's frame with its
+      // brake flags as sent (routes 0000003e/37: the camera's gentle braking for a stopped car or after a set speed cut
+      // locked OP's firmer braking out, then released short of the car). Only with the brake test permission.
+      const int cam_request = (int)(cam[7] & 0x7FU) - 64;
+      const bool deeper = volvo_c1_brake_test && cam_brakes && same && (request <= cam_request) &&
+                          (request >= VOLVO_C1_BRAKE_TEST_REQUEST_MIN);
+      ok = ok || unchanged || (same_but_flags && in_limits && !cam_brakes) || deeper;
     }
   }
   return ok;
