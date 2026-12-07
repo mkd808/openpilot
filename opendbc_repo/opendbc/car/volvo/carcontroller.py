@@ -61,6 +61,9 @@ class CarController(CarControllerBase):
     self.c1_cam_alert_frame = None  # the camera's last collision warning (City Safety)
     self.c1_ease_in = False  # engine braking ahead of OP's braking behind a lead (C1_EASE_IN_FROM)
     self.c1_ease_in_frame = 0
+    self.c1_lead_ease = False  # the lead ease-in's own state (c1_ease_in is it or the traffic light one)
+    self.c1_signal_ease = False  # engine braking ahead of a mapped traffic light (C1_SIGNAL_EASE_M)
+    self.c1_signal_ease_frame = 0
     self.c1_ease_in_clear = 0
     self.c1_want = 0.  # what OP's braking follows: the controller's accel, wind-up limited (C1_PLAN_WINDUP_MARGIN)
     self.c1_ob_lead_frame = None  # the last frame OP's lead braking had its lead (C1_OP_LEAD_HOLD_FRAMES)
@@ -388,7 +391,7 @@ class CarController(CarControllerBase):
     ahead = float(getattr(CC.hudControl, 'planAccelAhead', 0.))
     lead_ok = op_brake_ok and not self.c1_ob_stop and not cam_brakes
     allowed = lead_ok and not self.c1_ob_active
-    if not self.c1_ease_in:
+    if not self.c1_lead_ease:
       ease_in = allowed and ahead < CCP.C1_EASE_IN_FROM and self.c1_want < 0.1
       if ease_in:
         self.c1_ease_in_frame = self.frame
@@ -398,7 +401,23 @@ class CarController(CarControllerBase):
       self.c1_ease_in_clear = self.c1_ease_in_clear + 1 if ahead > CCP.C1_EASE_IN_EXIT else 0
       held = self.frame - self.c1_ease_in_frame < CCP.C1_EASE_IN_MIN_FRAMES
       ease_in = allowed and (held or self.c1_ease_in_clear < CCP.C1_EASE_IN_CLEAR_FRAMES)
+    self.c1_lead_ease = ease_in
     self.c1_ease_in = ease_in
+    # easing in ahead of a mapped traffic light (C1_SIGNAL_EASE_M)
+    signal_m = float(getattr(CC.hudControl, 'signalAhead', 0.))
+    signal_ok = (self.c1_osb_armed and CC.longActive and not CS.out.gasPressed and not CS.out.brakePressed and
+                 not cam_brakes and not brake_test and not self.c1_ob_active and not CC.hudControl.leadVisible and
+                 CS.out.vEgo >= CCP.C1_OP_STOP_BRAKE_MIN_SPEED and 0. < signal_m <= CCP.C1_SIGNAL_EASE_M)
+    if not self.c1_signal_ease:
+      signal_ease = signal_ok and ahead < CCP.C1_SIGNAL_EASE_FROM and self.c1_want < 0.1
+      if signal_ease:
+        self.c1_signal_ease_frame = self.frame
+        carlog.warning(f"volvo_c1_signal_ease_in at {CS.out.vEgo * 3.6:.1f} km/h, light {signal_m:.0f} m, ahead {ahead:+.2f}")
+    else:
+      held = self.frame - self.c1_signal_ease_frame < CCP.C1_EASE_IN_MIN_FRAMES
+      signal_ease = signal_ok and (held or ahead < CCP.C1_SIGNAL_EASE_EXIT)
+    self.c1_signal_ease = signal_ease
+    self.c1_ease_in = self.c1_ease_in or signal_ease
 
     if not CC.longActive:
       self.c1_long_was_active = False

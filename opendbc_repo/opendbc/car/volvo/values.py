@@ -193,6 +193,13 @@ class CarControllerParams:
   C1_EASE_IN_FROM = -0.6  # m/s^2
   C1_EASE_IN_MIN_FRAMES = 100
   C1_EASE_IN_CLEAR_FRAMES = 50
+  # ... and ahead of a mapped traffic light (hudControl.signalAhead, OpenStreetMap on the device): with OP Braking for
+  # stops, no lead, within C1_SIGNAL_EASE_M of the light and the plan starting to slow (look-ahead below
+  # C1_SIGNAL_EASE_FROM, a hint the model sees a stop), engine braking before the stop signal comes (routes 37/38/3e:
+  # red lights seen 4-5 s out, the brakes then 2-3 s late). Green lights don't slow the plan.
+  C1_SIGNAL_EASE_M = 150.
+  C1_SIGNAL_EASE_FROM = -0.3  # m/s^2
+  C1_SIGNAL_EASE_EXIT = -0.1
   # OP braking's overshoot limiter drops the hydraulic flags only this much past the target. Below it the request is only
   # eased: route 00000032 at 230.5 s, flags dropped at 0.36 past -1.14 vented the pressure (65 -> 0) and it took 2 s
   # to come back with OP asking -1.6 to -1.9. The LKA brake test keeps C1_BRAKE_TEST_OVERSHOOT.
