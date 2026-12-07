@@ -141,7 +141,7 @@ class Drive:
 
   def step(self, accel, request=FSM2_DRIVE, mode=FSM4_DRIVE_FRAME, long_active=True, enabled=True, standstill=False, v_ego=20.,
            lka=False, lead=False, gas=False, brake_msg=None, fsm0=None, a_ego=0., lead_braking=None, stop_braking=False,
-           stop_decel=0., plan_ahead=0., plan_accel=None, stopped_lead_decel=0.):
+           stop_decel=0., plan_ahead=0., plan_accel=None, stopped_lead_decel=0., signal_ahead=0.):
     for addr, dat in ((FSM2, request), (FSM4, mode)):
       lib.safety_rx_hook(packet((addr, dat, 2)))
     if brake_msg is not None:
@@ -164,6 +164,7 @@ class Drive:
     cc.hudControl.planAccelAhead = plan_ahead
     cc.hudControl.planAccel = accel if plan_accel is None else plan_accel
     cc.hudControl.stoppedLeadDecel = stopped_lead_decel
+    cc.hudControl.signalAhead = signal_ahead
     _, sends = self.cc.update(cc.as_reader(), cs, 0)
     long_sends = [(a, d, b) for a, d, b in sends if a in (FSM2, FSM4)]
     for msg in long_sends:
@@ -1182,3 +1183,34 @@ def test_no_deepen_without_its_toggle(op_flag):
   drive = Drive(param=50)
   out = deepen(drive, 200, accel=-1.5, stopped_lead_decel=1.8)
   assert out[FSM2] == FSM2_CAM_GENTLE
+
+
+
+def test_signal_ease_in_before_the_stop_signal(stop_flag):
+  # routes 37/38/3e: red lights seen 4-5 s out, then the brakes 2-3 s late. A mapped light 120 m ahead, no lead and the
+  # plan starting to slow: engine braking before the stop signal
+  drive = Drive(param=50)
+  out = stop_brake(drive, 50, accel=-0.2, v_ego=50 / 3.6, stop_braking=False, signal_ahead=120., plan_ahead=-0.4)
+  assert drive.cc.c1_signal_ease and drive.cc.c1_ease_in and not drive.cc.c1_ob_active
+  assert out[FSM4][6] & 0x3 == LongMode.BRAKE and not flags(out)
+  out = stop_brake(drive, 5, accel=-1.2, v_ego=48 / 3.6, stop_braking=True, stop_decel=1.4, signal_ahead=100., plan_ahead=-1.4)
+  assert drive.cc.c1_ob_active and braking(out)  # the stop braking takes over from there
+
+
+@pytest.mark.parametrize("kwargs", [
+  dict(signal_ahead=120., plan_ahead=0.1),  # a green light: the plan doesn't slow
+  dict(signal_ahead=200., plan_ahead=-0.4),  # beyond 150 m
+  dict(signal_ahead=0., plan_ahead=-0.4),  # no mapped light
+  dict(signal_ahead=120., plan_ahead=-0.4, lead=True),  # a lead: its own braking decides
+  dict(signal_ahead=120., plan_ahead=-0.4, v_ego=12 / 3.6),  # below the stop braking's 15 km/h
+])
+def test_no_signal_ease_in(stop_flag, kwargs):
+  drive = Drive(param=50)
+  stop_brake(drive, 50, **{"accel": -0.2, "v_ego": 50 / 3.6, "stop_braking": False, **kwargs})
+  assert not drive.cc.c1_signal_ease
+
+
+def test_no_signal_ease_in_without_the_stop_toggle(op_flag):
+  drive = Drive(param=50)
+  stop_brake(drive, 50, accel=-0.2, v_ego=50 / 3.6, stop_braking=False, signal_ahead=120., plan_ahead=-0.4, lead=False)
+  assert not drive.cc.c1_signal_ease

@@ -57,17 +57,31 @@ def stop_decel(v_ego: float, horizon_m: float | None) -> float:
   return v_ego ** 2 / (2. * max(horizon_m - STOP_LINE_MARGIN_M - v_ego * BRAKE_DELAY_S, MIN_STOP_DISTANCE_M))
 
 
+# A mapped traffic light ahead (volvo_signals): the steady decel to stop SIGNAL_SETBACK_M before its map node, allowing
+# BRAKE_DELAY_S as for the model's horizon. Routes 37/3e: the driver stopped 4-5 m from the node; 8 m allows for lights
+# mapped further into the intersection. Only within SIGNAL_STOP_MAX_M.
+SIGNAL_SETBACK_M = 8.
+SIGNAL_STOP_MAX_M = 200.
+
+
+def signal_stop_decel(v_ego: float, signal_m: float) -> float:
+  if signal_m <= 0. or signal_m > SIGNAL_STOP_MAX_M or v_ego <= 0.:
+    return 0.
+  return v_ego ** 2 / (2. * max(signal_m - SIGNAL_SETBACK_M - v_ego * BRAKE_DELAY_S, MIN_STOP_DISTANCE_M))
+
+
 class StopDecel:
-  """The steady decel for the current stop, held briefly when the model's horizon is missing; 0 outside a stop."""
+  """The steady decel for the current stop, held briefly when the model's horizon is missing; 0 outside a stop. With a
+  mapped light ahead, the firmer of the model's and the map's."""
   def __init__(self):
     self.value = 0.
     self.at_ns = 0
 
-  def update(self, now_ns: int, stop_braking: bool, v_ego: float, horizon_m: float | None) -> float:
+  def update(self, now_ns: int, stop_braking: bool, v_ego: float, horizon_m: float | None, signal_m: float = 0.) -> float:
     if not stop_braking:
       self.value, self.at_ns = 0., 0
       return 0.
-    decel = stop_decel(v_ego, horizon_m)
+    decel = max(stop_decel(v_ego, horizon_m), signal_stop_decel(v_ego, signal_m))
     if decel > 0.:
       self.value, self.at_ns = decel, now_ns
     elif now_ns - self.at_ns > HOLD_NS:

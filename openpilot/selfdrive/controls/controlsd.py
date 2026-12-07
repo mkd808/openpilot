@@ -27,7 +27,7 @@ from openpilot.selfdrive.controls.lib.lateral_controller_factory import create_l
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
 from openpilot.selfdrive.controls.lib.volvo_resume_shadow import ResumeAssistFlag, VolvoResumeShadow
 from openpilot.selfdrive.controls.lib.volvo_stop_shadow import VolvoStopShadow
-from openpilot.selfdrive.controls.lib import volvo_stop_braking
+from openpilot.selfdrive.controls.lib import volvo_stop_braking, volvo_signals
 from openpilot.starpilot.model_geometry import standstill_clear_horizon
 from openpilot.selfdrive.modeld.constants import LAT_SMOOTH_SECONDS, ModelConstants
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
@@ -100,6 +100,7 @@ class Controls:
     volvo_v40 = self.CP.carFingerprint == VOLVO_CAR.VOLVO_V40 and self.CP.pcmCruise
     self.volvo_v40 = volvo_v40
     self.volvo_stop_decel = volvo_stop_braking.StopDecel()
+    self.volvo_signals = volvo_signals.SignalLocator()
     self.volvo_resume_shadow = VolvoResumeShadow() if volvo_v40 else None
     self.volvo_resume_assist_flag = ResumeAssistFlag()
     # Step 5 shadow (see volvo_stop_shadow.py): where the model would stop for a light or a sign, logged only
@@ -124,7 +125,7 @@ class Controls:
     optional = list(
       dict.fromkeys(
         self.longitudinal_inputs.optional_services + ['starpilotCarState', 'deviceState', 'autoSteeringLearning', 'starpilotSteeringTracking', 'pandaStates'] +
-        (['radarState', 'slcState', 'starpilotLongitudinalPlan'] if volvo_v40 else [])
+        (['radarState', 'slcState', 'starpilotLongitudinalPlan', 'gpsLocationExternal'] if volvo_v40 else [])
       )
     )
     if optional:
@@ -813,7 +814,15 @@ class Controls:
       now_ns = time.monotonic_ns()
       hudControl.stopBraking = volvo_stop_braking.from_sm(self.sm, now_ns)
       horizon = standstill_clear_horizon(self.sm['modelV2']) if self.sm.valid['modelV2'] else None
-      hudControl.stopDecel = float(self.volvo_stop_decel.update(now_ns, hudControl.stopBraking, CS.vEgo, horizon))
+      if self.sm.updated['gpsLocationExternal']:
+        gps = self.sm['gpsLocationExternal']
+        self.volvo_signals.update(bool(gps.hasFix), float(gps.latitude), float(gps.longitude), float(gps.bearingDeg),
+                                  float(gps.speed), float(gps.horizontalAccuracy))
+      elif not self.sm.alive['gpsLocationExternal']:
+        self.volvo_signals.value = 0.
+      hudControl.signalAhead = float(self.volvo_signals.value)
+      hudControl.stopDecel = float(self.volvo_stop_decel.update(now_ns, hudControl.stopBraking, CS.vEgo, horizon,
+                                                                self.volvo_signals.value))
       hudControl.planAccelAhead = volvo_stop_braking.plan_accel_ahead(self.sm['longitudinalPlan'].accels, ModelConstants.T_IDXS)
       hudControl.planAccel = float(self.sm['longitudinalPlan'].aTarget)
       if self.sm.seen['radarState']:
