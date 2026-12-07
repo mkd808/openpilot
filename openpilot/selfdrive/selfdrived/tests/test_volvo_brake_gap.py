@@ -84,3 +84,10 @@ def test_brake_alert_at_the_stop_handoff():
 ])
 def test_no_brake_alert(change):
   assert not run_handoff(2.0, **{**STOP_HANDOFF, **change})
+
+
+def test_full_stop_alerts_only_when_the_stop_stalls():
+  # route 0000003f at 161.6 s: with OP full stop on, OP finishes the stop; the alert waits for a stall (not slowing)
+  assert not run_handoff(3.0, **STOP_HANDOFF, full_stop=True, a_ego=-1.5)
+  assert not run_handoff(0.9, **STOP_HANDOFF, full_stop=True, a_ego=0.)
+  assert run_handoff(1.1, **STOP_HANDOFF, full_stop=True, a_ego=0.)  # at 162-167 s it crawled at 8.5 km/h
