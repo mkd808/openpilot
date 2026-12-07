@@ -1010,6 +1010,10 @@ class FeatureSettingsOwner:
       volvo_op_stop_braking_capability = volvo_op_stop_braking.capability(self)
       if volvo_op_stop_braking_capability is not None:
         rows.append(volvo_op_stop_braking.row(self, parked, volvo_op_stop_braking_capability))
+      from openpilot.starpilot.car.volvo import op_deepen_settings as volvo_op_deepen
+      volvo_op_deepen_capability = volvo_op_deepen.capability(self)
+      if volvo_op_deepen_capability is not None:
+        rows.append(volvo_op_deepen.row(self, parked, volvo_op_deepen_capability))
       from openpilot.starpilot.car.volvo import nvme_storage_settings as volvo_nvme
       volvo_nvme_capability = volvo_nvme.capability(self)
       if volvo_nvme_capability is not None:
@@ -1521,6 +1525,9 @@ class FeatureSettingsOwner:
       return apply(self, request)
     if key == "VolvoC1OpStopBraking":
       from openpilot.starpilot.car.volvo.op_stop_braking_settings import apply
+      return apply(self, request)
+    if key == "VolvoC1OpDeepen":
+      from openpilot.starpilot.car.volvo.op_deepen_settings import apply
       return apply(self, request)
     if key == "VolvoNvmeStorage":
       from openpilot.starpilot.car.volvo.nvme_storage_settings import apply

@@ -153,6 +153,11 @@ class CarControllerParams:
   # cem_stop or a Force Stop episode), down to C1_OP_STOP_BRAKE_MIN_SPEED. Below it the stop is the driver's: the
   # stop handoff (C1_LONG_HANDOFF_SPEED) cancels stock ACC with openpilot's alert if OP still wants to stop.
   C1_OP_STOP_BRAKE_FLAG = "/data/volvo_c1_op_stop_braking"
+  # Stage B, opt-in: while the camera brakes, OP may deepen its request in the camera's own frame (volvo_c1.h), never
+  # lessen it (routes 0000003e/37: the camera's gentle braking for a stopped car or after a set speed cut locked OP's
+  # firmer braking out). OP's request moves down from the camera's at C1_DEEPEN_RAMP.
+  C1_OP_DEEPEN_FLAG = "/data/volvo_c1_op_deepen"
+  C1_DEEPEN_RAMP = 1.0  # m/s^3
   C1_OP_STOP_BRAKE_MIN_SPEED = 15 * CV.KPH_TO_MS
   # Steady stop braking (route 0000002e: stops felt late): for a stop OP brakes at least at the steady decel that stops
   # at the line (hudControl.stopDecel, from the model's horizon), never gentler than C1_OP_STOP_BRAKE_FLOOR, still
