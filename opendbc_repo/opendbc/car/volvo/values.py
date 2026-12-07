@@ -158,6 +158,19 @@ class CarControllerParams:
   # firmer braking out). OP's request moves down from the camera's at C1_DEEPEN_RAMP.
   C1_OP_DEEPEN_FLAG = "/data/volvo_c1_op_deepen"
   C1_DEEPEN_RAMP = 1.0  # m/s^3
+  # Phase C, opt-in: OP stops fully for a stop (no lead) and the brake module holds, as the camera does at its own
+  # standstill (route 00000035 at 144.7 s): below C1_FULLSTOP_BIT_SPEED flags A and B with the "stopping" bit (0x160
+  # byte 0 bit 3) and a request easing to C1_FULLSTOP_STOP_ACCEL; at the standstill request 0, flag A off after
+  # C1_FULLSTOP_FLAG_A_FRAMES; the 0x1B0 hold bit then has C1_FULLSTOP_HOLD_WAIT_FRAMES to show. Held until the gas;
+  # anything unexpected (no hold, creeping past C1_FULLSTOP_CREEP) keeps the brakes on and hands over. Never drives off.
+  C1_OP_FULLSTOP_FLAG = "/data/volvo_c1_op_fullstop"
+  C1_FULLSTOP_BIT_SPEED = 3 * CV.KPH_TO_MS
+  C1_FULLSTOP_STOP_ACCEL = -0.4  # m/s^2
+  C1_FULLSTOP_FLAG_A_FRAMES = 100
+  C1_FULLSTOP_HOLD_WAIT_FRAMES = 150
+  C1_FULLSTOP_CREEP = 1 * CV.KPH_TO_MS
+  C1_FULLSTOP_FALLBACK_ACCEL = -1.5
+  C1_FULLSTOP_RESUME_FRAMES = int(2.0 / DT_CTRL)  # held this long, a Resume tap (the driver's go) pulls away
   C1_OP_STOP_BRAKE_MIN_SPEED = 15 * CV.KPH_TO_MS
   # Steady stop braking (route 0000002e: stops felt late): for a stop OP brakes at least at the steady decel that stops
   # at the line (hudControl.stopDecel, from the model's horizon), never gentler than C1_OP_STOP_BRAKE_FLOOR, still

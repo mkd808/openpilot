@@ -311,6 +311,55 @@ class TestVolvoC1Deepen(unittest.TestCase):
     self.assertTrue(self._tx(self.cam))  # the unchanged copy as before
 
 
+def stopping(dat: bytes, a: int, b: int, counts: int, bit: int = 0x08) -> bytes:
+  out = with_flags(with_request(dat, counts), a, b)
+  return bytes([out[0] | bit]) + out[1:]
+
+
+class TestVolvoC1FullStop(unittest.TestCase):
+  """Phase C: below 5 km/h OP may set the camera's stopping bit with flag B on; at a standstill drop flag A (hold)."""
+  def setUp(self, param=C1_BRAKE_TEST):
+    lib.set_alternative_experience(0)
+    self.assertEqual(0, lib.set_safety_hooks(VOLVO, param))
+    lib.init_tests()
+    lib.set_timer(1_000_000)
+    lib.set_controls_allowed(True)
+    lib.safety_rx_hook(packet((ACC_REQUEST, REQUEST, 2)))  # the camera not braking, no stopping bit
+
+  def _speed(self, kph):
+    for _ in range(6):
+      lib.safety_rx_hook(packet(packer.make_can_msg('VehicleSpeed1', 0, {'VehicleSpeed': kph})))
+
+  def _tx(self, dat):
+    return bool(lib.safety_tx_hook(packet((ACC_REQUEST, dat, 0))))
+
+  def test_stopping_bit_below_5_kph_while_braking(self):
+    self._speed(3)
+    self.assertTrue(self._tx(stopping(REQUEST, 1, 1, -5)))
+    self.assertTrue(self._tx(stopping(REQUEST, 1, 1, 0)))
+
+  def test_stopping_bit_refused(self):
+    self._speed(20)
+    self.assertFalse(self._tx(stopping(REQUEST, 1, 1, -5)))  # at speed
+    self._speed(3)
+    self.assertFalse(self._tx(stopping(REQUEST, 0, 0, -5)))  # not braking
+    self.assertFalse(self._tx(stopping(REQUEST, 1, 1, 3)))  # asking to accelerate
+    self.assertFalse(self._tx(stopping(REQUEST, 1, 1, -5, bit=0x04)))  # another bit of byte 0
+
+  def test_hold_pattern_only_at_a_standstill(self):
+    self._speed(0)
+    self.assertTrue(self._tx(stopping(REQUEST, 0, 1, 0)))  # the camera's hold: flag A off, B on, zero request
+    self.assertFalse(self._tx(stopping(REQUEST, 0, 1, -3)))  # not with a request
+    self.assertFalse(self._tx(with_flags(REQUEST, 0, 1)))  # not without the stopping bit
+    self._speed(3)
+    self.assertFalse(self._tx(stopping(REQUEST, 0, 1, 0)))  # not while moving
+
+  def test_not_without_the_brake_test_permission(self):
+    self.setUp(C1_LONG)
+    self._speed(3)
+    self.assertFalse(self._tx(stopping(REQUEST, 1, 1, -5)))
+
+
 class TestVolvoC1BrakeTarget(unittest.TestCase):
   """Test 5: in OP's brake mode 0x280 byte 5 (SpeedTarget) may be lowered below the camera's, never raised."""
   def setUp(self, param=C1_BRAKE_TEST):
