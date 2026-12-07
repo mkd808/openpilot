@@ -7,11 +7,19 @@
 2. Fallback: if /data/media on the NVMe turns read-only or stops taking writes, it is lazily unmounted so /data/media is
    internal storage again; openpilot's manager then restarts loggerd and navtilesd (RESTART_IF_DEAD) on it. The kernel
    log at that moment goes to /data/nvme_guard.log, since dmesg doesn't survive a reboot.
+3. Offroad flush: the comma's power can be cut abruptly once the car is off. As soon as it goes offroad (IsOnroad
+   gone), and every OFFROAD_SYNC_S while offroad, the NVMe's filesystem is synced (ext4 then flushes the drive's cache
+   too), so a power cut finds nothing unwritten. The comma's power is cut within about 120 s of going offroad, so after
+   OFFROAD_RO_S offroad /data/media is remounted read-only (journal closed, filesystem clean) and back read-write the
+   moment it is onroad again.
+4. At each start the drive's SMART power cycles and unsafe shutdowns go to the log, with the change since the last
+   start (the counters can't be reset; baseline 2026-12-08: 2643 cycles, 683 unsafe).
 """
 import ctypes
 import datetime
 import errno
 import fcntl
+import json
 import os
 import subprocess
 import time
@@ -24,6 +32,11 @@ CAP_STATE = 2  # PS2, 2.19 W
 CHECK_S = 1.0
 CAP_CHECK_S = 10.0
 PROBE = os.path.join(MOUNT, ".nvme_guard")
+ONROAD_PARAM = "/data/params/d/IsOnroad"
+SMART_STATE = "/data/nvme_guard_smart.json"
+OFFROAD_SYNC_S = 30.0
+OFFROAD_RO_S = 90.0
+PARKED_CHECK_S = 0.2
 
 
 class Cmd(ctypes.Structure):
@@ -44,11 +57,31 @@ def log(msg):
     pass
 
 
-def admin(opcode, cdw10=0, cdw11=0):
-  cmd = Cmd(opcode=opcode, cdw10=cdw10, cdw11=cdw11, timeout_ms=2000)
+def admin(opcode, cdw10=0, cdw11=0, size=0, nsid=0):
+  buf = ctypes.create_string_buffer(size) if size else None
+  cmd = Cmd(opcode=opcode, nsid=nsid, cdw10=cdw10, cdw11=cdw11, addr=ctypes.addressof(buf) if buf else 0, data_len=size,
+            timeout_ms=2000)
   with open(DEV, "rb") as f:
     fcntl.ioctl(f, 0xC0484E41, cmd)
-  return cmd.result
+  return (cmd.result, buf.raw) if size else cmd.result
+
+
+def log_smart():
+  try:
+    _, d = admin(0x02, cdw10=(127 << 16) | 0x02, size=512, nsid=0xFFFFFFFF)  # SMART / health log
+    u128 = lambda o: int.from_bytes(d[o:o + 16], "little")  # noqa: E731
+    now = {"power_cycles": u128(112), "unsafe_shutdowns": u128(144), "media_errors": u128(160), "critical": d[0]}
+    try:
+      with open(SMART_STATE) as f:
+        last = json.load(f)
+    except (OSError, ValueError):
+      last = {}
+    delta = {k: now[k] - last[k] for k in ("power_cycles", "unsafe_shutdowns") if k in last}
+    log(f"boot SMART: {now}" + (f", since last boot {delta}" if delta else ""))
+    with open(SMART_STATE, "w") as f:
+      json.dump(now, f)
+  except OSError as e:
+    log(f"SMART read failed: {e}")
 
 
 def power_state():
@@ -90,6 +123,26 @@ def probe():
     return e
 
 
+def onroad():
+  try:
+    with open(ONROAD_PARAM, "rb") as f:
+      return f.read(1) == b"1"
+  except OSError:
+    return False
+
+
+def sync_nvme():
+  """syncfs on /data/media: writes everything out and, with ext4's barriers, flushes the drive's cache."""
+  try:
+    fd = os.open(MOUNT, os.O_RDONLY)
+    try:
+      return ctypes.CDLL(None, use_errno=True).syncfs(fd) == 0
+    finally:
+      os.close(fd)
+  except OSError:
+    return False
+
+
 def fall_back(reason):
   dmesg = subprocess.run(["dmesg"], capture_output=True, text=True).stdout.splitlines()
   log(f"NVMe failed ({reason}); falling back to internal storage. Kernel log:\n  " +
@@ -99,18 +152,60 @@ def fall_back(reason):
   log(f"after unmount: /data/media is {'still the NVMe (' + state + ')' if state else 'internal storage'}")
 
 
+def remount(mode):
+  return subprocess.run(["mount", "-o", f"remount,{mode}", MOUNT], capture_output=True).returncode == 0
+
+
 def main():
   for _ in range(30):
     if os.path.exists(DEV):
       break
     time.sleep(1)
+  log_smart()
   cap_power()
   last_cap = time.monotonic()
   failed = False
+  parked_ro = False  # remounted read-only by us while parked
+  was_onroad = onroad()
+  offroad_since = None if was_onroad else time.monotonic()
+  if nvme_mounted() == "ro" and not was_onroad:
+    parked_ro = True  # restarted while parked: this read-only is ours, not a failure
+  last_sync = 0.
   while True:
-    time.sleep(CHECK_S)
+    time.sleep(PARKED_CHECK_S if parked_ro else CHECK_S)
     state = nvme_mounted()
-    if state is None:
+    now_onroad = onroad()
+    now = time.monotonic()
+
+    if now_onroad:
+      offroad_since = None
+      if parked_ro:
+        parked_ro = False
+        if remount("rw"):
+          log("onroad: NVMe read-write again")
+          state = "rw"
+        elif not failed:
+          fall_back("remount read-write failed")
+          failed = True
+    elif offroad_since is None:
+      offroad_since = now
+
+    if state == "rw" and not failed and not now_onroad:
+      if was_onroad:
+        ok = sync_nvme()
+        log(f"offroad: NVMe synced ({'ok' if ok else 'failed'}, {time.monotonic() - now:.2f} s)")
+        last_sync = now
+      elif now - offroad_since >= OFFROAD_RO_S:
+        sync_nvme()
+        if remount("ro"):
+          parked_ro = True
+          log(f"offroad {now - offroad_since:.0f} s: NVMe read-only until onroad (clean if power is cut)")
+      elif now - last_sync > OFFROAD_SYNC_S:
+        sync_nvme()
+        last_sync = now
+    was_onroad = now_onroad
+
+    if state is None or parked_ro:
       continue
     if not failed:
       if state == "ro":
@@ -122,9 +217,9 @@ def main():
         fall_back(f"write failed: {err}")
         failed = True
         continue
-    if time.monotonic() - last_cap > CAP_CHECK_S:
+    if now - last_cap > CAP_CHECK_S:
       cap_power()
-      last_cap = time.monotonic()
+      last_cap = now
 
 
 if __name__ == "__main__":
