@@ -9,9 +9,8 @@
    log at that moment goes to /data/nvme_guard.log, since dmesg doesn't survive a reboot.
 3. Offroad flush: the comma's power can be cut abruptly once the car is off. As soon as it goes offroad (IsOnroad
    gone), and every OFFROAD_SYNC_S while offroad, the NVMe's filesystem is synced (ext4 then flushes the drive's cache
-   too), so a power cut finds nothing unwritten. The comma's power is cut within about 120 s of going offroad, so after
-   OFFROAD_RO_S offroad /data/media is remounted read-only (journal closed, filesystem clean) and back read-write the
-   moment it is onroad again.
+   too), so a power cut finds next to nothing unwritten. (A read-only remount after 90 s offroad was dropped
+   2026-12-08: the uploader couldn't mark files uploaded and re-sent one 74 times instead of moving on to the drive.)
 4. At each start the drive's SMART power cycles and unsafe shutdowns go to the log, with the change since the last
    start (the counters can't be reset; baseline 2026-12-08: 2643 cycles, 683 unsafe).
 """
@@ -34,8 +33,8 @@ CAP_CHECK_S = 10.0
 PROBE = os.path.join(MOUNT, ".nvme_guard")
 ONROAD_PARAM = "/data/params/d/IsOnroad"
 SMART_STATE = "/data/nvme_guard_smart.json"
-OFFROAD_SYNC_S = 30.0
-OFFROAD_RO_S = 90.0
+OFFROAD_SYNC_S = 10.0
+OFFROAD_RO_S = float("inf")  # read-only while parked: off (see 3.)
 PARKED_CHECK_S = 0.2
 
 
