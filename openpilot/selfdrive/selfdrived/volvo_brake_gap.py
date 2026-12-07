@@ -64,18 +64,22 @@ STOP_HANDOFF_MIN_SPEED = 2 / 3.6
 # 00000033 at 115.8 s), and the car side hands a stop over whatever the planner asks
 STOP_HANDOFF_WANT = -0.3  # m/s^2
 STOP_HANDOFF_HOLD_S = 0.3
+# With OP full stop (test) OP finishes the stop itself: the alert only when it stalls (not slowing for this long)
+STOP_STALL_ACCEL = -0.3  # m/s^2
+STOP_STALL_S = 1.0
 
 
 class StopHandoffAlert:
   def __init__(self):
     self.since: float | None = None
 
-  def update(self, t: float, long_active: bool, v_ego: float, desired_accel: float, stop_braking: bool) -> bool:
+  def update(self, t: float, long_active: bool, v_ego: float, desired_accel: float, stop_braking: bool,
+             full_stop: bool = False, a_ego: float = 0.) -> bool:
     want = (long_active and stop_braking and STOP_HANDOFF_MIN_SPEED <= v_ego < STOP_HANDOFF_SPEED and
-            desired_accel < STOP_HANDOFF_WANT)
+            desired_accel < STOP_HANDOFF_WANT and (not full_stop or a_ego > STOP_STALL_ACCEL))
     if not want:
       self.since = None
       return False
     if self.since is None:
       self.since = t
-    return t - self.since >= STOP_HANDOFF_HOLD_S
+    return t - self.since >= (STOP_STALL_S if full_stop else STOP_HANDOFF_HOLD_S)

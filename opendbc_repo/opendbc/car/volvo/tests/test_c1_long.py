@@ -1291,3 +1291,20 @@ def test_no_full_stop_behind_a_lead_or_without_its_toggle(stop_flag):
   drive = Drive(param=50)
   stop_brake(drive, 200, v_ego=6.)
   assert drive.cc.c1_fs_stage == 0
+
+
+def test_full_stop_keeps_braking_through_an_overshoot(fullstop_flags):
+  # route 0000003f at 161.7 s: braking at -2.3 for -1.5, the flags dropped and the brake module ignored their return
+  drive = Drive(param=50)
+  stop_brake(drive, 200, v_ego=6.)
+  assert drive.cc.c1_fs_stage == 1
+  for _ in range(30):
+    out = stop_brake(drive, 1, v_ego=3., a_ego=-3.0)
+    assert braking(out) and not drive.cc.c1_ob_release
+
+
+def test_overshoot_still_releases_without_full_stop(stop_flag):
+  drive = Drive(param=50)
+  stop_brake(drive, 200, v_ego=6.)
+  stop_brake(drive, 30, v_ego=6., a_ego=-3.5)
+  assert drive.cc.c1_ob_release

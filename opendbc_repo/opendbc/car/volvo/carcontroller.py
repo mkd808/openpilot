@@ -521,6 +521,10 @@ class CarController(CarControllerBase):
         goal = (float(np.interp(target, CCP.C1_BRAKE_ACCEL_BP, CCP.C1_BRAKE_REQUEST_V)) if onset else
                 self._c1_brake_request(target, CS.out.aEgo))
         released = self._c1_brake_release(target, CS.out.aEgo, self.c1_ob_release, CCP.C1_OP_BRAKE_OVERSHOOT)
+        if self.c1_fs_stage >= 1:
+          # a full stop never lets go: the brake module ignored the re-apply after a release (route 0000003f at 161.7 s
+          # and 240 s, 10-12 km/h: no pressure again, the car crawled at 8.5 km/h); the request eases instead
+          released = False
         if released and not self.c1_ob_release:
           carlog.warning(f"volvo_c1_op_brake overshoot release at {CS.out.aEgo:+.2f} m/s^2, target {target:+.2f}")
         self.c1_ob_release = released
