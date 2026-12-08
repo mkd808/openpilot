@@ -70,6 +70,14 @@ STOP_STALL_S = 1.0
 # At OP's own standstill (full stop, C2): the brake module's hold keeps the car while openpilot stays engaged. BRAKE as
 # soon as a hold that came is gone, or when none came this long after the standstill.
 FULL_STOP_NO_HOLD_S = 2.0
+# Stopped at the line, the handoff is "hold the brake", not a collision warning: shown this long (selfdrived)
+HOLD_BRAKE_ALERT_S = 3.0
+HOLD_BRAKE_EVENT_TYPE = 'volvoHoldBrake'
+
+
+def hold_brake_alert(v_ego: float, handoff: bool) -> bool:
+  """The stop handoff came with the car already stopped (OP full stop): the calm alert instead of BRAKE!"""
+  return handoff and v_ego < STOP_HANDOFF_MIN_SPEED
 
 
 class StopHandoffAlert:

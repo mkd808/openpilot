@@ -122,3 +122,10 @@ def test_no_alert_when_the_driver_goes():
 def test_full_stop_handoff_alerts_at_the_standstill():
   # without the hold (C1_FULLSTOP_HOLD off) OP cancels at the standstill: hold the brake at once
   assert run_handoff(0.05, **{**STOP_HANDOFF, 'v_ego': 0.}, full_stop=True, full_stop_hold=False)
+
+
+def test_hold_brake_alert_only_when_stopped():
+  from openpilot.selfdrive.selfdrived.volvo_brake_gap import hold_brake_alert
+  assert hold_brake_alert(0., True)  # stopped at the line: "Hold the Brake"
+  assert not hold_brake_alert(10 / 3.6, True)  # still rolling: BRAKE!
+  assert not hold_brake_alert(0., False)
