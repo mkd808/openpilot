@@ -170,7 +170,12 @@ class CarControllerParams:
   C1_FULLSTOP_HOLD_WAIT_FRAMES = 150
   C1_FULLSTOP_CREEP = 1 * CV.KPH_TO_MS
   C1_FULLSTOP_FALLBACK_ACCEL = -1.5
-  C1_FULLSTOP_RESUME_FRAMES = int(2.0 / DT_CTRL)  # held this long, a Resume tap (the driver's go) pulls away
+  C1_FULLSTOP_RESUME_FRAMES = int(2.0 / DT_CTRL)
+  # Route 00000040 (stops at 92.4 s and 137.1 s): OP stopped the car and the hold came on, but 0.6 s after the standstill
+  # the camera faulted (0x30 byte 3 0x10, as at the roundabout): it still asked to drive and won't keep a stop it didn't
+  # command. So at the standstill OP keeps both brake flags on and cancels ACC cleanly first (the stop handoff, with the
+  # BRAKE alert) unless C1_FULLSTOP_HOLD (the hold stages, kept for later).
+  C1_FULLSTOP_HOLD = False  # held this long, a Resume tap (the driver's go) pulls away
   C1_OP_STOP_BRAKE_MIN_SPEED = 15 * CV.KPH_TO_MS
   # Steady stop braking (route 0000002e: stops felt late): for a stop OP brakes at least at the steady decel that stops
   # at the line (hudControl.stopDecel, from the model's horizon), never gentler than C1_OP_STOP_BRAKE_FLOOR, still

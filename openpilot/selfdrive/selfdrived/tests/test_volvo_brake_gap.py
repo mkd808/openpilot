@@ -91,3 +91,9 @@ def test_full_stop_alerts_only_when_the_stop_stalls():
   assert not run_handoff(3.0, **STOP_HANDOFF, full_stop=True, a_ego=-1.5)
   assert not run_handoff(0.9, **STOP_HANDOFF, full_stop=True, a_ego=0.)
   assert run_handoff(1.1, **STOP_HANDOFF, full_stop=True, a_ego=0.)  # at 162-167 s it crawled at 8.5 km/h
+
+
+def test_full_stop_alerts_at_the_standstill():
+  # OP stopped the car and cancels ACC: hold the brake
+  assert run_handoff(0.05, **{**STOP_HANDOFF, 'v_ego': 0.}, full_stop=True)
+  assert not run_handoff(0.05, **{**STOP_HANDOFF, 'v_ego': 0.})  # without full stop ACC holds (its own stop)
