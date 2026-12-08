@@ -61,6 +61,8 @@ class CarController(CarControllerBase):
     self.c1_c3_armed = False  # C3: the camera shown the ECM's ACC state off (C1_OP_C3_FLAG)
     self.c1_tko_armed = False  # takeover armed (C1_OP_TAKEOVER_FLAG)
     self.c1_tko_scoped = False  # eucd_p3: the camera in standby only for the low-speed stop (AEB on above C1_SCOPED_ENTER_SPEED)
+    self.c1_tpl_160 = None  # the camera's last clean ACTIVE 0x160/0x280 (replayed in the standby hold so the brake module
+    self.c1_tpl_280 = None  # latches, as it does for a real active stop; built from the standby frame it would not)
     self.c1_resync_frame = None  # eucd_p3: the frame a scoped stop drove off, within which OP re-engages the camera
     self.c1_resync_set = 0  # the Set burst to the camera, frames left
     self.c1_c2_end = None  # the frame the reported hold ends after the stage machine let go
@@ -389,6 +391,17 @@ class CarController(CarControllerBase):
     stock ACC (C1_LONG_HANDOFF_SPEED); until ACC is off OP's frames keep going out, also at a standstill."""
     CCP = CarControllerParams
     request_frames, mode_frames = CS.c1_stock_acc_request_frames, CS.c1_stock_acc_mode_frames
+    cam_active = getattr(CS, "c1_cam_acc_active", False)
+    # Capture the camera's last clean ACTIVE templates (not braking) while it is engaged, for the takeover hold replay:
+    # the brake module latches the hold for real active frames (routes 00000035, 41/42) but not for ones synthesized from
+    # the standby frame (routes 45-47 crept). Replaying captured active frames is leomonde's V60 method.
+    if cam_active and request_frames and not any(f["ACC_BrakeRequest"] or f["ACC_BrakeRequest_B"] for f in request_frames):
+      self.c1_tpl_160 = request_frames[-1]
+      if mode_frames:
+        self.c1_tpl_280 = mode_frames[-1]
+    if self.c1_tko_armed and CC.longActive and not cam_active and self.c1_tpl_160 is not None:
+      request_frames = [self.c1_tpl_160]  # replay the captured active templates instead of the standby frames
+      mode_frames = [self.c1_tpl_280] if self.c1_tpl_280 is not None else mode_frames
     plan = getattr(CC.hudControl, 'planAccel', None)
     self.c1_want = CC.actuators.accel if plan is None else max(CC.actuators.accel, float(plan) - CCP.C1_PLAN_WINDUP_MARGIN)
     # City Safety: from the camera's collision warning its own frames reach the car untouched (volvo_c1.h refuses OP's
@@ -713,6 +726,8 @@ class CarController(CarControllerBase):
     # keep pushing the camera to standby: its copy of the car's buttons, pressed Cancel
     out += [create_c1_cancel(self.packer, f, bus=2) for f in getattr(CS, "c1_button_frames", [])]
     if cam_standby:
-      # with the camera standby OP supplies the car's ACC-active 0x30 (the camera's own is gone)
+      # with the camera standby OP supplies the car's ACC-active 0x30 (the panda validates it against the live frame, so
+      # it stays based on that, only ACCStatusActive set). The 0x160/0x280 command frames use the captured active
+      # templates instead (above), which is what makes the brake module latch the hold.
       out += [create_c1_fsm0_hold(self.packer, f) for f in getattr(CS, "c1_fsm0_frames", [])]
     return out

@@ -1564,3 +1564,20 @@ def test_resync_sends_set_above_30_after_a_scoped_stop(takeover_flags):
   # the camera comes back active: resync done
   tko_step(drive, standby=False, v_ego=15., cam_active=True, long_active=False, enabled=False)
   assert drive.cc.c1_resync_frame is None
+
+
+def test_takeover_replays_captured_active_template(takeover_flags):
+  # eucd_p3: in the standby hold OP replays the camera's captured ACTIVE 0x160 (byte 0 0xb0) not the standby one (0x90)
+  drive = Drive(param=50 | 64)
+  # drive with the camera active (a clean, non-braking active frame) so OP captures the template
+  for _ in range(5):
+    stop_brake(drive, 1, fsm0=FSM0_ACTIVE, cam_active=True, button=BUTTONS_STOCK, feed_speed=True,
+               request=FSM2_DRIVE, v_ego=15., accel=0.5, stop_braking=False)
+  assert drive.cc.c1_tpl_160 is not None  # captured
+  # approach a stop, then the camera goes standby: OP's 0x160 is built from the captured active template
+  for _ in range(200):
+    tko_step(drive, standby=False, v_ego=6., accel=-1.5, stop_braking=True, stop_decel=1.5)
+  out = tko_step(drive, standby=True, v_ego=6., accel=-1.5, stop_braking=True, stop_decel=1.5)
+  assert out[FSM2][0] & 0x20  # active bit set, from the active template (not the standby 0x90 + flip)
+  # the active template's byte 0 is the camera's active value, carried through
+  assert out[FSM2][0] == FSM2_DRIVE[0] | 0x08 or out[FSM2][0] == FSM2_DRIVE[0]  # 0xb0 (+ stopping bit at the stop)
