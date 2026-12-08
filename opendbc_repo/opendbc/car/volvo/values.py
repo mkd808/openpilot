@@ -20,6 +20,7 @@ class VolvoSafetyFlags(IntFlag):
   EUCD = 8
   C1_LONG = 16  # V40 experimental OP longitudinal, with C1
   C1_BRAKE_TEST = 32  # test branch only, with C1_LONG: OP's own braking for the button-triggered brake test
+  C1_TAKEOVER = 64  # PoC, with C1_BRAKE_TEST: OP runs the camera in standby the whole drive (AEB OFF) to full-stop and hold
 
 
 # V40 distance (time gap) buttons: the car keeps a tap's bit on about 1.7 s (route 0000003a: two taps, 1.69 s each), so
