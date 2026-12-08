@@ -63,6 +63,7 @@ static bool volvo_c1_fullstop_sent = false;
 static uint32_t volvo_c1_fullstop_ts = 0U;
 static bool volvo_c1_c2_hold = false;
 static uint32_t volvo_c1_c2_ts = 0U;
+static bool volvo_c1_c2_stopped = false;  // the car has been at a standstill in the hold (C3 enters it just before)
 static bool volvo_c1_acc_braked = false;
 static uint32_t volvo_c1_acc_brake_ts = 0U;
 
@@ -215,6 +216,14 @@ static uint32_t volvo_c1_relay_ts = 0U;
 // the car (bus 0) with only that bit set, and only while the camera reports ACC active (byte 7 bit 2). While OP
 // relays it, the camera's own FSM0 isn't forwarded to the car.
 static VolvoC1CamFrames volvo_c1_fsm0_frames;
+// C3: the ECM's ACC state for the camera, as the V60 port shows its camera ACC off for OP's stop. The car's 0x2C5 (ACC:
+// SpeedTargetACC, 0 while ACC is off) and 0x2B5 (ECM7, byte 4 bit 0 set while ACC is active), routes 00000041/42.
+#define VOLVO_C1_ECM_ACC 0x2C5U
+#define VOLVO_C1_ECM7 0x2B5U
+static VolvoC1CamFrames volvo_c1_ecm_acc_frames;
+static VolvoC1CamFrames volvo_c1_ecm7_frames;
+static bool volvo_c1_c3_sent = false;
+static uint32_t volvo_c1_c3_ts = 0U;
 static bool volvo_c1_fsm0_relayed = false;
 static uint32_t volvo_c1_fsm0_relay_ts = 0U;
 static VolvoC1CamFrames volvo_c1_cam_request;
@@ -368,7 +377,10 @@ static void volvo_c1_c2_update(void) {
   if (volvo_c1_c2_hold) {
     const bool op_frames = volvo_c1_recent(volvo_c1_op_request_sent, volvo_c1_op_request_ts, VOLVO_C1_OP_FRAME_MAX_GAP_US);
     const bool timed_out = safety_get_ts_elapsed(microsecond_timer_get(), volvo_c1_c2_ts) > VOLVO_C1_C2_MAX_US;
-    if (vehicle_moving || gas_pressed || volvo_c1_cam_alert_active() || volvo_c1_acc_active || timed_out ||
+    volvo_c1_c2_stopped = volvo_c1_c2_stopped || !vehicle_moving;
+    const bool too_fast = vehicle_speed.max >= (VOLVO_C1_FULLSTOP_KPH * VEHICLE_SPEED_FACTOR / 3.6f);
+    if ((vehicle_moving && volvo_c1_c2_stopped) || too_fast || gas_pressed || volvo_c1_cam_alert_active() ||
+        volvo_c1_acc_active || timed_out ||
         (!op_frames && (safety_get_ts_elapsed(microsecond_timer_get(), volvo_c1_c2_ts) > VOLVO_C1_OP_FRAME_MAX_GAP_US))) {
       volvo_c1_c2_hold = false;
       volvo_c1_fullstop_sent = false;
@@ -387,6 +399,33 @@ static bool volvo_c1_fsm0_hold_ok(const CANPacket_t *msg) {
       bool same = (msg->data[3] == 0U) && (msg->data[7] == (cam[7] | 0x04U)) && ((cam[7] & 0x02U) != 0U);
       for (uint8_t byte = 0U; byte < 7U; byte++) {
         same = same && ((byte == 3U) || (msg->data[byte] == cam[byte]));
+      }
+      ok = ok || same;
+    }
+  }
+  return ok;
+}
+
+// C3: the car's ECM frame for the camera with only its ACC-active state cleared (0x2C5 SpeedTargetACC, byte 0 bit 0 and
+// byte 1; 0x2B5 byte 4 bit 0), while OP stops (VOLVO_C1_FULLSTOP_KPH, its stopping frames) or holds
+static bool volvo_c1_c3_tx_ok(const CANPacket_t *msg) {
+  const bool when = volvo_c1_brake_test && (volvo_c1_c2_hold || (controls_allowed && volvo_c1_fullstop_recent() &&
+                    (vehicle_speed.max < (VOLVO_C1_FULLSTOP_KPH * VEHICLE_SPEED_FACTOR / 3.6f))));
+  const VolvoC1CamFrames *frames = (msg->addr == VOLVO_C1_ECM_ACC) ? &volvo_c1_ecm_acc_frames : &volvo_c1_ecm7_frames;
+  bool ok = false;
+  for (uint8_t i = 0U; when && (i < VOLVO_C1_CAM_FRAMES); i++) {
+    if (volvo_c1_cam_frame_fresh(frames, i)) {
+      const uint8_t *car = frames->data[i];
+      bool same = true;
+      for (uint8_t byte = 0U; byte < 8U; byte++) {
+        uint8_t want = car[byte];
+        if (msg->addr == VOLVO_C1_ECM_ACC) {
+          want = (byte == 0U) ? (uint8_t)(car[0] & 0xFEU) : ((byte == 1U) ? 0U : car[byte]);
+        } else if (byte == 4U) {
+          want = (uint8_t)(car[4] & 0xFEU);
+        } else {
+        }
+        same = same && (msg->data[byte] == want);
       }
       ok = ok || same;
     }
@@ -484,10 +523,11 @@ static void volvo_c1_rx_hook(const CANPacket_t *msg) {
     // Signals: ACCStatusOnOff (bit 57), ACCStatusActive (bit 58)
     acc_main_on = GET_BIT(msg, 57U);
     const bool active = GET_BIT(msg, 58U);
-    if (volvo_c1_acc_active && !active && volvo_c1_brake_test && controls_allowed && !vehicle_moving &&
-        volvo_c1_fullstop_recent()) {
+    const bool slow = vehicle_speed.max < (VOLVO_C1_FULLSTOP_KPH * VEHICLE_SPEED_FACTOR / 3.6f);
+    if (volvo_c1_acc_active && !active && volvo_c1_brake_test && controls_allowed && slow && volvo_c1_fullstop_recent()) {
       volvo_c1_c2_hold = true;  // the camera in standby right after OP's own stop: OP holds (see VOLVO_C1_C2_MAX_US)
       volvo_c1_c2_ts = microsecond_timer_get();
+      volvo_c1_c2_stopped = !vehicle_moving;
     }
     volvo_c1_acc_active = active;
     volvo_c1_update_brake_pressed();
@@ -511,6 +551,15 @@ static void volvo_c1_optional_rx(const CANPacket_t *msg) {
   }
 
   if (msg->bus == VOLVO_MAIN_BUS) {
+    // C3: the ECM's ACC state frames (not rx checks: they can't invalidate controls)
+    if (volvo_c1_brake_test && (GET_LEN(msg) == 8U)) {
+      if (msg->addr == VOLVO_C1_ECM_ACC) {
+        volvo_c1_cam_frames_store(&volvo_c1_ecm_acc_frames, msg);
+      }
+      if (msg->addr == VOLVO_C1_ECM7) {
+        volvo_c1_cam_frames_store(&volvo_c1_ecm7_frames, msg);
+      }
+    }
     if ((msg->addr == VOLVO_C1_BUTTONS) && (GET_LEN(msg) == 8U)) {
       for (unsigned int i = 0U; i < 8U; i++) {
         volvo_c1_buttons_stock[i] = msg->data[i];
@@ -717,6 +766,13 @@ static bool volvo_c1_tx_hook(const CANPacket_t *msg) {
       volvo_c1_fsm0_relay_ts = microsecond_timer_get();
     }
   }
+  if (((msg->addr == VOLVO_C1_ECM_ACC) || (msg->addr == VOLVO_C1_ECM7)) && (msg->bus == VOLVO_PARTY_BUS)) {
+    tx &= volvo_c1_c3_tx_ok(msg) && !volvo_c1_cam_alert_active();
+    if (tx) {
+      volvo_c1_c3_sent = true;
+      volvo_c1_c3_ts = microsecond_timer_get();
+    }
+  }
   if (msg->addr == VOLVO_C1_ACC_MODE) {
     tx &= volvo_c1_long_allowed() && volvo_c1_acc_mode_tx_ok(msg);
     tx &= !volvo_c1_c2_hold || (((unsigned int)msg->data[6] & 0x3U) == 0U);  // brake mode only in the hold
@@ -739,11 +795,16 @@ static bool volvo_c1_fwd_hook(int bus_num, int addr) {
                             volvo_c1_brake_test && volvo_c1_recent(volvo_c1_fsm0_relayed, volvo_c1_fsm0_relay_ts, VOLVO_C1_BRAKE_RELAY_HOLD_US);
   const bool relayed_buttons = ((unsigned int)bus_num == VOLVO_MAIN_BUS) && ((unsigned int)addr == VOLVO_C1_BUTTONS) &&
                                volvo_c1_recent(volvo_c1_resume_sent, volvo_c1_resume_ts, VOLVO_C1_BUTTON_RELAY_HOLD_US);
+  // C3: while OP sends the camera the ECM's ACC state, the car's own frames stay off the camera (and get through again
+  // within VOLVO_C1_OP_FRAME_MAX_GAP_US of OP's last one)
+  const bool c3_ecm = ((unsigned int)bus_num == VOLVO_MAIN_BUS) &&
+                      (((unsigned int)addr == VOLVO_C1_ECM_ACC) || ((unsigned int)addr == VOLVO_C1_ECM7)) &&
+                      volvo_c1_recent(volvo_c1_c3_sent, volvo_c1_c3_ts, VOLVO_C1_OP_FRAME_MAX_GAP_US * 2U);
   if (volvo_c1_cam_alert_active() && ((op_sends && ((unsigned int)bus_num == VOLVO_PARTY_BUS)) || relayed_brake || relayed_fsm0)) {
     return false;  // the collision warning lockout: the camera's frames and the car's 0x1B0 always get through
   }
   return (((unsigned int)bus_num == VOLVO_PARTY_BUS) && op_sends && volvo_c1_long_allowed()) || relayed_brake || relayed_fsm0 ||
-         relayed_buttons;
+         relayed_buttons || c3_ecm;
 }
 static safety_config volvo_c1_init(uint16_t param) {
   volvo_c1_long = GET_FLAG(param, VOLVO_C1_PARAM_LONG);
@@ -755,6 +816,10 @@ static safety_config volvo_c1_init(uint16_t param) {
   volvo_c1_fsm0_relayed = false;
   volvo_c1_fullstop_sent = false;
   volvo_c1_c2_hold = false;
+  volvo_c1_c2_stopped = false;
+  volvo_c1_c3_sent = false;
+  volvo_c1_cam_frames_clear(&volvo_c1_ecm_acc_frames);
+  volvo_c1_cam_frames_clear(&volvo_c1_ecm7_frames);
   volvo_c1_cam_alert = false;
   volvo_c1_op_braked = false;
   volvo_c1_relayed = false;
@@ -804,6 +869,8 @@ static safety_config volvo_c1_init(uint16_t param) {
     {VOLVO_C1_ACC_MODE, VOLVO_MAIN_BUS, 8, .check_relay = false},
     {VOLVO_C1_BRAKE_MESSAGES, VOLVO_PARTY_BUS, 8, .check_relay = false},
     {VOLVO_C1_FSM_0, VOLVO_MAIN_BUS, 8, .check_relay = false},
+    {VOLVO_C1_ECM_ACC, VOLVO_PARTY_BUS, 8, .check_relay = false},
+    {VOLVO_C1_ECM7, VOLVO_PARTY_BUS, 8, .check_relay = false},
   };
   static RxCheck volvo_c1_rx_checks[] = {
     {.msg = {{VOLVO_C1_PSCM_1, VOLVO_MAIN_BUS, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},

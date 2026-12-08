@@ -122,7 +122,9 @@ def test_mode_hysteresis():
 
 # Drive-and-coast controller against the panda: everything it sends must pass volvo_c1.h
 lib = libsafety_py.libsafety
-FSM2_DRIVE = bytes.fromhex("b000dd54cfd001c5")  # FSM2_ENGAGE's bytes 0-6, request raw 69 (+0.4)
+FSM2_DRIVE = bytes.fromhex("b000dd54cfd001c5")
+ECM_ACC_ON = bytes.fromhex("7047e6f11a72a71c")  # route 00000041: 0x2C5 with ACC active (SpeedTargetACC 35.5 km/h)
+ECM7_ON = bytes.fromhex("5036b293633fd74b")  # 0x2B5, byte 4 bit 0 set while ACC is active  # FSM2_ENGAGE's bytes 0-6, request raw 69 (+0.4)
 FSM4_DRIVE_FRAME = FSM4_DRIVE[0]
 
 
@@ -143,7 +145,7 @@ class Drive:
   def step(self, accel, request=FSM2_DRIVE, mode=FSM4_DRIVE_FRAME, long_active=True, enabled=True, standstill=False, v_ego=20.,
            lka=False, lead=False, gas=False, brake_msg=None, fsm0=None, a_ego=0., lead_braking=None, stop_braking=False,
            stop_decel=0., plan_ahead=0., plan_accel=None, stopped_lead_decel=0., signal_ahead=0., brake_hold=False,
-           resume=False, brake=False, cam_active=True, button=None):
+           resume=False, brake=False, cam_active=True, button=None, ecm=False):
     for addr, dat in ((FSM2, request), (FSM4, mode)):
       lib.safety_rx_hook(packet((addr, dat, 2)))
     if brake_msg is not None:
@@ -152,6 +154,9 @@ class Drive:
       lib.safety_rx_hook(packet((FSM0_ID, fsm0, 2)))
     if button is not None:
       lib.safety_rx_hook(packet((BUTTONS, button, 0)))
+    if ecm:
+      lib.safety_rx_hook(packet((0x2C5, ECM_ACC_ON, 0)))
+      lib.safety_rx_hook(packet((0x2B5, ECM7_ON, 0)))
     buttons = [structs.CarState.ButtonEvent(pressed=True, type=structs.CarState.ButtonEvent.Type.resumeCruise)] if resume else []
     out = structs.CarState.new_message(standstill=standstill, vEgo=0. if standstill else v_ego, gasPressed=gas, aEgo=a_ego,
                                        brakePressed=brake, buttonEvents=buttons).as_reader()
@@ -162,7 +167,9 @@ class Drive:
                          c1_brake_msg_frames=[] if brake_msg is None else [parse("BrakeMessages", BRAKE_MSGS, 50, brake_msg)],
                          c1_fsm0_frames=[] if fsm0 is None else [parse("FSM0", FSM0_ID, 100, fsm0)],
                          c1_button_frames=[] if button is None else [parse("CCButtons", BUTTONS, 50, button)],
-                         c1_cam_acc_active=cam_active, c1_c2_hold=self.c2_hold)
+                         c1_cam_acc_active=cam_active, c1_c2_hold=self.c2_hold,
+                         c1_ecm_acc_frames=[parse("ACC", 0x2C5, 17, ECM_ACC_ON)] if ecm else [],
+                         c1_ecm7_frames=[parse("ECM7", 0x2B5, 25, ECM7_ON)] if ecm else [])
     cc = structs.CarControl.new_message(longActive=long_active, enabled=enabled)
     cc.actuators.accel = accel
     cc.hudControl.leadVisible = lead
@@ -181,7 +188,7 @@ class Drive:
     self.cancels = [(a, d, b) for a, d, b in sends if a == BUTTONS]
     for msg in self.cancels:
       assert lib.safety_tx_hook(packet(msg)), msg
-    self.relays = [(a, d, b) for a, d, b in sends if a in (BRAKE_MSGS, FSM0_ID)]
+    self.relays = [(a, d, b) for a, d, b in sends if a in (BRAKE_MSGS, FSM0_ID, 0x2C5, 0x2B5)]
     for msg in self.relays:
       assert lib.safety_tx_hook(packet(msg)), msg
     return {a: d for a, d, _ in long_sends}
@@ -1407,3 +1414,53 @@ def test_c2_held_at_most_a_minute(fullstop_flags):
   assert drive.cc.c1_fs_stage == 4
   c2_hold(drive, CarControllerParams.C1_C2_MAX_FRAMES, brake_hold=True)
   assert drive.cc.c1_fs_stage == 5
+
+
+# C3: the camera shown the ECM's ACC state off from OP's stopping frames on (C1_OP_C3_FLAG)
+@pytest.fixture
+def c3_flags(monkeypatch):
+  import opendbc.car.volvo.carcontroller as carcontroller
+  flags = (CarControllerParams.C1_OP_STOP_BRAKE_FLAG, CarControllerParams.C1_OP_FULLSTOP_FLAG, CarControllerParams.C1_OP_C3_FLAG)
+  monkeypatch.setattr(carcontroller.os.path, "exists", lambda path: path in flags)
+  assert not CarControllerParams.C1_FULLSTOP_HOLD
+
+
+def c3_step(drive, **kwargs):
+  return stop_brake(drive, 1, fsm0=kwargs.pop("fsm0", FSM0_ACTIVE), ecm=True, **kwargs)
+
+
+def ecm_sent(drive):
+  return [(a, d) for a, d, b in drive.relays if a in (0x2C5, 0x2B5) and b == 2]
+
+
+def test_c3_shows_acc_off_while_op_stops_and_holds(c3_flags):
+  drive = Drive(param=50)
+  for _ in range(200):
+    c3_step(drive, v_ego=6.)
+  assert drive.cc.c1_fs_stage == 1 and not ecm_sent(drive)
+  c3_step(drive, v_ego=0.5)
+  assert drive.cc.c1_fs_stage == 2 and drive.c2_hold
+  c3_step(drive, v_ego=0.5)
+  sent = dict(ecm_sent(drive))
+  assert sent[0x2C5][1] == 0 and sent[0x2B5][4] & 1 == 0  # ACC off for the camera
+  assert not [c for c in drive.cancels if c[2] == 2]  # no camera-only Cancel in C3
+  c3_step(drive, v_ego=0.5, fsm0=FSM0_STANDBY, cam_active=False)  # standby while rolling
+  assert drive.cc.c1_c2 and lib.get_controls_allowed()
+  c3_step(drive, standstill=True, fsm0=FSM0_STANDBY, cam_active=False)
+  assert drive.cc.c1_fs_stage == 3
+  for _ in range(100):
+    c3_step(drive, standstill=True, fsm0=FSM0_STANDBY, cam_active=False)
+  out = None
+  for _ in range(500):
+    out = c3_step(drive, standstill=True, fsm0=FSM0_STANDBY, cam_active=False, brake_hold=True)
+  assert drive.cc.c1_fs_stage == 4 and drive.c2_hold and fs_bits(out)[:3] == (True, False, True) and ecm_sent(drive)
+
+
+def test_c3_off_hands_over(fullstop_flags, monkeypatch):
+  monkeypatch.setattr(CarControllerParams, "C1_FULLSTOP_HOLD", False)
+  drive = Drive(param=50)
+  for _ in range(200):
+    c3_step(drive, v_ego=6.)
+  c3_step(drive, v_ego=0.5)
+  c3_step(drive, v_ego=0.5)
+  assert not ecm_sent(drive) and not drive.c2_hold

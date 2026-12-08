@@ -30,6 +30,8 @@ class CarState(CarStateBase):
     self.c1_button_frames = []  # every car CCButtons since the last update, for the Resume relay to the camera
     self.c1_brake_msg_frames = []  # every car 0x1B0 since the last update, for the brake test's relay to the camera
     self.c1_fsm0_frames = []  # every camera FSM0 since the last update, for the brake test's relay to the car
+    self.c1_ecm_acc_frames = []  # the ECM's ACC and ECM7 frames since the last update (C3)
+    self.c1_ecm7_frames = []
     self.c1_acc_brake_age = C1_ACC_BRAKE_GRACE_FRAMES + 1  # frames since ACC last owned the brake
     self.c1_brake_pressure = 0  # 0x1B0 BrakePress0
     # The FSM's road-sign speed limit (RSI), the Speed Limit Controller's "Dashboard" source
@@ -151,6 +153,8 @@ class CarState(CarStateBase):
       self.c1_stock_acc_mode_frames = eucd_all_frames(cp_cam, "FSM4")
       self.c1_brake_msg_frames = eucd_all_frames(cp, "BrakeMessages")
       self.c1_fsm0_frames = eucd_all_frames(cp_cam, "FSM0")
+      self.c1_ecm_acc_frames = eucd_all_frames(cp, "ACC")  # C3 (CarControllerParams.C1_OP_C3_FLAG)
+      self.c1_ecm7_frames = eucd_all_frames(cp, "ECM7")
 
     self.c1_msg_pscm = cp.vl["PSCM1"]
     self.c1_lka_torque = int(cp.vl["PSCM1"]["LKATorque"])
@@ -177,6 +181,7 @@ class CarState(CarStateBase):
           ("BrakeMessages", 50),
           ("TCM0", 10),
           ("ACC", 17),
+          ("ECM7", float("nan")),  # C3 only: optional, it never invalidates CAN
           ("MiscCarInfo", 25),
           ("CEM0", 40),
         ],
