@@ -739,7 +739,8 @@ class SelfdriveD:
       cc = self.sm['carControl']
       planner_fcw |= self.volvo_stop_handoff.update(time.monotonic(), cc.longActive, CS.vEgo, cc.actuators.accel,
                                                     cc.hudControl.stopBraking,
-                                                    self.volvo_full_stop_flag.enabled(time.monotonic()), CS.aEgo)
+                                                    self.volvo_full_stop_flag.enabled(time.monotonic()), CS.aEgo,
+                                                    CS.brakeHoldActive)
     if (planner_fcw or model_fcw) and not self.CP.notCar:
       self.events.add(EventName.fcw)
 

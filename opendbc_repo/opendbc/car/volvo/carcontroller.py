@@ -2,12 +2,13 @@ import os
 from collections import deque
 import numpy as np
 from opendbc.can import CANPacker
-from opendbc.car import DT_CTRL, Bus, ButtonType
+from opendbc.car import DT_CTRL, Bus
 from opendbc.car.carlog import carlog
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.lateral import apply_std_steer_angle_limits
 from opendbc.car.volvo.eucd_params import LongMode
 from opendbc.car.volvo.volvocan import (c1_next_long_mode, create_c1_acc_mode, create_c1_acc_request, create_c1_brake_relay, create_c1_cancel,
+                                        create_c1_fsm0_hold,
                                         create_c1_fullstop_request,
                                         create_c1_fsm0_relay,
                                         create_c1_pscm_message, create_c1_resume, create_c1_steering_control)
@@ -56,6 +57,9 @@ class CarController(CarControllerBase):
     self.c1_fs_armed = False  # Phase C: full stop (its own flag file)
     self.c1_fs_stage = 0  # 0 off, 1 approach, 2 stopping, 3 standstill, 4 holding, 5 fallback (C1_OP_FULLSTOP_FLAG)
     self.c1_fs_frame = 0  # the frame the current stage began
+    self.c1_c2 = False  # Phase C2: the camera is in standby and OP holds (C1_FULLSTOP_HOLD)
+    self.c1_c2_end = None  # the frame the reported hold ends after the stage machine let go
+    self.c1_c2_failed = False  # stage 5 came after the camera's standby: nothing more to send
     self.c1_ob_stop = False  # this frame OP may brake for a stop
     self.c1_ob_check_frame = None
     self.c1_ob_active = False  # OP's planner brakes, or ramps back out of it
@@ -299,8 +303,21 @@ class CarController(CarControllerBase):
   def _c1_fs_go(self, stage: int, CS, why: str) -> None:
     carlog.warning(f"volvo_c1_fullstop {self.c1_fs_stage}->{stage} ({why}) at {CS.out.vEgo * 3.6:.1f} km/h")
     self.c1_fs_stage, self.c1_fs_frame = stage, self.frame
+    if stage == 3 and CarControllerParams.C1_FULLSTOP_HOLD:
+      CS.c1_c2_hold = True  # from the standstill on ACC counts as active (the camera drops to standby: C2)
+    if stage in (0, 5) and self.c1_c2_end is None and getattr(CS, "c1_c2_hold", False):
+      if self.c1_c2:
+        # the hold ends: engaged a little longer when it fails, so the BRAKE alert shows (not on the gas: the driver goes)
+        self.c1_c2_end = self.frame + (CarControllerParams.C1_C2_END_FRAMES if stage == 5 else 0)
+      else:
+        CS.c1_c2_hold = False  # the camera never went to standby: it is still the camera's ACC
     if stage == 5:
-      self.c1_handoff = True  # keep the brakes on and hand over: Cancel and the alert, as the stop handoff
+      # before the camera's standby: keep the brakes on and hand over (Cancel and the alert, as the stop handoff); after
+      # it OP just lets go (the camera is already off) and the alert shows
+      self.c1_c2_failed = self.c1_c2
+      self.c1_handoff = not self.c1_c2
+    if stage in (0, 5):
+      self.c1_c2 = False
 
   def _c1_fullstop(self, CC, CS, cam_hydraulic: bool) -> None:
     """Phase C stage machine (see C1_OP_FULLSTOP_FLAG). Never drives off: it ends on the gas, the brake pedal or ACC off."""
@@ -309,6 +326,8 @@ class CarController(CarControllerBase):
     v = CS.out.vEgo
     stopped = CS.out.standstill or v < 0.1
     hold = bool(getattr(CS, "c1_brake_hold", False))
+    if self.c1_c2_end is not None and self.frame >= self.c1_c2_end:
+      CS.c1_c2_hold, self.c1_c2_end = False, None
     if not CC.longActive or CS.out.gasPressed or CS.out.brakePressed or not self.c1_fs_armed:
       if s:
         self._c1_fs_go(0, CS, "gas" if CS.out.gasPressed else "brake" if CS.out.brakePressed else "released")
@@ -327,6 +346,9 @@ class CarController(CarControllerBase):
       return
     if s in (3, 4):
       since = self.frame - self.c1_fs_frame
+      if not self.c1_c2 and CCP.C1_FULLSTOP_HOLD and not getattr(CS, "c1_cam_acc_active", True):
+        self.c1_c2 = True
+        carlog.warning(f"volvo_c1_c2 the camera is in standby {since * DT_CTRL:.2f}s after the standstill: OP holds")
       if v > CCP.C1_FULLSTOP_CREEP:
         self._c1_fs_go(5, CS, "creeping")
       elif s == 3 and hold and since >= CCP.C1_FULLSTOP_FLAG_A_FRAMES:
@@ -335,9 +357,8 @@ class CarController(CarControllerBase):
         self._c1_fs_go(5, CS, "no hold")
       elif s == 4 and not hold:
         self._c1_fs_go(5, CS, "hold lost")
-      elif s == 4 and since >= CCP.C1_FULLSTOP_RESUME_FRAMES and any(
-          be.type == ButtonType.resumeCruise and be.pressed for be in CS.out.buttonEvents):
-        self._c1_fs_go(0, CS, "Resume")  # the camera's frames again; its Resume (relayed as usual) pulls away
+      elif s == 4 and since >= CCP.C1_C2_MAX_FRAMES:
+        self._c1_fs_go(5, CS, "held a minute")
 
   def _c1_longitudinal(self, CC, CS):
     """V40 OP long: drive and coast, stock ACC engaged and keeping all braking (see C1_LONG_ACCEL_MIN).
@@ -363,6 +384,9 @@ class CarController(CarControllerBase):
     if self.c1_cam_alert_frame is not None:
       if self.frame - self.c1_cam_alert_frame <= CCP.C1_CAM_ALERT_FRAMES:
         self.c1_ob_active = self.c1_long_was_active = self.c1_handoff = False
+        if self.c1_fs_stage:
+          self._c1_fs_go(0, CS, "the camera's collision warning")
+          CS.c1_c2_hold, self.c1_c2_end = False, None
         return []
       self.c1_cam_alert_frame = None
     if request_frames:
@@ -558,9 +582,14 @@ class CarController(CarControllerBase):
     op_flags = self.c1_ob_active and not self.c1_ob_release and not cam_releasing
     self.c1_bt_flags = (test_flags or op_flags) and not cam_owns and self.c1_long_mode == LongMode.BRAKE and self.c1_accel < 0.
     sends = []
+    if (self.c1_fs_stage == 5 and self.c1_c2_failed) or self.c1_c2_end is not None:
+      return []  # the hold ended after the camera's standby: the panda has dropped the controls
     if self.c1_fs_stage >= 2 and CC.longActive:
       # Phase C: the camera's own stop-and-hold sequence (C1_OP_FULLSTOP_FLAG), with the 0x1B0 relay as OP's braking
       s, since = self.c1_fs_stage, self.frame - self.c1_fs_frame
+      if s == 3 and CCP.C1_FULLSTOP_HOLD and getattr(CS, "c1_cam_acc_active", False) and since < CCP.C1_C2_CANCEL_FRAMES:
+        # C2: the car's own button frames pressed Cancel, to the camera only, so it goes to standby
+        sends += [create_c1_cancel(self.packer, f, bus=2) for f in getattr(CS, "c1_button_frames", [])]
       accel = {2: CCP.C1_FULLSTOP_STOP_ACCEL, 5: CCP.C1_FULLSTOP_FALLBACK_ACCEL}.get(s, 0.)
       flag_a = s in (2, 5) or (s == 3 and since < CCP.C1_FULLSTOP_FLAG_A_FRAMES)
       self.c1_accel, self.c1_long_mode, self.c1_bt_flags = accel, LongMode.BRAKE, True
@@ -568,6 +597,10 @@ class CarController(CarControllerBase):
       sends += [create_c1_fullstop_request(self.packer, f, accel, flag_a, True) for f in request_frames]
       sends += [create_c1_acc_mode(self.packer, f, accel, LongMode.BRAKE, 0.) for f in mode_frames]
       request_frames = mode_frames = []
+      if self.c1_c2:
+        # the car keeps seeing ACC active; the camera, in standby, gets no relays (its 0x1B0 and 0x30 as they are)
+        sends += [create_c1_fsm0_hold(self.packer, f) for f in getattr(CS, "c1_fsm0_frames", [])]
+        self.c1_bt_relay_until = -1
     for frame in request_frames:
       if cam_owns:
         cam_request = float(frame["ACC_AccelRequest"])

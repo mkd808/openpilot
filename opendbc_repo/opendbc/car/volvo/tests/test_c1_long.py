@@ -134,6 +134,7 @@ def long_params():
 class Drive:
   def __init__(self, param=18):
     self.cc = CarController(DBCS[CAR.VOLVO_V40], long_params())
+    self.c2_hold = False  # CarState.c1_c2_hold, kept between steps as the car's CarState keeps it
     assert lib.set_safety_hooks(36, param) == 0
     lib.init_tests()
     lib.set_timer(1_000_000)
@@ -142,13 +143,15 @@ class Drive:
   def step(self, accel, request=FSM2_DRIVE, mode=FSM4_DRIVE_FRAME, long_active=True, enabled=True, standstill=False, v_ego=20.,
            lka=False, lead=False, gas=False, brake_msg=None, fsm0=None, a_ego=0., lead_braking=None, stop_braking=False,
            stop_decel=0., plan_ahead=0., plan_accel=None, stopped_lead_decel=0., signal_ahead=0., brake_hold=False,
-           resume=False, brake=False):
+           resume=False, brake=False, cam_active=True, button=None):
     for addr, dat in ((FSM2, request), (FSM4, mode)):
       lib.safety_rx_hook(packet((addr, dat, 2)))
     if brake_msg is not None:
       lib.safety_rx_hook(packet((BRAKE_MSGS, brake_msg, 0)))
     if fsm0 is not None:
       lib.safety_rx_hook(packet((FSM0_ID, fsm0, 2)))
+    if button is not None:
+      lib.safety_rx_hook(packet((BUTTONS, button, 0)))
     buttons = [structs.CarState.ButtonEvent(pressed=True, type=structs.CarState.ButtonEvent.Type.resumeCruise)] if resume else []
     out = structs.CarState.new_message(standstill=standstill, vEgo=0. if standstill else v_ego, gasPressed=gas, aEgo=a_ego,
                                        brakePressed=brake, buttonEvents=buttons).as_reader()
@@ -157,7 +160,9 @@ class Drive:
                          c1_stock_acc_request_frames=[parse("FSM2", FSM2, 50, request)],
                          c1_stock_acc_mode_frames=[parse("FSM4", FSM4, 40, mode)],
                          c1_brake_msg_frames=[] if brake_msg is None else [parse("BrakeMessages", BRAKE_MSGS, 50, brake_msg)],
-                         c1_fsm0_frames=[] if fsm0 is None else [parse("FSM0", FSM0_ID, 100, fsm0)])
+                         c1_fsm0_frames=[] if fsm0 is None else [parse("FSM0", FSM0_ID, 100, fsm0)],
+                         c1_button_frames=[] if button is None else [parse("CCButtons", BUTTONS, 50, button)],
+                         c1_cam_acc_active=cam_active, c1_c2_hold=self.c2_hold)
     cc = structs.CarControl.new_message(longActive=long_active, enabled=enabled)
     cc.actuators.accel = accel
     cc.hudControl.leadVisible = lead
@@ -169,6 +174,7 @@ class Drive:
     cc.hudControl.stoppedLeadDecel = stopped_lead_decel
     cc.hudControl.signalAhead = signal_ahead
     _, sends = self.cc.update(cc.as_reader(), cs, 0)
+    self.c2_hold = cs.c1_c2_hold
     long_sends = [(a, d, b) for a, d, b in sends if a in (FSM2, FSM4)]
     for msg in long_sends:
       assert lib.safety_tx_hook(packet(msg)), msg
@@ -1268,16 +1274,6 @@ def test_full_stop_stops_and_holds_without_a_handoff(fullstop_flags):
   assert drive.cc.c1_fs_stage == 4 and not drive.cc.c1_handoff and fs_bits(out)[:3] == (True, False, True)
 
 
-def test_full_stop_resume_only_after_2_s(fullstop_flags):
-  drive = Drive(param=50)
-  to_hold(drive)
-  stop_brake(drive, 50, standstill=True, brake_hold=True, resume=True)
-  assert drive.cc.c1_fs_stage == 4  # too soon: still held
-  stop_brake(drive, 150, standstill=True, brake_hold=True)
-  out = stop_brake(drive, 1, standstill=True, brake_hold=True, resume=True)
-  assert drive.cc.c1_fs_stage == 0 and not fs_bits(out)[0]  # the camera's frames again
-
-
 def test_full_stop_ends_on_the_gas(fullstop_flags):
   drive = Drive(param=50)
   to_hold(drive)
@@ -1322,3 +1318,76 @@ def test_overshoot_still_releases_without_full_stop(stop_flag):
   stop_brake(drive, 200, v_ego=6.)
   stop_brake(drive, 30, v_ego=6., a_ego=-3.5)
   assert drive.cc.c1_ob_release
+
+
+# Phase C2: the camera in standby after OP's stop, OP holds (route 00000040 frames)
+FSM0_STANDBY = bytes.fromhex("b1906f102000638a")
+BUTTONS_STOCK = bytes.fromhex("f8b1906f00008000")
+
+
+def c2_stop(drive, **kwargs):
+  return stop_brake(drive, 1, fsm0=FSM0_ACTIVE, button=BUTTONS_STOCK, **kwargs)
+
+
+def to_c2(drive):
+  for _ in range(200):
+    c2_stop(drive, v_ego=6.)
+  for _ in range(20):
+    c2_stop(drive, v_ego=0.5)
+  c2_stop(drive, standstill=True)
+  assert drive.cc.c1_fs_stage == 3 and drive.c2_hold
+  cancels = [d for a, d, b in drive.cancels if b == 2 and d[7] == 0x10]
+  for _ in range(9):
+    c2_stop(drive, standstill=True)
+    cancels += [d for a, d, b in drive.cancels if b == 2 and d[7] == 0x10]
+  assert cancels and not [c for c in drive.cancels if c[2] == 0]  # the camera only
+  out = stop_brake(drive, 1, standstill=True, fsm0=FSM0_STANDBY, cam_active=False)
+  assert drive.cc.c1_c2 and lib.get_controls_allowed()
+  held = [d for a, d, b in drive.relays if a == FSM0_ID]
+  assert held and held[-1][7] == 0x8e and held[-1][3] == 0  # the car sees ACC active
+  return out
+
+
+def c2_hold(drive, frames, **kwargs):
+  out = None
+  for _ in range(frames):
+    out = stop_brake(drive, 1, standstill=True, fsm0=FSM0_STANDBY, cam_active=False, **kwargs)
+  return out
+
+
+def test_c2_holds_until_the_gas(fullstop_flags):
+  drive = Drive(param=50)
+  to_c2(drive)
+  c2_hold(drive, 100)
+  out = c2_hold(drive, 1000, brake_hold=True)
+  assert drive.cc.c1_fs_stage == 4 and drive.cc.c1_c2 and drive.c2_hold and lib.get_controls_allowed()
+  assert fs_bits(out)[:3] == (True, False, True)
+  out = c2_hold(drive, 1, brake_hold=True, gas=True)
+  assert drive.cc.c1_fs_stage == 0 and not drive.cc.c1_c2 and not out  # OP lets go
+  lib.safety_rx_hook(packet(CANPacker(DBC).make_can_msg('PedalandBrake', 0, {'AccPedal': 30})))  # the panda sees the gas
+  assert not lib.get_controls_allowed()
+  c2_hold(drive, 1, brake_hold=True, gas=True, long_active=False, enabled=False)
+  assert not drive.c2_hold  # the driver drives off: ACC off at once
+
+
+def test_c2_failure_lets_go_with_the_alert(fullstop_flags):
+  drive = Drive(param=50)
+  to_c2(drive)
+  c2_hold(drive, 100)
+  c2_hold(drive, 5, brake_hold=True)
+  out = c2_hold(drive, 1)  # the hold is lost
+  assert drive.cc.c1_fs_stage == 5 and not drive.cc.c1_c2 and not out and not drive.cc.c1_handoff
+  c2_hold(drive, CarControllerParams.C1_C2_END_FRAMES - 5)
+  assert drive.c2_hold  # still engaged for the BRAKE alert
+  c2_hold(drive, 10)
+  assert not drive.c2_hold
+
+
+def test_c2_held_at_most_a_minute(fullstop_flags):
+  drive = Drive(param=50)
+  to_c2(drive)
+  c2_hold(drive, 100)
+  c2_hold(drive, 5, brake_hold=True)
+  assert drive.cc.c1_fs_stage == 4
+  c2_hold(drive, CarControllerParams.C1_C2_MAX_FRAMES, brake_hold=True)
+  assert drive.cc.c1_fs_stage == 5

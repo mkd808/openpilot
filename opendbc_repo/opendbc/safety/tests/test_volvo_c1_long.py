@@ -656,3 +656,119 @@ class TestVolvoC1CollisionWarning(TestVolvoC1Fsm0Relay):
 
 if __name__ == "__main__":
   unittest.main()
+
+
+# Phase C2: OP holds after its own stop while the camera is in standby (route 00000040 frames)
+FSM0_STANDBY = bytes.fromhex("b1906f102000638a")  # after the cancel/fault: main on, not active, reason 0x10
+FSM0_HELD = bytes.fromhex("b1906f002000638e")  # OP's copy for the car: ACCStatusActive set, reason cleared
+BUTTONS_STOCK = bytes.fromhex("f8b1906f00008000")
+CANCEL_STOCK = bytes.fromhex("f8b1906f00008010")
+
+
+class TestVolvoC1Hold(unittest.TestCase):
+  def setUp(self):
+    lib.set_alternative_experience(0)
+    self.assertEqual(0, lib.set_safety_hooks(VOLVO, C1_BRAKE_TEST))
+    lib.init_tests()
+    lib.set_timer(1_000_000)
+    lib.safety_rx_hook(packet((0x10, BUTTONS_STOCK, 0)))
+    self._cam(FSM0_ACTIVE)
+    lib.set_controls_allowed(True)
+    lib.safety_rx_hook(packet((ACC_REQUEST, REQUEST, 2)))
+    lib.safety_rx_hook(packet((ACC_MODE, MODE_DRIVE, 2)))
+    self._speed(0)
+
+  def _cam(self, fsm0):
+    lib.safety_rx_hook(packet((FSM0, fsm0, 2)))
+
+  def _speed(self, kph):
+    for _ in range(6):
+      lib.safety_rx_hook(packet(packer.make_can_msg('VehicleSpeed1', 0, {'VehicleSpeed': kph})))
+
+  def _tx(self, addr, dat, bus=0):
+    return bool(lib.safety_tx_hook(packet((addr, dat, bus))))
+
+  def _stop(self):
+    self.assertTrue(self._tx(ACC_REQUEST, stopping(REQUEST, 1, 1, 0)))  # OP's stopping frame at the standstill
+
+  def _hold(self):
+    self._stop()
+    self.assertTrue(self._tx(0x10, CANCEL_STOCK, bus=2))  # the camera only
+    self._cam(FSM0_STANDBY)
+    self.assertTrue(lib.get_controls_allowed())
+
+  def _keep_sending(self):
+    lib.safety_rx_hook(packet((ACC_REQUEST, REQUEST, 2)))  # the camera keeps sending in standby
+    self.assertTrue(self._tx(ACC_REQUEST, stopping(REQUEST, 0, 1, 0)))
+
+  def test_hold_after_ops_stop(self):
+    self._hold()
+    self.assertTrue(self._tx(FSM0, FSM0_HELD))
+    self.assertTrue(self._tx(ACC_REQUEST, stopping(REQUEST, 0, 1, 0)))
+    self.assertTrue(self._tx(ACC_MODE, MODE_BRAKE[:5] + bytes([0, MODE_BRAKE[6], 0])))
+    self.assertEqual(-1, lib.safety_fwd_hook(2, FSM0))  # the camera's standby 0x30 stays off the car
+
+  def test_only_the_hold_in_the_hold(self):
+    self._hold()
+    self.assertFalse(self._tx(ACC_REQUEST, REQUEST))  # no stopping bit: no driving off
+    self.assertFalse(self._tx(ACC_REQUEST, stopping(REQUEST, 0, 0, 0)))  # flag B off
+    self.assertFalse(self._tx(ACC_MODE, MODE_DRIVE))
+    self.assertFalse(self._tx(FSM0, FSM0_STANDBY[:7] + bytes([0x8f])))  # tracking: only the active bit may differ
+    self.assertFalse(self._tx(FSM0, bytes([0xb2]) + FSM0_HELD[1:]))
+
+  def test_no_hold_without_ops_stop(self):
+    self._cam(FSM0_STANDBY)  # the camera cancelled on its own
+    self.assertFalse(lib.get_controls_allowed())
+    self.assertFalse(self._tx(FSM0, FSM0_HELD))
+
+  def test_no_hold_after_the_arm_window(self):
+    self._stop()
+    lib.set_timer(1_000_000 + 2_000_000)
+    self._cam(FSM0_STANDBY)
+    self.assertFalse(lib.get_controls_allowed())
+
+  def test_camera_only_cancel_needs_ops_stop(self):
+    self.assertFalse(self._tx(0x10, CANCEL_STOCK, bus=2))
+    self._speed(3)
+    self._stop()
+    self._speed(10)
+    self.assertFalse(self._tx(0x10, CANCEL_STOCK, bus=2))  # moving
+
+  def _ends(self):
+    self.assertFalse(lib.get_controls_allowed())
+    self.assertFalse(self._tx(FSM0, FSM0_HELD))
+    self.assertFalse(self._tx(ACC_REQUEST, stopping(REQUEST, 0, 1, 0)))
+
+  def test_gas_ends_the_hold(self):
+    self._hold()
+    lib.safety_rx_hook(packet(packer.make_can_msg('PedalandBrake', 0, {'AccPedal': 30})))
+    self._cam(FSM0_STANDBY)
+    self._ends()
+
+  def test_moving_ends_the_hold(self):
+    self._hold()
+    self._speed(2)
+    self._ends()
+
+  def test_the_hold_times_out(self):
+    self._hold()
+    t = 1_000_000
+    for _ in range(59):
+      t += 1_000_000
+      lib.set_timer(t)
+      self._keep_sending()
+      self._cam(FSM0_STANDBY)
+    self.assertTrue(lib.get_controls_allowed())  # held for a minute
+    for _ in range(3):
+      t += 1_000_000
+      lib.set_timer(t)
+      lib.safety_rx_hook(packet((ACC_REQUEST, REQUEST, 2)))
+      self._tx(ACC_REQUEST, stopping(REQUEST, 0, 1, 0))
+      self._cam(FSM0_STANDBY)
+    self._ends()
+
+  def test_op_stopping_ends_the_hold(self):
+    self._hold()
+    lib.set_timer(1_000_000 + 200_000)
+    self._cam(FSM0_STANDBY)
+    self._ends()

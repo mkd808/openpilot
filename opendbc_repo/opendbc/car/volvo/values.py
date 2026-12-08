@@ -167,15 +167,20 @@ class CarControllerParams:
   C1_FULLSTOP_BIT_SPEED = 3 * CV.KPH_TO_MS
   C1_FULLSTOP_STOP_ACCEL = -0.4  # m/s^2
   C1_FULLSTOP_FLAG_A_FRAMES = 100
-  C1_FULLSTOP_HOLD_WAIT_FRAMES = 150
+  C1_FULLSTOP_HOLD_WAIT_FRAMES = 80  # with FLAG_A within openpilot's 2 s controls-mismatch tolerance
   C1_FULLSTOP_CREEP = 1 * CV.KPH_TO_MS
   C1_FULLSTOP_FALLBACK_ACCEL = -1.5
-  C1_FULLSTOP_RESUME_FRAMES = int(2.0 / DT_CTRL)
   # Route 00000040 (stops at 92.4 s and 137.1 s): OP stopped the car and the hold came on, but 0.6 s after the standstill
-  # the camera faulted (0x30 byte 3 0x10, as at the roundabout): it still asked to drive and won't keep a stop it didn't
-  # command. So at the standstill OP keeps both brake flags on and cancels ACC cleanly first (the stop handoff, with the
-  # BRAKE alert) unless C1_FULLSTOP_HOLD (the hold stages, kept for later).
-  C1_FULLSTOP_HOLD = False  # held this long, a Resume tap (the driver's go) pulls away
+  # the camera faulted (0x30 byte 3 0x10, as at the roundabout): it won't keep a stop it didn't command. Phase C2 (as the
+  # V60 port's no-target stop): at the standstill OP cancels the camera only (bus 2), and once it shows standby OP tells
+  # the car ACC is still active (0x30 with ACCStatusActive, volvo_c1.h) and keeps the hold frames: held until the gas
+  # (the camera can't re-engage below 30 km/h, so the driver drives off and sets ACC again), at most C1_C2_MAX_FRAMES.
+  # Anything unexpected ends it with the BRAKE alert; openpilot stays engaged C1_C2_END_FRAMES for that.
+  # Without C1_FULLSTOP_HOLD: the clean handoff at the standstill (both brake flags on, Cancel, BRAKE).
+  C1_FULLSTOP_HOLD = True
+  C1_C2_CANCEL_FRAMES = 50  # the camera-only Cancel, while the camera is still active
+  C1_C2_MAX_FRAMES = int(58. / DT_CTRL)  # before the panda's 60 s
+  C1_C2_END_FRAMES = 100
   C1_OP_STOP_BRAKE_MIN_SPEED = 15 * CV.KPH_TO_MS
   # Steady stop braking (route 0000002e: stops felt late): for a stop OP brakes at least at the steady decel that stops
   # at the line (hudControl.stopDecel, from the model's horizon), never gentler than C1_OP_STOP_BRAKE_FLOOR, still
