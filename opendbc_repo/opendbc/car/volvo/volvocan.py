@@ -102,6 +102,12 @@ def create_c1_fullstop_request(packer, stock_fsm2: dict, accel: float, flag_a: b
   return packer.make_can_msg("FSM2", 0, values)
 
 
+def create_c1_fsm0_hold(packer, stock: dict):
+  """Phase C2: the camera's standby 0x30 for the car with ACCStatusActive set and its cancel reason cleared (volvo_c1.h)."""
+  values = {**stock, "ACCStatusActive": 1, "Byte_3_b7_2": 0, "FCWSomething": 0}
+  return packer.make_can_msg("FSM0", 0, values)
+
+
 def create_c1_brake_relay(packer, stock: dict):
   # The car's 0x1B0 for the camera (bus 2): while the car reports ACC braking (status 5), with the status and both
   # pressures zeroed so the camera doesn't see braking it didn't ask for; otherwise unchanged

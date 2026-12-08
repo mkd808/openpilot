@@ -17,6 +17,10 @@ class CarState(CarStateBase):
     self.c1_msg_pscm = {}
     self.c1_lka_torque = 0
     self.c1_brake_hold = False  # stock ACC holding the car at standstill (0x1B0 byte 2 bit 6)
+    # Phase C2 (CarControllerParams.C1_FULLSTOP_HOLD): set by the car controller while OP holds the car after its own stop
+    # with the camera in standby; ACC then counts as active, as OP tells the car (volvo_c1.h VOLVO_C1_C2_MAX_US)
+    self.c1_c2_hold = False
+    self.c1_cam_acc_active = False  # the camera's own ACCStatusActive
     # The stock CCButtons frame as the CEM sent it (bytes 0-6), so a Resume can carry the same bytes a real press does
     self.c1_buttons_stock = None
     self.c1_lka_on = False  # dash LKA switch, CEM0 (0x210) byte 0 bit 2
@@ -82,7 +86,8 @@ class CarState(CarStateBase):
     brake_status = int(cp.vl["BrakeMessages"]["BrakeStatus"])
     self.c1_brake_hold = bool(cp.vl["BrakeMessages"]["BrakeHold"])
     self.c1_brake_pressure = int(cp.vl["BrakeMessages"]["BrakePress0"])
-    acc_active = bool(cp_cam.vl["FSM0"]["ACCStatusActive"])
+    self.c1_cam_acc_active = bool(cp_cam.vl["FSM0"]["ACCStatusActive"])
+    acc_active = self.c1_cam_acc_active or self.c1_c2_hold
     pressure_bits = bool(cp.vl["PedalandBrake"]["BrakePedalActive2"] or cp.vl["PedalandBrake"]["BrakePedalActive"])
     acc_owns_brake = volvo_c1_acc_owns_brake(brake_status, self.c1_brake_hold, acc_active)
     self.c1_acc_brake_age = 0 if acc_owns_brake else min(self.c1_acc_brake_age + 1, C1_ACC_BRAKE_GRACE_FRAMES + 1)
@@ -100,7 +105,7 @@ class CarState(CarStateBase):
     }.get(int(cp.vl["TCM0"]["GearShifter"]), GearShifter.unknown)
 
     ret.cruiseState.available = bool(cp_cam.vl["FSM0"]["ACCStatusOnOff"])
-    ret.cruiseState.enabled = bool(cp_cam.vl["FSM0"]["ACCStatusActive"])
+    ret.cruiseState.enabled = acc_active
     ret.cruiseState.speed = cp.vl["ACC"]["SpeedTargetACC"] * CV.KPH_TO_MS
     ret.cruiseState.nonAdaptive = False
     ret.cruiseState.standstill = ret.standstill

@@ -93,7 +93,27 @@ def test_full_stop_alerts_only_when_the_stop_stalls():
   assert run_handoff(1.1, **STOP_HANDOFF, full_stop=True, a_ego=0.)  # at 162-167 s it crawled at 8.5 km/h
 
 
-def test_full_stop_alerts_at_the_standstill():
-  # OP stopped the car and cancels ACC: hold the brake
-  assert run_handoff(0.05, **{**STOP_HANDOFF, 'v_ego': 0.}, full_stop=True)
-  assert not run_handoff(0.05, **{**STOP_HANDOFF, 'v_ego': 0.})  # without full stop ACC holds (its own stop)
+def run_stop(frames, **frame):
+  alert, fired = StopHandoffAlert(), []
+  for i, f in enumerate(frames):
+    fired.append(alert.update(i * DT, **{**STOP_HANDOFF, 'v_ego': 0., 'full_stop': True, **frame, **f}))
+  return fired
+
+
+def test_full_stop_holds_without_the_alert():
+  # C2: stopped and held, openpilot engaged: no BRAKE (the stop signal may end while held)
+  frames = [{}] * 60 + [{'brake_hold': True}] * 1000 + [{'brake_hold': True, 'stop_braking': False}] * 500
+  assert not any(run_stop(frames))
+
+
+def test_full_stop_alerts_when_the_hold_goes():
+  assert run_stop([{}] * 60 + [{'brake_hold': True}] * 100 + [{'stop_braking': False}])[-1]
+
+
+def test_full_stop_alerts_when_no_hold_comes():
+  fired = run_stop([{}] * 250)
+  assert not fired[190] and fired[210]
+
+
+def test_no_alert_when_the_driver_goes():
+  assert not any(run_stop([{}] * 60 + [{'brake_hold': True}] * 100 + [{'long_active': False}] * 50))

@@ -51,12 +51,24 @@ static bool volvo_c1_pressure_bits = false;
 static unsigned int volvo_c1_brake_status = 0U;
 static bool volvo_c1_brake_hold = false;
 static bool volvo_c1_acc_active = false;
+// Phase C2 hold (brake test permission only): the camera faults ~0.5 s after a standstill it didn't command (route
+// 00000040). After OP's own full stop it is cancelled (Cancel to it only) and, while it shows standby, OP tells the car
+// ACC is still active and holding (0x30 with ACCStatusActive, the hold frames), as the V60 port shows its camera standby
+// for OP's stop. Entered only on the camera's drop to standby within VOLVO_C1_C2_ARM_US of OP's stopping frames at a
+// standstill; ends for good on the gas, any movement, the collision warning, OP's frames stopping, the camera back on, or
+// VOLVO_C1_C2_MAX_US. Controls stay allowed meanwhile (openpilot stays engaged); at the end they drop.
+#define VOLVO_C1_C2_ARM_US 1500000U
+#define VOLVO_C1_C2_MAX_US 60000000U
+static bool volvo_c1_fullstop_sent = false;
+static uint32_t volvo_c1_fullstop_ts = 0U;
+static bool volvo_c1_c2_hold = false;
+static uint32_t volvo_c1_c2_ts = 0U;
 static bool volvo_c1_acc_braked = false;
 static uint32_t volvo_c1_acc_brake_ts = 0U;
 
 static void volvo_c1_update_brake_pressed(void) {
   const bool acc_owns_brake = (volvo_c1_brake_status == 5U) ||
-                              (volvo_c1_acc_active && ((volvo_c1_brake_status == 1U) || volvo_c1_brake_hold));
+                              ((volvo_c1_acc_active || volvo_c1_c2_hold) && ((volvo_c1_brake_status == 1U) || volvo_c1_brake_hold));
   if (acc_owns_brake) {
     volvo_c1_acc_braked = true;
     volvo_c1_acc_brake_ts = microsecond_timer_get();
@@ -324,6 +336,10 @@ static bool volvo_c1_cam_alert_active(void) {
   return volvo_c1_recent(volvo_c1_cam_alert, volvo_c1_cam_alert_ts, VOLVO_C1_CAM_ALERT_HOLD_US);
 }
 
+static bool volvo_c1_fullstop_recent(void) {
+  return volvo_c1_recent(volvo_c1_fullstop_sent, volvo_c1_fullstop_ts, VOLVO_C1_C2_ARM_US);
+}
+
 // Resume (and Cancel) relay to the camera. OP's Resume goes out on the car side (bus 0) only, and the car's own CCButtons keep
 // reaching the camera unpressed: on route 00000024 the hold released, the car pulled away and the camera dropped
 // ACC 1.4 s later (FSM0 byte 3 = 0x10), while a driver's Resume, which the camera sees pressed, never did. While OP
@@ -346,6 +362,37 @@ static bool volvo_c1_op_request_sent = false;
 static uint32_t volvo_c1_op_request_ts = 0U;
 static bool volvo_c1_op_mode_sent = false;
 static uint32_t volvo_c1_op_mode_ts = 0U;
+
+// Ends the hold for good (and the controls with it, the camera being in standby) once a condition fails
+static void volvo_c1_c2_update(void) {
+  if (volvo_c1_c2_hold) {
+    const bool op_frames = volvo_c1_recent(volvo_c1_op_request_sent, volvo_c1_op_request_ts, VOLVO_C1_OP_FRAME_MAX_GAP_US);
+    const bool timed_out = safety_get_ts_elapsed(microsecond_timer_get(), volvo_c1_c2_ts) > VOLVO_C1_C2_MAX_US;
+    if (vehicle_moving || gas_pressed || volvo_c1_cam_alert_active() || volvo_c1_acc_active || timed_out ||
+        (!op_frames && (safety_get_ts_elapsed(microsecond_timer_get(), volvo_c1_c2_ts) > VOLVO_C1_OP_FRAME_MAX_GAP_US))) {
+      volvo_c1_c2_hold = false;
+      volvo_c1_fullstop_sent = false;
+      controls_allowed = false;
+    }
+  }
+}
+
+// OP's 0x30 for the car in the hold: the camera's standby frame with only ACCStatusActive set and its cancel reason
+// (byte 3) cleared
+static bool volvo_c1_fsm0_hold_ok(const CANPacket_t *msg) {
+  bool ok = false;
+  for (uint8_t i = 0U; i < VOLVO_C1_CAM_FRAMES; i++) {
+    if (volvo_c1_cam_frame_fresh(&volvo_c1_fsm0_frames, i)) {
+      const uint8_t *cam = volvo_c1_fsm0_frames.data[i];
+      bool same = (msg->data[3] == 0U) && (msg->data[7] == (cam[7] | 0x04U)) && ((cam[7] & 0x02U) != 0U);
+      for (uint8_t byte = 0U; byte < 7U; byte++) {
+        same = same && ((byte == 3U) || (msg->data[byte] == cam[byte]));
+      }
+      ok = ok || same;
+    }
+  }
+  return ok;
+}
 
 static bool volvo_c1_brake_relay_ok(const CANPacket_t *msg) {
   // Fields OP may zero: BrakePress0 (byte 0 bits 1-0, byte 1), BrakeStatus (byte 2 bits 2-0), BrakePress1 (byte 4 bits 1-0, byte 5)
@@ -436,11 +483,21 @@ static void volvo_c1_rx_hook(const CANPacket_t *msg) {
     }
     // Signals: ACCStatusOnOff (bit 57), ACCStatusActive (bit 58)
     acc_main_on = GET_BIT(msg, 57U);
-    volvo_c1_acc_active = GET_BIT(msg, 58U);
+    const bool active = GET_BIT(msg, 58U);
+    if (volvo_c1_acc_active && !active && volvo_c1_brake_test && controls_allowed && !vehicle_moving &&
+        volvo_c1_fullstop_recent()) {
+      volvo_c1_c2_hold = true;  // the camera in standby right after OP's own stop: OP holds (see VOLVO_C1_C2_MAX_US)
+      volvo_c1_c2_ts = microsecond_timer_get();
+    }
+    volvo_c1_acc_active = active;
     volvo_c1_update_brake_pressed();
     volvo_c1_resume_rearm();
-    pcm_cruise_check(volvo_c1_acc_active);
+    volvo_c1_c2_update();
+    if (!volvo_c1_c2_hold) {
+      pcm_cruise_check(volvo_c1_acc_active);
+    }
   }
+  volvo_c1_c2_update();
 }
 
 static void volvo_c1_optional_rx(const CANPacket_t *msg) {
@@ -586,8 +643,17 @@ static bool volvo_c1_tx_hook(const CANPacket_t *msg) {
   // Other bytes: all zero, or, for Resume only, the stock frame's own bytes 1-6 (what a real press carries).
   if ((msg->addr == VOLVO_C1_BUTTONS) && (msg->bus == VOLVO_PARTY_BUS)) {
     // the camera's copy of the press the car side just got: the same button, the stock bytes
-    tx &= (msg->data[7] == volvo_c1_relay_button) && volvo_c1_buttons_match_stock(msg) &&
-          volvo_c1_recent(volvo_c1_resume_sent, volvo_c1_resume_ts, VOLVO_C1_BUTTON_RELAY_WINDOW_US);
+    const bool relay = (msg->data[7] == volvo_c1_relay_button) && volvo_c1_buttons_match_stock(msg) &&
+                       volvo_c1_recent(volvo_c1_resume_sent, volvo_c1_resume_ts, VOLVO_C1_BUTTON_RELAY_WINDOW_US);
+    // C2: a Cancel for the camera only, at OP's own standstill, so it goes to standby instead of faulting
+    const bool c2_cancel = (msg->data[7] == 0x10U) && volvo_c1_buttons_match_stock(msg) && volvo_c1_brake_test &&
+                           controls_allowed && volvo_c1_acc_active && !vehicle_moving && volvo_c1_fullstop_recent();
+    tx &= relay || c2_cancel;
+    if (tx && c2_cancel) {
+      volvo_c1_resume_sent = true;  // the car's own button frames stay off the camera meanwhile
+      volvo_c1_resume_ts = microsecond_timer_get();
+      volvo_c1_relay_button = 0x10U;
+    }
   } else if (msg->addr == VOLVO_C1_BUTTONS) {
     bool zero_shape = msg->data[6] == 0U;
     for (unsigned int i = 0U; i < 6U; i++) {
@@ -617,6 +683,14 @@ static bool volvo_c1_tx_hook(const CANPacket_t *msg) {
 
   if (msg->addr == VOLVO_C1_ACC_REQUEST) {
     tx &= volvo_c1_long_allowed() && volvo_c1_acc_request_tx_ok(msg);
+    if (volvo_c1_c2_hold) {
+      // in the hold only the hold: the stopping bit, flag B, no positive request
+      tx &= ((msg->data[0] & 0x08U) != 0U) && ((msg->data[5] & 0x20U) != 0U) && (((int)(msg->data[7] & 0x7FU) - 64) <= 0);
+    }
+    if (tx && ((msg->data[0] & 0x08U) != 0U)) {
+      volvo_c1_fullstop_sent = true;
+      volvo_c1_fullstop_ts = microsecond_timer_get();
+    }
     if (tx) {
       volvo_c1_op_request_sent = true;
       volvo_c1_op_request_ts = microsecond_timer_get();
@@ -635,8 +709,9 @@ static bool volvo_c1_tx_hook(const CANPacket_t *msg) {
     }
   }
   if ((msg->addr == VOLVO_C1_FSM_0) && (msg->bus == VOLVO_MAIN_BUS)) {
-    tx &= volvo_c1_brake_test && volvo_c1_long_allowed() &&
-          volvo_c1_recent(volvo_c1_op_braked, volvo_c1_op_brake_ts, VOLVO_C1_BRAKE_RELAY_WINDOW_US) && volvo_c1_fsm0_relay_ok(msg);
+    const bool c2_status = volvo_c1_c2_hold && volvo_c1_long_allowed() && volvo_c1_fsm0_hold_ok(msg);
+    tx &= c2_status || (volvo_c1_brake_test && volvo_c1_long_allowed() && !volvo_c1_c2_hold &&
+          volvo_c1_recent(volvo_c1_op_braked, volvo_c1_op_brake_ts, VOLVO_C1_BRAKE_RELAY_WINDOW_US) && volvo_c1_fsm0_relay_ok(msg));
     if (tx) {
       volvo_c1_fsm0_relayed = true;
       volvo_c1_fsm0_relay_ts = microsecond_timer_get();
@@ -644,6 +719,7 @@ static bool volvo_c1_tx_hook(const CANPacket_t *msg) {
   }
   if (msg->addr == VOLVO_C1_ACC_MODE) {
     tx &= volvo_c1_long_allowed() && volvo_c1_acc_mode_tx_ok(msg);
+    tx &= !volvo_c1_c2_hold || (((unsigned int)msg->data[6] & 0x3U) == 0U);  // brake mode only in the hold
     if (tx) {
       volvo_c1_op_mode_sent = true;
       volvo_c1_op_mode_ts = microsecond_timer_get();
@@ -677,6 +753,8 @@ static safety_config volvo_c1_init(uint16_t param) {
   volvo_c1_cam_frames_clear(&volvo_c1_brake_frames);
   volvo_c1_cam_frames_clear(&volvo_c1_fsm0_frames);
   volvo_c1_fsm0_relayed = false;
+  volvo_c1_fullstop_sent = false;
+  volvo_c1_c2_hold = false;
   volvo_c1_cam_alert = false;
   volvo_c1_op_braked = false;
   volvo_c1_relayed = false;

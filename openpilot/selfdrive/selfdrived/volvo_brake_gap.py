@@ -67,16 +67,28 @@ STOP_HANDOFF_HOLD_S = 0.3
 # With OP full stop (test) OP finishes the stop itself: the alert only when it stalls (not slowing for this long)
 STOP_STALL_ACCEL = -0.3  # m/s^2
 STOP_STALL_S = 1.0
+# At OP's own standstill (full stop, C2): the brake module's hold keeps the car while openpilot stays engaged. BRAKE as
+# soon as a hold that came is gone, or when none came this long after the standstill.
+FULL_STOP_NO_HOLD_S = 2.0
 
 
 class StopHandoffAlert:
   def __init__(self):
     self.since: float | None = None
+    self.stopped_since: float | None = None  # OP's full stop reached a standstill while stopping for a stop
+    self.hold_seen = False
 
   def update(self, t: float, long_active: bool, v_ego: float, desired_accel: float, stop_braking: bool,
-             full_stop: bool = False, a_ego: float = 0.) -> bool:
-    if full_stop and long_active and stop_braking and v_ego < STOP_HANDOFF_MIN_SPEED:
-      return True  # OP stopped the car and hands over at once (CarControllerParams.C1_FULLSTOP_HOLD): hold the brake
+             full_stop: bool = False, a_ego: float = 0., brake_hold: bool = False) -> bool:
+    if full_stop and long_active and v_ego < STOP_HANDOFF_MIN_SPEED and (stop_braking or self.stopped_since is not None):
+      if self.stopped_since is None:
+        self.stopped_since, self.hold_seen = t, False
+      self.hold_seen |= brake_hold
+      self.since = None
+      if brake_hold:
+        return False
+      return self.hold_seen or t - self.stopped_since >= FULL_STOP_NO_HOLD_S
+    self.stopped_since = None
     want = (long_active and stop_braking and STOP_HANDOFF_MIN_SPEED <= v_ego < STOP_HANDOFF_SPEED and
             desired_accel < STOP_HANDOFF_WANT and (not full_stop or a_ego > STOP_STALL_ACCEL))
     if not want:

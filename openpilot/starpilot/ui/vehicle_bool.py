@@ -69,8 +69,8 @@ def confirmation_question(request):
     return "Turn off 'OP brakes harder than ACC'? Stock ACC's braking goes through unchanged again."
   if request.key == "VolvoC1OpFullStop":
     if request.value == "On":
-      return ("Turn on Volvo V40 'OP full stop' (test)? At a stop with no car ahead OP stops and holds the car; tap " +
-              "Resume after 2 s or press the gas to go. Always be ready to brake.")
+      return ("Turn on Volvo V40 'OP full stop' (test)? At a stop with no car ahead OP stops and holds the car; press " +
+              "the gas to go. Always be ready to brake.")
     return "Turn off 'OP full stop'? Stops are handed back to you at walking pace again."
   if request.key == "VolvoNvmeStorage":
     if request.value == "On":

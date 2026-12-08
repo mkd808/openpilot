@@ -1,7 +1,7 @@
 """Parked preference for Volvo V40 Phase C: OP full stop (test).
 
 For a stop with no car ahead (OP Braking for stops), OP brings the car to a standstill and the brake module holds it,
-with stock ACC's own stop-and-hold frames (volvo_c1.h). A Resume tap after 2 s (or the gas) pulls away. Backed by the
+with stock ACC's own stop-and-hold frames (volvo_c1.h), stock ACC in standby meanwhile (C2). The gas pulls away. Backed by the
 flag file the car controller checks about once a second (CarControllerParams.C1_OP_FULLSTOP_FLAG), so it
 takes effect without a restart. Shown only when the car runs with the C1_BRAKE_TEST safety flag (alpha longitudinal on
 a branch whose panda allows OP's own braking). Turning it on needs the car parked; turning it off works any time."""
@@ -14,8 +14,9 @@ from openpilot.starpilot.vehicle_selection import read_selection
 
 KEY = 'VolvoC1OpFullStop'
 LABEL = 'OP full stop (test)'
-DESCRIPTION = ("Test. At a stop with no car ahead, OP stops the car at the line and holds it instead of handing over. " +
-               "After 2 s, tap Resume (or press the gas) to go. Needs OP Braking for stops. Always be ready to brake.")
+DESCRIPTION = ("Test. At a stop with no car ahead, OP stops the car at the line and holds it (up to a minute) instead " +
+               "of handing over. Press the gas to go, then set ACC again above 30 km/h. BRAKE means hold the brake. " +
+               "Needs OP Braking for stops. Always be ready to brake.")
 FLAG = CarControllerParams.C1_OP_FULLSTOP_FLAG
 
 
