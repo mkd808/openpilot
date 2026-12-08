@@ -180,6 +180,12 @@ class CarControllerParams:
   # Off: routes 00000041/42, the camera ignored the camera-only Cancel (sent 0.5 s from the standstill, accepted by the
   # panda) and faulted 0.64 s after the standstill as before, and this time the fault latched until an ignition cycle.
   C1_FULLSTOP_HOLD = False
+  # Where the full stop ends: below C1_FULLSTOP_PLAN_SPEED the planner's braking alone (the model's stop point, with
+  # StarPilot's Stop Distance Adjustment), not the stop decel and C1_OP_STOP_BRAKE_FLOOR, which stopped the car 4-5 m short
+  # (routes 00000040-42). The brake flags stay on (at least C1_FULLSTOP_MIN_WANT): the brake module ignored their return
+  # after a release (route 0000003f).
+  C1_FULLSTOP_PLAN_SPEED = 20 * CV.KPH_TO_MS
+  C1_FULLSTOP_MIN_WANT = -0.1
   C1_C2_CANCEL_FRAMES = 50  # the camera-only Cancel, while the camera is still active
   C1_C2_MAX_FRAMES = int(58. / DT_CTRL)  # before the panda's 60 s
   C1_C2_END_FRAMES = 100
