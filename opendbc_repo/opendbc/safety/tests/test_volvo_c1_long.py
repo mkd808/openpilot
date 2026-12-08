@@ -821,3 +821,74 @@ class TestVolvoC1C3(TestVolvoC1Hold):
     self._cam(FSM0_STANDBY)
     self._speed(6)
     self._ends()
+
+
+C1_TAKEOVER = C1_BRAKE_TEST | 64
+
+
+class TestVolvoC1Takeover(unittest.TestCase):
+  """PoC: the camera held in standby the whole drive (AEB off), OP owns ACC and controls stay via the latch."""
+  def setUp(self, param=C1_TAKEOVER):
+    lib.set_alternative_experience(0)
+    self.assertEqual(0, lib.set_safety_hooks(VOLVO, param))
+    lib.init_tests()
+    lib.set_timer(1_000_000)
+    self._speed(40)
+    self._cam(FSM0_ACTIVE)
+    lib.safety_rx_hook(packet((0x10, BUTTONS_STOCK, 0)))
+
+  def _cam(self, fsm0):
+    lib.safety_rx_hook(packet((FSM0, fsm0, 2)))
+    lib.safety_rx_hook(packet((ACC_REQUEST, REQUEST, 2)))
+    lib.safety_rx_hook(packet((ACC_MODE, MODE_DRIVE, 2)))
+
+  def _speed(self, kph):
+    for _ in range(6):
+      lib.safety_rx_hook(packet(packer.make_can_msg('VehicleSpeed1', 0, {'VehicleSpeed': kph})))
+
+  def _tx(self, addr, dat, bus=0):
+    return bool(lib.safety_tx_hook(packet((addr, dat, bus))))
+
+  def _engage_then_standby(self):
+    lib.set_controls_allowed(True)
+    self._cam(FSM0_ACTIVE)
+    self.assertTrue(lib.get_controls_allowed())
+    self.assertTrue(self._tx(ACC_REQUEST, REQUEST))  # OP driving (50 Hz) when the camera goes standby
+    self._cam(FSM0_STANDBY)  # OP cancels the camera to standby while driving
+    self.assertTrue(self._tx(ACC_REQUEST, REQUEST))
+
+  def test_controls_held_through_standby(self):
+    self._engage_then_standby()
+    self.assertTrue(lib.get_controls_allowed())  # the latch keeps OP engaged though the camera is standby
+    # OP generates driving/braking frames by numeric limits (no live active template)
+    self.assertTrue(self._tx(ACC_REQUEST, with_flags(with_request(REQUEST, 5), 0, 0)))  # +0.4 drive
+    self.assertTrue(self._tx(ACC_REQUEST, with_flags(with_request(REQUEST, -20), 1, 1)))  # braking
+    self.assertTrue(self._tx(ACC_MODE, MODE_DRIVE))
+    self.assertTrue(self._tx(ACC_MODE, MODE_BRAKE))
+    self.assertTrue(self._tx(FSM0, bytes.fromhex("b1906f002000638e")))  # 0x30 active to the car
+    self.assertTrue(self._tx(0x10, bytes.fromhex("f8b1906f00008010"), bus=2))  # camera-only Cancel, any speed
+
+  def test_limits_still_enforced(self):
+    self._engage_then_standby()
+    self.assertFalse(self._tx(ACC_REQUEST, with_request(REQUEST, 40)))  # beyond the accel limit
+    self.assertFalse(self._tx(ACC_REQUEST, with_request(REQUEST, -40)))  # beyond the brake floor
+    self.assertFalse(self._tx(ACC_REQUEST, with_flags(REQUEST, 1, 0)))  # mismatched flags
+
+  def test_gas_and_brake_end_it(self):
+    self._engage_then_standby()
+    lib.safety_rx_hook(packet(packer.make_can_msg('PedalandBrake', 0, {'AccPedal': 30})))
+    self._cam(FSM0_STANDBY)
+    self.assertFalse(lib.get_controls_allowed())
+
+  def test_camera_waking_ends_it(self):
+    self._engage_then_standby()
+    self._cam(FSM0_ACTIVE)  # camera back to active
+    self.assertFalse(lib.get_controls_allowed())
+
+  def test_not_without_the_param(self):
+    self.setUp(C1_BRAKE_TEST)
+    lib.set_controls_allowed(True)
+    self._cam(FSM0_ACTIVE)
+    self.assertTrue(self._tx(ACC_REQUEST, REQUEST))
+    self._cam(FSM0_STANDBY)
+    self.assertFalse(lib.get_controls_allowed())  # no takeover: standby drops controls as normal
