@@ -1225,6 +1225,20 @@ def fullstop_flags(monkeypatch):
   import opendbc.car.volvo.carcontroller as carcontroller
   flags = (CarControllerParams.C1_OP_STOP_BRAKE_FLAG, CarControllerParams.C1_OP_FULLSTOP_FLAG)
   monkeypatch.setattr(carcontroller.os.path, "exists", lambda path: path in flags)
+  monkeypatch.setattr(CarControllerParams, "C1_FULLSTOP_HOLD", True)  # the hold stages; the default hands over
+
+
+def test_full_stop_hands_over_at_the_standstill(fullstop_flags, monkeypatch):
+  # route 00000040: the camera faulted 0.6 s after OP's standstill; OP cancels first with both brake flags on
+  monkeypatch.setattr(CarControllerParams, "C1_FULLSTOP_HOLD", False)
+  drive = Drive(param=50)
+  stop_brake(drive, 200, v_ego=6.)
+  stop_brake(drive, 20, v_ego=0.5)
+  out = stop_brake(drive, 1, standstill=True)
+  assert drive.cc.c1_fs_stage == 5 and drive.cc.c1_handoff
+  assert fs_bits(out)[:3] == (True, True, True) and fs_bits(out)[3] < -15
+  out = stop_brake(drive, 5, standstill=True)
+  assert drive.cancels and fs_bits(out)[1:3] == (True, True)
 
 
 def fs_bits(out):

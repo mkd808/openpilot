@@ -323,7 +323,7 @@ class CarController(CarControllerBase):
       elif s == 1 and v < CCP.C1_FULLSTOP_BIT_SPEED:
         self._c1_fs_go(2, CS, "stopping")
       elif s == 2 and stopped:
-        self._c1_fs_go(3, CS, "standstill")
+        self._c1_fs_go(3 if CCP.C1_FULLSTOP_HOLD else 5, CS, "standstill" if CCP.C1_FULLSTOP_HOLD else "standstill: hand over")
       return
     if s in (3, 4):
       since = self.frame - self.c1_fs_frame
