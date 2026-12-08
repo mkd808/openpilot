@@ -1486,5 +1486,6 @@ VAL_ 1264 CAN_RX_VEHICLE_SPEED_DIRECTION 1 "Reverse" 0 "Forward" ;
 VAL_ 1264 CAN_RX_STEERING_VALIDITY 1 "True" 0 "False" ;
 VAL_ 1264 CAN_RX_STEERING_ANGLE_SIGN 1 "Right Clockwise" 0 "Left CounterClockwise" ;
 VAL_ 1264 CAN_RX_STEERING_ANGLE_RATE_SIGN 1 "Right Clockwise" 0 "Left CounterClockwise" ;
+CM_ SG_ 1280 CAN_TX_TRACK_ONCOMING "Oncoming flag. SPOOF NOTE (stopped-car spoof for a hands-free stop-sign hold): a fake stopped lead = STATUS 3, RANGE 50-150 (5-15 m), ANGLE ~0, RANGE_RATE = -(ego speed) (0 stopped), toggling ROLLING_COUNT. Real ref route 0000003f/5: Target55 STATUS 3 RANGE 46 ANGLE -1 RATE ~0, held 8 s. Radar is bus 1, not bridged to the camera by the comma panda -> needs a 2nd panda; spoofs AEB so BENCH-ONLY.";
 VAL_ 1280 CAN_TX_TRACK_STATUS 0 "No target" 1 "New target" 2 "New updated target" 3 "Updated target" 4 "Coasted target" 5 "Merged target" 6 "Invalid coasted target" 7 "New coasted target" ;
 CM_ SG_ 432 BrakeHold "Byte 2 bit 6 of 0x1B0. Set (0xE0/0xE1) while stock ACC holds the car at standstill. Only seen with ACC active. volvo.h and carstate.py treat it as ACC-owned braking while ACC is active.";
