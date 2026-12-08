@@ -48,7 +48,7 @@ def from_sm(sm, now_ns: int) -> bool:
 STOP_LINE_MARGIN_M = 15.0
 # With OP full stop OP brakes to the standstill itself (no handoff at walking pace) and stopped 4-5 m short of the line
 # (routes 00000040-42, "very un-human-like"): a 5 m smaller margin
-FULL_STOP_MARGIN_M = 10.0
+FULL_STOP_MARGIN_M = 6.0  # was 10; routes 4a/4b stopped ~5 m short, move the approach closer to the line
 MIN_STOP_DISTANCE_M = 5.0
 BRAKE_DELAY_S = 1.0
 HOLD_NS = 1_000_000_000
