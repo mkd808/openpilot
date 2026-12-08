@@ -13,10 +13,10 @@ from openpilot.starpilot.ui.feature_settings_state import FeatureRow
 from openpilot.starpilot.vehicle_selection import read_selection
 
 KEY = 'VolvoC1Takeover'
-LABEL = 'Full ACC takeover — AEB OFF (PoC)'
-DESCRIPTION = ("PoC, car park test. OP keeps stock ACC in standby for the WHOLE drive so it can full-stop and hold. " +
-               "This turns OFF City Safety / AEB whenever OP is engaged (it still works when OP is off). Takes effect " +
-               "next drive. Disengage with the brake or gas. Always be ready to brake.")
+LABEL = 'ACC takeover at stops — AEB off <25 (PoC)'
+DESCRIPTION = ("PoC (eucd_p3). Approaching a stop below 25 km/h, OP takes stock ACC into standby to stop and hold the " +
+               "car; it re-engages above 25. City Safety / AEB is off only during that low-speed stop (on at normal " +
+               "speeds, and whenever OP is off). Press the gas to go. Takes effect next drive. Always be ready to brake.")
 FLAG = CarControllerParams.C1_OP_TAKEOVER_FLAG
 
 

@@ -1480,19 +1480,32 @@ def takeover_flags(monkeypatch):
 
 def tko_step(drive, standby=True, **kwargs):
   return stop_brake(drive, 1, fsm0=FSM0_STANDBY if standby else FSM0_ACTIVE, button=BUTTONS_STOCK,
-                    cam_active=not standby, request=kwargs.pop("request", FSM2_STANDBY), **kwargs)
+                    cam_active=kwargs.pop("cam_active", not standby),
+                    request=kwargs.pop("request", FSM2_STANDBY), **kwargs)
 
 
-def test_takeover_cancels_camera_and_keeps_acc_active(takeover_flags):
+def test_scoped_takeover_at_a_low_speed_stop(takeover_flags):
+  # eucd_p3: scoped arms while the camera is still active, approaching a stop below 25 km/h, then cancels it
   drive = Drive(param=50 | 64)
-  tko_step(drive, standby=False, v_ego=20., accel=1.0)  # engage with the camera active
+  for _ in range(200):
+    tko_step(drive, standby=False, cam_active=True, v_ego=6., accel=-1.5, stop_braking=True, stop_decel=1.5)
+  assert drive.cc.c1_fs_stage >= 1 and drive.cc.c1_tko_scoped  # approach engaged, scoped armed (camera still active)
   out = None
-  for _ in range(5):
-    out = tko_step(drive, v_ego=20., accel=1.0)  # the camera now in standby (OP cancelled it)
-  assert drive.cc.c1_tko_armed and lib.get_controls_allowed()
-  assert out[FSM2][0] & 0x20  # OP set the active marker on the standby template
-  assert [d for a, d, b in drive.relays if a == FSM0_ID and b == 0]  # 0x30 ACC-active to the car
-  assert [d for a, d, b in drive.cancels if b == 2 and d[7] == 0x10]  # the camera cancelled, continuously
+  for _ in range(5):  # the camera now goes standby (OP cancelled it); OP takes over
+    out = tko_step(drive, standby=True, v_ego=6., accel=-1.5, stop_braking=True, stop_decel=1.5)
+  assert out[FSM2][0] & 0x20 and lib.get_controls_allowed()
+  assert [d for a, d, b in drive.relays if a == FSM0_ID and b == 0]
+  assert [d for a, d, b in drive.cancels if b == 2 and d[7] == 0x10]
+
+
+def test_scoped_takeover_not_above_25_kmh(takeover_flags):
+  # above 25 km/h the camera stays active (AEB preserved): no takeover, no active-marker injection
+  drive = Drive(param=50 | 64)
+  out = None
+  for _ in range(10):
+    out = tko_step(drive, standby=False, cam_active=True, v_ego=40., accel=1.0)
+  assert not drive.cc.c1_tko_scoped
+  assert not [d for a, d, b in drive.cancels if b == 2 and d[7] == 0x10]
 
 
 def test_takeover_brakes_and_stops(takeover_flags):

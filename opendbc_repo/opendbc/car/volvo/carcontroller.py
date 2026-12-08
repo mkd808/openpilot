@@ -59,7 +59,8 @@ class CarController(CarControllerBase):
     self.c1_fs_frame = 0  # the frame the current stage began
     self.c1_c2 = False  # Phase C2: the camera is in standby and OP holds (C1_FULLSTOP_HOLD, or C3)
     self.c1_c3_armed = False  # C3: the camera shown the ECM's ACC state off (C1_OP_C3_FLAG)
-    self.c1_tko_armed = False  # takeover PoC: the camera held in standby the whole drive (C1_OP_TAKEOVER_FLAG, AEB off)
+    self.c1_tko_armed = False  # takeover armed (C1_OP_TAKEOVER_FLAG)
+    self.c1_tko_scoped = False  # eucd_p3: the camera in standby only for the low-speed stop (AEB on above C1_SCOPED_ENTER_SPEED)
     self.c1_c2_end = None  # the frame the reported hold ends after the stage machine let go
     self.c1_c2_failed = False  # stage 5 came after the camera's standby: nothing more to send
     self.c1_ob_stop = False  # this frame OP may brake for a stop
@@ -450,7 +451,7 @@ class CarController(CarControllerBase):
       carlog.warning("volvo_c1_handoff gave up: stock ACC still on after the cancels")
       self.c1_handoff, self.c1_handoff_gave_up = False, True
     cam_owns = cam_brakes or not cam_mode_known or (CS.out.standstill and not self.c1_handoff)
-    tko_standby = self.c1_tko_armed and CC.longActive and not getattr(CS, "c1_cam_acc_active", True)
+    tko_standby = self.c1_tko_scoped and CC.longActive and not getattr(CS, "c1_cam_acc_active", True)
     if tko_standby:
       cam_owns = False  # takeover: the camera is standby, its frames aren't commands; OP owns the drive
     self._c1_deepen(CC, CS, cam_hydraulic and cam_owns and cam_mode_known and not CS.out.standstill)
@@ -661,7 +662,14 @@ class CarController(CarControllerBase):
       self._c1_cancel(CS, sends)
     if not self.c1_handoff:
       self.c1_handoff_frame = None
-    if self.c1_tko_armed and CC.enabled and CC.longActive:
+    # Scoped entry: only approaching a stop below C1_SCOPED_ENTER_SPEED (AEB stays on above), latched through the hold
+    # until the drive-off, so the camera is in standby only for the low-speed stop.
+    if self.c1_tko_armed and CC.longActive and self.c1_fs_stage >= 1 and CS.out.vEgo < CCP.C1_SCOPED_ENTER_SPEED:
+      self.c1_tko_scoped = True
+    elif (CS.out.gasPressed or not CC.longActive or CS.out.brakePressed or
+          (self.c1_fs_stage == 0 and CS.out.vEgo > CCP.C1_SCOPED_EXIT_SPEED)):
+      self.c1_tko_scoped = False
+    if self.c1_tko_scoped and self.c1_tko_armed and CC.enabled and CC.longActive:
       sends = self._c1_takeover(CC, CS, sends)
     else:
       CS.c1_tko_hold = False

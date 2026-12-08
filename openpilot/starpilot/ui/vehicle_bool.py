@@ -80,9 +80,9 @@ def confirmation_question(request):
     return "Turn off the C3 hold test? Full stops hand over at the line again."
   if request.key == "VolvoC1Takeover":
     if request.value == "On":
-      return ("Turn on the V40 Full ACC takeover PoC? This turns OFF City Safety / AEB the whole time OP is engaged " +
-              "(it still works when OP is off), to hold the car at stops. Test in an empty car park first; disengage " +
-              "with the brake or gas. Takes effect next drive. Always be ready to brake.")
+      return ("Turn on the V40 scoped ACC takeover PoC? Approaching a stop below 25 km/h OP takes over to stop and hold " +
+              "the car; City Safety / AEB is off only during that low-speed stop. Press the gas to go. Takes effect " +
+              "next drive. Always be ready to brake.")
     return "Turn off the Full ACC takeover PoC? Stock ACC and City Safety / AEB run normally with OP again."
   if request.key == "VolvoNvmeStorage":
     if request.value == "On":
