@@ -103,6 +103,8 @@ class Controls:
     self.volvo_signals = volvo_signals.SignalLocator()
     self.volvo_resume_shadow = VolvoResumeShadow() if volvo_v40 else None
     self.volvo_resume_assist_flag = ResumeAssistFlag()
+    from opendbc.car.volvo.values import CarControllerParams as VolvoCCP
+    self.volvo_full_stop_flag = ResumeAssistFlag(VolvoCCP.C1_OP_FULLSTOP_FLAG)
     # Step 5 shadow (see volvo_stop_shadow.py): where the model would stop for a light or a sign, logged only
     self.volvo_stop_shadow = VolvoStopShadow() if volvo_v40 else None
 
@@ -822,7 +824,8 @@ class Controls:
         self.volvo_signals.value = 0.
       hudControl.signalAhead = float(self.volvo_signals.value)
       hudControl.stopDecel = float(self.volvo_stop_decel.update(now_ns, hudControl.stopBraking, CS.vEgo, horizon,
-                                                                self.volvo_signals.value))
+                                                                self.volvo_signals.value,
+                                                                self.volvo_full_stop_flag.enabled(time.monotonic())))
       hudControl.planAccelAhead = volvo_stop_braking.plan_accel_ahead(self.sm['longitudinalPlan'].accels, ModelConstants.T_IDXS)
       hudControl.planAccel = float(self.sm['longitudinalPlan'].aTarget)
       if self.sm.seen['radarState']:

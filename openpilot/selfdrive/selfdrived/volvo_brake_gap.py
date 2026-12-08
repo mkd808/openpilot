@@ -79,7 +79,9 @@ class StopHandoffAlert:
     self.hold_seen = False
 
   def update(self, t: float, long_active: bool, v_ego: float, desired_accel: float, stop_braking: bool,
-             full_stop: bool = False, a_ego: float = 0., brake_hold: bool = False) -> bool:
+             full_stop: bool = False, a_ego: float = 0., brake_hold: bool = False, full_stop_hold: bool = True) -> bool:
+    if full_stop and not full_stop_hold and long_active and stop_braking and v_ego < STOP_HANDOFF_MIN_SPEED:
+      return True  # OP stopped the car and hands over at once: hold the brake
     if full_stop and long_active and v_ego < STOP_HANDOFF_MIN_SPEED and (stop_braking or self.stopped_since is not None):
       if self.stopped_since is None:
         self.stopped_since, self.hold_seen = t, False

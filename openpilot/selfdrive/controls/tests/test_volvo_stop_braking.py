@@ -1,3 +1,4 @@
+import pytest
 from types import SimpleNamespace
 
 from openpilot.selfdrive.controls.lib import volvo_stop_braking as sb
@@ -73,3 +74,14 @@ def test_stopped_lead_decel():
   assert abs(sb.stopped_lead_decel(True, 100., 50 / 3.6, -50 / 3.6) - 1.21) < 0.01
   assert sb.stopped_lead_decel(True, 100., 50 / 3.6, -5.) == 0.  # the lead moves at 8.9 m/s: not stopped
   assert sb.stopped_lead_decel(False, 100., 50 / 3.6, -50 / 3.6) == 0.
+
+
+def test_full_stop_aims_5_m_closer():
+  # routes 00000040-42: with OP full stop the car stopped 4-5 m short of the line
+  v, horizon = 30 / 3.6, 60.
+  handoff = sb.stop_decel(v, horizon)
+  full = sb.stop_decel(v, horizon, sb.FULL_STOP_MARGIN_M)
+  assert full < handoff
+  d = sb.StopDecel()
+  assert d.update(1, True, v, horizon, full_stop=True) == pytest.approx(full)
+  assert d.update(2, True, v, horizon) == pytest.approx(handoff)
