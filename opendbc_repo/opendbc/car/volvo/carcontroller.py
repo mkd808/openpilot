@@ -8,7 +8,7 @@ from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.lateral import apply_std_steer_angle_limits
 from opendbc.car.volvo.eucd_params import LongMode
 from opendbc.car.volvo.volvocan import (c1_next_long_mode, create_c1_acc_mode, create_c1_acc_request, create_c1_brake_relay, create_c1_cancel,
-                                        create_c1_ecm_acc_off, create_c1_fsm0_hold,
+                                        create_c1_ecm_acc_off, create_c1_fsm0_hold, create_c1_set,
                                         create_c1_fullstop_request,
                                         create_c1_fsm0_relay,
                                         create_c1_pscm_message, create_c1_resume, create_c1_steering_control)
@@ -61,6 +61,8 @@ class CarController(CarControllerBase):
     self.c1_c3_armed = False  # C3: the camera shown the ECM's ACC state off (C1_OP_C3_FLAG)
     self.c1_tko_armed = False  # takeover armed (C1_OP_TAKEOVER_FLAG)
     self.c1_tko_scoped = False  # eucd_p3: the camera in standby only for the low-speed stop (AEB on above C1_SCOPED_ENTER_SPEED)
+    self.c1_resync_frame = None  # eucd_p3: the frame a scoped stop drove off, within which OP re-engages the camera
+    self.c1_resync_set = 0  # the Set burst to the camera, frames left
     self.c1_c2_end = None  # the frame the reported hold ends after the stage machine let go
     self.c1_c2_failed = False  # stage 5 came after the camera's standby: nothing more to send
     self.c1_ob_stop = False  # this frame OP may brake for a stop
@@ -130,6 +132,7 @@ class CarController(CarControllerBase):
     self._c1_resume_buttons(CC, CS, can_sends)
     if self.CP.openpilotLongitudinalControl:
       can_sends.extend(self._c1_longitudinal(CC, CS))
+      self._c1_resync(CC, CS, can_sends)  # re-engage the camera above 33 km/h after a scoped stop (eucd_p3)
 
     new_actuators = actuators.as_builder()
     new_actuators.steeringAngleDeg = self.apply_angle_last
@@ -674,6 +677,25 @@ class CarController(CarControllerBase):
     else:
       CS.c1_tko_hold = False
     return sends
+
+  def _c1_resync(self, CC, CS, can_sends):
+    """eucd_p3: after a scoped stop drives off, re-engage the camera's ACC above C1_RESYNC_SPEED with a Set burst, so OP
+    long + lateral come back on their own. Armed when the scoped hold ends with the gas; gated to C1_RESYNC_MAX_FRAMES,
+    no brake since. Runs even while OP is disengaged (that's the point)."""
+    CCP = CarControllerParams
+    if self.c1_tko_scoped and CS.out.gasPressed and self.c1_tko_armed and self.c1_resync_frame is None:
+      self.c1_resync_frame = self.frame  # drove off from a scoped stop (gas): arm the resync window
+    if self.c1_resync_frame is not None and (CS.out.gasPressed or not CC.longActive):
+      self.c1_tko_scoped = False  # the scoped latch clears once we drive off (the longitudinal path may not run)
+    if self.c1_resync_frame is not None:
+      give_up = self.frame - self.c1_resync_frame > CCP.C1_RESYNC_MAX_FRAMES
+      if give_up or CS.out.brakePressed or getattr(CS, "c1_cam_acc_active", True) or not self.c1_tko_armed:
+        self.c1_resync_frame, self.c1_resync_set = None, 0  # the camera is back, the driver braked, or it timed out
+      elif CS.out.vEgo > CCP.C1_RESYNC_SPEED and self.c1_resync_set == 0 and not CS.out.gasPressed:
+        self.c1_resync_set = CCP.C1_RESYNC_SET_FRAMES  # above the resync speed, off the gas: start the Set burst
+    if self.c1_resync_set > 0 and getattr(CS, "c1_button_frames", None):
+      self.c1_resync_set -= 1
+      can_sends += [create_c1_set(self.packer, f, bus=2) for f in CS.c1_button_frames]
 
   def _c1_takeover(self, CC, CS, sends):
     """Takeover PoC (C1_OP_TAKEOVER_FLAG, AEB off): keep the camera in standby the whole drive so it never faults on a

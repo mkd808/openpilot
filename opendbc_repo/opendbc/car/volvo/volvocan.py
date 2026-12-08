@@ -46,6 +46,13 @@ def create_c1_cancel(packer, stock: dict | None = None, bus: int = 0):
   return packer.make_can_msg("CCButtons", bus, values)
 
 
+def create_c1_set(packer, stock: dict | None = None, bus: int = 0):
+  """Set (+) button for the camera: re-engages its ACC above 30 km/h after a scoped stop (eucd_p3 resync)."""
+  values = {**stock} if stock else {}
+  values["ACCSetBtn"] = 1
+  return packer.make_can_msg("CCButtons", bus, values)
+
+
 def create_c1_resume(packer, stock: dict | None = None, bus: int = 0):
   """Resume button. With the stock frame's bytes 0-6 (carstate.c1_buttons_stock) it carries what a real press carries;
   without them it falls back to the cancel frame's shape (all other bytes 0). On bus 2 it is the relay of one of the

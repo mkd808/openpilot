@@ -190,6 +190,12 @@ class CarControllerParams:
   # that low-speed approach through the hold until the drive-off (the gas), exited above C1_SCOPED_EXIT_SPEED.
   C1_SCOPED_ENTER_SPEED = 25 * CV.KPH_TO_MS
   C1_SCOPED_EXIT_SPEED = 28 * CV.KPH_TO_MS
+  # Resync (eucd_p3, the V60's EUCD_CAM_SET_FRAMES): after a scoped stop and the drive-off, OP sends the camera a Set
+  # above C1_RESYNC_SPEED to re-engage its ACC, so OP long + lateral come back on their own (no button). Only within
+  # C1_RESYNC_MAX_FRAMES of the drive-off and if the brake wasn't pressed since (the driver didn't mean to take over).
+  C1_RESYNC_SPEED = 33 * CV.KPH_TO_MS  # a margin above the panda's 29 km/h so the windowed speed is clearly over it
+  C1_RESYNC_SET_FRAMES = 30  # the Set burst, 0.3 s like a real press
+  C1_RESYNC_MAX_FRAMES = int(12. / DT_CTRL)  # give up this long after the drive-off (the driver can Set themselves)
   # Where the full stop ends: below C1_FULLSTOP_PLAN_SPEED the planner's braking alone (the model's stop point, with
   # StarPilot's Stop Distance Adjustment), not the stop decel and C1_OP_STOP_BRAKE_FLOOR, which stopped the car 4-5 m short
   # (routes 00000040-42). The brake flags stay on (at least C1_FULLSTOP_MIN_WANT): the brake module ignored their return

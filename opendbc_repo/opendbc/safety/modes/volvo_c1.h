@@ -198,6 +198,7 @@ static bool volvo_c1_takeover = false;
 static bool volvo_c1_tko_active = false;
 static uint32_t volvo_c1_tko_ts = 0U;
 #define VOLVO_C1_TKO_MAX_US 1800000000U  // 30 min cap
+#define VOLVO_C1_RESYNC_KPH 29.0f   // eucd_p3: a Set to the camera re-engages its ACC only above this (it needs ~30 km/h)
 // Brake test: the stock ACC camera faults ~1.5 s after OP's own braking starts (routes 00000013/18/19), most likely on
 // the brake status it gets from the car (0x1B0 BrakeStatus 5, ACC braking) while it isn't braking itself. While OP
 // brakes, OP may relay 0x1B0 to the camera (bus 2) with the status and both pressures zeroed, as the V60 does with its
@@ -736,11 +737,16 @@ static bool volvo_c1_tx_hook(const CANPacket_t *msg) {
     const bool c2_cancel = (msg->data[7] == 0x10U) && volvo_c1_buttons_match_stock(msg) && volvo_c1_brake_test &&
                            controls_allowed && ((volvo_c1_acc_active && !vehicle_moving && volvo_c1_fullstop_recent()) ||
                                                 volvo_c1_takeover);
-    tx &= relay || c2_cancel;
-    if (tx && c2_cancel) {
+    // eucd_p3 resync: a Set for the camera only, above ~30 km/h while it is in standby, to re-engage its ACC (a Set only
+    // engages ACC, which hands control back to OP as the driver would)
+    const bool c2_set = (msg->data[7] == 0x80U) && volvo_c1_buttons_match_stock(msg) && volvo_c1_takeover &&
+                        !volvo_c1_acc_active && vehicle_moving &&
+                        (vehicle_speed.min > (VOLVO_C1_RESYNC_KPH * VEHICLE_SPEED_FACTOR / 3.6f));
+    tx &= relay || c2_cancel || c2_set;
+    if (tx && (c2_cancel || c2_set)) {
       volvo_c1_resume_sent = true;  // the car's own button frames stay off the camera meanwhile
       volvo_c1_resume_ts = microsecond_timer_get();
-      volvo_c1_relay_button = 0x10U;
+      volvo_c1_relay_button = msg->data[7];
     }
   } else if (msg->addr == VOLVO_C1_BUTTONS) {
     bool zero_shape = msg->data[6] == 0U;

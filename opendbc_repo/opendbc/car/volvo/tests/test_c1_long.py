@@ -145,7 +145,10 @@ class Drive:
   def step(self, accel, request=FSM2_DRIVE, mode=FSM4_DRIVE_FRAME, long_active=True, enabled=True, standstill=False, v_ego=20.,
            lka=False, lead=False, gas=False, brake_msg=None, fsm0=None, a_ego=0., lead_braking=None, stop_braking=False,
            stop_decel=0., plan_ahead=0., plan_accel=None, stopped_lead_decel=0., signal_ahead=0., brake_hold=False,
-           resume=False, brake=False, cam_active=True, button=None, ecm=False):
+           resume=False, brake=False, cam_active=True, button=None, ecm=False, feed_speed=False):
+    if feed_speed:
+      for _ in range(3):
+        lib.safety_rx_hook(packet(CANPacker(DBC).make_can_msg('VehicleSpeed1', 0, {'VehicleSpeed': (0. if standstill else v_ego) * 3.6})))
     for addr, dat in ((FSM2, request), (FSM4, mode)):
       lib.safety_rx_hook(packet((addr, dat, 2)))
     if brake_msg is not None:
@@ -1479,7 +1482,7 @@ def takeover_flags(monkeypatch):
 
 
 def tko_step(drive, standby=True, **kwargs):
-  return stop_brake(drive, 1, fsm0=FSM0_STANDBY if standby else FSM0_ACTIVE, button=BUTTONS_STOCK,
+  return stop_brake(drive, 1, fsm0=FSM0_STANDBY if standby else FSM0_ACTIVE, button=BUTTONS_STOCK, feed_speed=True,
                     cam_active=kwargs.pop("cam_active", not standby),
                     request=kwargs.pop("request", FSM2_STANDBY), **kwargs)
 
@@ -1537,3 +1540,27 @@ def test_takeover_enters_the_hold_not_the_handoff(takeover_flags):
   for _ in range(40):
     out = tko_step(drive, standstill=True, accel=-0.4, stop_braking=True)
   assert drive.cc.c1_fs_stage == 3 and not drive.cc.c1_handoff  # the hold path, not stage 5
+
+
+def test_resync_sends_set_above_30_after_a_scoped_stop(takeover_flags):
+  # eucd_p3: after a scoped stop drives off, OP sends the camera a Set above 30 km/h to re-engage it
+  drive = Drive(param=50 | 64)
+  for _ in range(200):
+    tko_step(drive, standby=False, v_ego=6., accel=-1.5, stop_braking=True, stop_decel=1.5)
+  for _ in range(5):
+    tko_step(drive, standby=True, v_ego=6., accel=-1.5, stop_braking=True, stop_decel=1.5)
+  assert drive.cc.c1_tko_scoped
+  # drive off: the gas at low speed (OP now disengaged) arms the resync, but no Set yet below 33 km/h
+  tko_step(drive, standby=True, v_ego=3., gas=True, cam_active=False, long_active=False, enabled=False)
+  assert drive.cc.c1_resync_frame is not None
+  tko_step(drive, standby=True, v_ego=3., cam_active=False, long_active=False, enabled=False, stop_braking=False)
+  assert not [d for a, d, b in drive.cancels if b == 2 and d[7] == 0x80]  # no Set below 33
+  # drive off above 33 km/h, OP disengaged: the Set burst goes to the camera (ramp so the panda speed window converges)
+  sets = []
+  for i in range(30):
+    tko_step(drive, standby=True, v_ego=4. + i, stop_braking=False, cam_active=False, long_active=False, enabled=False)
+    sets += [d for a, d, b in drive.cancels if b == 2 and d[7] == 0x80]
+  assert sets  # Set pressed to re-engage the camera
+  # the camera comes back active: resync done
+  tko_step(drive, standby=False, v_ego=15., cam_active=True, long_active=False, enabled=False)
+  assert drive.cc.c1_resync_frame is None
