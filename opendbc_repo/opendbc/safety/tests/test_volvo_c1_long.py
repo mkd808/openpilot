@@ -772,3 +772,52 @@ class TestVolvoC1Hold(unittest.TestCase):
     lib.set_timer(1_000_000 + 200_000)
     self._cam(FSM0_STANDBY)
     self._ends()
+
+
+# C3: the camera shown the ECM's ACC state as off for OP's stop (route 00000041 frames)
+ECM_ACC_ON = bytes.fromhex("7047e6f11a72a71c")  # SpeedTargetACC 35.5 km/h
+ECM_ACC_OFF = bytes.fromhex("7000e6f11a72a71c")
+ECM7_ON = bytes.fromhex("5036b293633fd74b")
+ECM7_OFF = bytes.fromhex("5036b293623fd74b")
+
+
+class TestVolvoC1C3(TestVolvoC1Hold):
+  def setUp(self):
+    super().setUp()
+    lib.safety_rx_hook(packet((0x2C5, ECM_ACC_ON, 0)))
+    lib.safety_rx_hook(packet((0x2B5, ECM7_ON, 0)))
+
+  def test_ecm_acc_off_to_the_camera_while_op_stops(self):
+    self.assertFalse(self._tx(0x2C5, ECM_ACC_OFF, bus=2))  # not before OP's stopping frames
+    self._speed(2)
+    self._stop()
+    self.assertTrue(self._tx(0x2C5, ECM_ACC_OFF, bus=2))
+    self.assertTrue(self._tx(0x2B5, ECM7_OFF, bus=2))
+    self.assertEqual(-1, lib.safety_fwd_hook(0, 0x2C5))  # the car's own frame stays off the camera meanwhile
+    self.assertFalse(self._tx(0x2C5, bytes.fromhex("7000e6f11a72a71d"), bus=2))  # only the ACC state may change
+    self.assertFalse(self._tx(0x2B5, ECM7_ON[:3] + bytes([0x00]) + ECM7_ON[4:], bus=2))
+    self.assertFalse(self._tx(0x2C5, ECM_ACC_OFF, bus=0))
+
+  def test_no_ecm_acc_off_at_speed(self):
+    self._stop()
+    self._speed(20)
+    self.assertFalse(self._tx(0x2C5, ECM_ACC_OFF, bus=2))
+
+  def test_hold_entered_just_before_the_standstill(self):
+    self._speed(2)
+    self._stop()
+    self._cam(FSM0_STANDBY)  # the camera to standby while rolling at 2 km/h
+    self.assertTrue(lib.get_controls_allowed())
+    self.assertTrue(self._tx(FSM0, FSM0_HELD))
+    self._speed(0)
+    self._cam(FSM0_STANDBY)
+    self.assertTrue(lib.get_controls_allowed())
+    self._speed(1)  # moving again after the standstill: the end
+    self._ends()
+
+  def test_rolling_too_fast_ends_the_hold(self):
+    self._speed(2)
+    self._stop()
+    self._cam(FSM0_STANDBY)
+    self._speed(6)
+    self._ends()

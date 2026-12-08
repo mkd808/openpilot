@@ -186,6 +186,10 @@ class CarControllerParams:
   # after a release (route 0000003f).
   C1_FULLSTOP_PLAN_SPEED = 20 * CV.KPH_TO_MS
   C1_FULLSTOP_MIN_WANT = -0.1
+  # C3 (its own flag file, a car park test): instead of the Cancel the camera sees the ECM's ACC state as off from OP's
+  # stopping frames on (0x2C5 SpeedTargetACC 0, 0x2B5 byte 4 bit 0 clear; routes 00000041/42 active vs standby), as the
+  # V60 port shows its camera ACC off, so it may take the stop as the driver's instead of faulting. Then the C2 hold.
+  C1_OP_C3_FLAG = "/data/volvo_c1_c3"
   C1_C2_CANCEL_FRAMES = 50  # the camera-only Cancel, while the camera is still active
   C1_C2_MAX_FRAMES = int(58. / DT_CTRL)  # before the panda's 60 s
   C1_C2_END_FRAMES = 100

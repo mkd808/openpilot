@@ -108,6 +108,18 @@ def create_c1_fsm0_hold(packer, stock: dict):
   return packer.make_can_msg("FSM0", 0, values)
 
 
+def create_c1_ecm_acc_off(packer, name: str, stock: dict):
+  """C3: the car's ECM frame for the camera (bus 2) with only its ACC-active state cleared (volvo_c1.h): 0x2C5 (ACC)
+  SpeedTargetACC (byte 0 bit 0, byte 1), 0x2B5 (ECM7) byte 4 bit 0."""
+  values = {k: int(v) for k, v in stock.items() if k.startswith("Byte_")}
+  if name == "ACC":
+    values["Byte_0"] &= 0xFE
+    values["Byte_1"] = 0
+  else:
+    values["Byte_4"] &= 0xFE
+  return packer.make_can_msg(name, 2, values)
+
+
 def create_c1_brake_relay(packer, stock: dict):
   # The car's 0x1B0 for the camera (bus 2): while the car reports ACC braking (status 5), with the status and both
   # pressures zeroed so the camera doesn't see braking it didn't ask for; otherwise unchanged
