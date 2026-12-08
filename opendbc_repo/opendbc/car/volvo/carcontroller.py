@@ -305,7 +305,7 @@ class CarController(CarControllerBase):
     self.c1_deepen_req = min(max(target, self.c1_deepen_req - CCP.C1_DEEPEN_RAMP * DT_CTRL), self.c1_cam_accel)
 
   def _c1_hold_mode(self) -> bool:
-    return CarControllerParams.C1_FULLSTOP_HOLD or self.c1_c3_armed
+    return CarControllerParams.C1_FULLSTOP_HOLD or self.c1_c3_armed or self.c1_tko_armed
 
   def _c1_fs_go(self, stage: int, CS, why: str) -> None:
     carlog.warning(f"volvo_c1_fullstop {self.c1_fs_stage}->{stage} ({why}) at {CS.out.vEgo * 3.6:.1f} km/h")
@@ -450,8 +450,11 @@ class CarController(CarControllerBase):
       carlog.warning("volvo_c1_handoff gave up: stock ACC still on after the cancels")
       self.c1_handoff, self.c1_handoff_gave_up = False, True
     cam_owns = cam_brakes or not cam_mode_known or (CS.out.standstill and not self.c1_handoff)
+    tko_standby = self.c1_tko_armed and CC.longActive and not getattr(CS, "c1_cam_acc_active", True)
+    if tko_standby:
+      cam_owns = False  # takeover: the camera is standby, its frames aren't commands; OP owns the drive
     self._c1_deepen(CC, CS, cam_hydraulic and cam_owns and cam_mode_known and not CS.out.standstill)
-    self._c1_fullstop(CC, CS, cam_hydraulic)
+    self._c1_fullstop(CC, CS, cam_hydraulic and not tko_standby)  # the standby camera isn't really braking
     if self.c1_fs_stage >= 2:
       cam_owns = False  # OP's stop and hold (also at the standstill, which otherwise is the camera's)
     brake_test = self._c1_brake_test(CC, CS, cam_brakes)

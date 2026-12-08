@@ -1509,3 +1509,18 @@ def test_takeover_off_leaves_it_alone(fullstop_flags):
   tko_step(drive, standby=False, v_ego=20., accel=1.0)
   out = tko_step(drive, standby=False, v_ego=20., accel=1.0)
   assert not drive.cc.c1_tko_armed and not (out[FSM2][0] & 0x20)
+
+
+def test_takeover_enters_the_hold_not_the_handoff(takeover_flags):
+  # with the camera standby, OP owns braking and the standstill enters the hold (stopping bit), not the handoff
+  drive = Drive(param=50 | 64)
+  tko_step(drive, standby=False, v_ego=6., accel=-1.5, stop_braking=True, stop_decel=1.5)
+  for _ in range(200):
+    tko_step(drive, v_ego=6., accel=-1.5, stop_braking=True, stop_decel=1.5)
+  assert drive.cc.c1_fs_stage == 1  # approached, OP owns it despite the standby camera's flags
+  for _ in range(30):
+    out = tko_step(drive, v_ego=0.5, accel=-1.5, stop_braking=True, stop_decel=1.5)
+  assert drive.cc.c1_fs_stage == 2 and (out[FSM2][0] & 0x08)  # stopping bit, not handed over
+  for _ in range(40):
+    out = tko_step(drive, standstill=True, accel=-0.4, stop_braking=True)
+  assert drive.cc.c1_fs_stage == 3 and not drive.cc.c1_handoff  # the hold path, not stage 5
