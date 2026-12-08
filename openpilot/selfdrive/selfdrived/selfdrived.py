@@ -28,7 +28,8 @@ from openpilot.starpilot.gps.source import observation as gps_observation
 from openpilot.selfdrive.car.car_events import CarEvents
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 from openpilot.selfdrive.selfdrived.events import Events, ET, Alert, Priority as AlertPriority
-from openpilot.selfdrive.selfdrived.volvo_brake_gap import BrakeGapWarning, StopHandoffAlert
+from openpilot.selfdrive.selfdrived.volvo_brake_gap import (BrakeGapWarning, StopHandoffAlert, HOLD_BRAKE_ALERT_S,
+                                                            HOLD_BRAKE_EVENT_TYPE, hold_brake_alert)
 from openpilot.starpilot.longitudinal.force_stop_alert import HoldAlertState, EVENT_TYPE as FORCE_STOP_HOLD
 from openpilot.selfdrive.selfdrived.helpers import (ExcessiveActuationCheck, jetlink_in_control, jetlink_lost_alert, throttled_param,
                                                     update_big_model_status, update_jetlink_swaps)
@@ -739,11 +740,15 @@ class SelfdriveD:
                                                  op_braking=self.volvo_op_braking_flag.enabled(time.monotonic()))
     if self.volvo_stop_handoff is not None:
       cc = self.sm['carControl']
-      planner_fcw |= self.volvo_stop_handoff.update(time.monotonic(), cc.longActive, CS.vEgo, cc.actuators.accel,
-                                                    cc.hudControl.stopBraking,
-                                                    self.volvo_full_stop_flag.enabled(time.monotonic()), CS.aEgo,
-                                                    CS.brakeHoldActive,
-                                                    self.volvo_full_stop_hold or self.volvo_c3_flag.enabled(time.monotonic()))
+      handoff = self.volvo_stop_handoff.update(time.monotonic(), cc.longActive, CS.vEgo, cc.actuators.accel,
+                                                 cc.hudControl.stopBraking,
+                                                 self.volvo_full_stop_flag.enabled(time.monotonic()), CS.aEgo,
+                                                 CS.brakeHoldActive,
+                                                 self.volvo_full_stop_hold or self.volvo_c3_flag.enabled(time.monotonic()))
+      if hold_brake_alert(CS.vEgo, handoff):
+        self.volvo_hold_brake_until = time.monotonic() + HOLD_BRAKE_ALERT_S  # stopped at the line: "Hold the Brake"
+      else:
+        planner_fcw |= handoff
     if (planner_fcw or model_fcw) and not self.CP.notCar:
       self.events.add(EventName.fcw)
 
@@ -1265,6 +1270,15 @@ class SelfdriveD:
       alerts.append(alert)
     else:
       clear_event_types.add(FORCE_STOP_HOLD)
+    if time.monotonic() < getattr(self, 'volvo_hold_brake_until', 0.):
+      # V40 full stop: OP stopped the car at the line and handed over (stock ACC can't hold a stop it didn't make)
+      alert = Alert("Hold the Brake", "OP stopped at the line", log.SelfdriveState.AlertStatus.userPrompt,
+                    log.SelfdriveState.AlertSize.mid, AlertPriority.MID, car.CarControl.HUDControl.VisualAlert.none,
+                    log.SelfdriveState.AudibleAlert.prompt, 0.)
+      alert.alert_type, alert.event_type = "volvoHoldBrake/warning", HOLD_BRAKE_EVENT_TYPE
+      alerts.append(alert)
+    else:
+      clear_event_types.add(HOLD_BRAKE_EVENT_TYPE)
     from openpilot.starpilot.car.gm.radar_recovery import EVENT_TYPE as RADAR_RECOVERY_EVENT, RecoveryNotification
     if not hasattr(self, 'radar_recovery_notification'):
       self.radar_recovery_notification = RecoveryNotification()
