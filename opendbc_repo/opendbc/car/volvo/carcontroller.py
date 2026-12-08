@@ -59,6 +59,7 @@ class CarController(CarControllerBase):
     self.c1_fs_frame = 0  # the frame the current stage began
     self.c1_c2 = False  # Phase C2: the camera is in standby and OP holds (C1_FULLSTOP_HOLD, or C3)
     self.c1_c3_armed = False  # C3: the camera shown the ECM's ACC state off (C1_OP_C3_FLAG)
+    self.c1_tko_armed = False  # takeover PoC: the camera held in standby the whole drive (C1_OP_TAKEOVER_FLAG, AEB off)
     self.c1_c2_end = None  # the frame the reported hold ends after the stage machine let go
     self.c1_c2_failed = False  # stage 5 came after the camera's standby: nothing more to send
     self.c1_ob_stop = False  # this frame OP may brake for a stop
@@ -254,6 +255,7 @@ class CarController(CarControllerBase):
       self.c1_deepen_armed = os.path.exists(CCP.C1_OP_DEEPEN_FLAG)
       self.c1_fs_armed = os.path.exists(CCP.C1_OP_FULLSTOP_FLAG)
       self.c1_c3_armed = os.path.exists(CCP.C1_OP_C3_FLAG)
+      self.c1_tko_armed = os.path.exists(CCP.C1_OP_TAKEOVER_FLAG)
       self.c1_ob_check_frame = self.frame
     self.c1_ob_stop = False
     if not (CC.longActive and not CS.out.gasPressed and not CS.out.brakePressed and not cam_brakes):
@@ -656,4 +658,28 @@ class CarController(CarControllerBase):
       self._c1_cancel(CS, sends)
     if not self.c1_handoff:
       self.c1_handoff_frame = None
+    if self.c1_tko_armed and CC.enabled and CC.longActive:
+      sends = self._c1_takeover(CC, CS, sends)
+    else:
+      CS.c1_tko_hold = False
     return sends
+
+  def _c1_takeover(self, CC, CS, sends):
+    """Takeover PoC (C1_OP_TAKEOVER_FLAG, AEB off): keep the camera in standby the whole drive so it never faults on a
+    stop it didn't command, while OP owns ACC. Keeps OP engaged (CarState keeps cruiseState.enabled), cancels the camera
+    continuously, tells the car ACC is active (0x30), and sets the active bit on OP's 0x160 so the car treats it as a
+    live ACC command. The full-stop + hold then reuse the C2 path, which no longer faults as the camera is already
+    standby. Disengage is the brake or gas (ACC is already 'off' to the camera)."""
+    CS.c1_tko_hold = True  # CarState keeps ACC active for openpilot through the camera's standby transition
+    cam_standby = not getattr(CS, "c1_cam_acc_active", True)
+    out = []
+    for addr, dat, bus in sends:
+      if cam_standby and addr == 0x160 and bus == 0:
+        dat = bytes([dat[0] | 0x20]) + dat[1:]  # the camera's active marker (byte 0 bit 5), once the camera is standby
+      out.append((addr, dat, bus))
+    # keep pushing the camera to standby: its copy of the car's buttons, pressed Cancel
+    out += [create_c1_cancel(self.packer, f, bus=2) for f in getattr(CS, "c1_button_frames", [])]
+    if cam_standby:
+      # with the camera standby OP supplies the car's ACC-active 0x30 (the camera's own is gone)
+      out += [create_c1_fsm0_hold(self.packer, f) for f in getattr(CS, "c1_fsm0_frames", [])]
+    return out

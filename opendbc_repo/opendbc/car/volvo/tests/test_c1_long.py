@@ -1464,3 +1464,48 @@ def test_c3_off_hands_over(fullstop_flags, monkeypatch):
   c3_step(drive, v_ego=0.5)
   c3_step(drive, v_ego=0.5)
   assert not ecm_sent(drive) and not drive.c2_hold
+
+
+# Takeover PoC: the camera held in standby the whole drive (C1_OP_TAKEOVER_FLAG, AEB off)
+FSM2_STANDBY = bytes.fromhex("9000df5454d001bd")  # the camera's 0x160 in standby (byte 0 = 0x90, the active bit clear)
+
+
+@pytest.fixture
+def takeover_flags(monkeypatch):
+  import opendbc.car.volvo.carcontroller as carcontroller
+  flags = (CarControllerParams.C1_OP_STOP_BRAKE_FLAG, CarControllerParams.C1_OP_FULLSTOP_FLAG,
+           CarControllerParams.C1_OP_BRAKE_FLAG, CarControllerParams.C1_OP_TAKEOVER_FLAG)
+  monkeypatch.setattr(carcontroller.os.path, "exists", lambda path: path in flags)
+
+
+def tko_step(drive, standby=True, **kwargs):
+  return stop_brake(drive, 1, fsm0=FSM0_STANDBY if standby else FSM0_ACTIVE, button=BUTTONS_STOCK,
+                    cam_active=not standby, request=kwargs.pop("request", FSM2_STANDBY), **kwargs)
+
+
+def test_takeover_cancels_camera_and_keeps_acc_active(takeover_flags):
+  drive = Drive(param=50 | 64)
+  tko_step(drive, standby=False, v_ego=20., accel=1.0)  # engage with the camera active
+  out = None
+  for _ in range(5):
+    out = tko_step(drive, v_ego=20., accel=1.0)  # the camera now in standby (OP cancelled it)
+  assert drive.cc.c1_tko_armed and lib.get_controls_allowed()
+  assert out[FSM2][0] & 0x20  # OP set the active marker on the standby template
+  assert [d for a, d, b in drive.relays if a == FSM0_ID and b == 0]  # 0x30 ACC-active to the car
+  assert [d for a, d, b in drive.cancels if b == 2 and d[7] == 0x10]  # the camera cancelled, continuously
+
+
+def test_takeover_brakes_and_stops(takeover_flags):
+  drive = Drive(param=50 | 64)
+  tko_step(drive, standby=False, v_ego=6., accel=-1.5, stop_braking=True, stop_decel=1.5)
+  out = None
+  for _ in range(200):
+    out = tko_step(drive, v_ego=6., accel=-1.5, stop_braking=True, stop_decel=1.5)
+  assert drive.cc.c1_ob_active and braking(out) and (out[FSM2][0] & 0x20)
+
+
+def test_takeover_off_leaves_it_alone(fullstop_flags):
+  drive = Drive(param=50)  # no takeover param or flag
+  tko_step(drive, standby=False, v_ego=20., accel=1.0)
+  out = tko_step(drive, standby=False, v_ego=20., accel=1.0)
+  assert not drive.cc.c1_tko_armed and not (out[FSM2][0] & 0x20)

@@ -5,7 +5,7 @@ from opendbc.car.interfaces import CarInterfaceBase
 from opendbc.car.volvo.carstate import CarState
 from opendbc.car.volvo.carcontroller import CarController
 from opendbc.car.volvo.radar_interface import RadarInterface
-from opendbc.car.volvo.values import CAR, DBC, VolvoC1PlatformConfig, VolvoEUCDPlatformConfig, VolvoSPAPlatformConfig, VolvoSafetyFlags
+from opendbc.car.volvo.values import CAR, DBC, CarControllerParams, VolvoC1PlatformConfig, VolvoEUCDPlatformConfig, VolvoSPAPlatformConfig, VolvoSafetyFlags
 
 
 class CarInterface(CarInterfaceBase):
@@ -59,6 +59,11 @@ class CarInterface(CarInterfaceBase):
     if c1 and alpha_long:
       # brake-test branch: panda also allows OP's own light braking, used only by the button-triggered test
       safety_param |= VolvoSafetyFlags.C1_LONG.value | VolvoSafetyFlags.C1_BRAKE_TEST.value
+      # takeover PoC: the panda holds the camera in standby the whole drive (AEB off). Read at start, so the toggle
+      # takes effect on the next drive (CarControllerParams.C1_OP_TAKEOVER_FLAG).
+      import os as _os
+      if _os.path.exists(CarControllerParams.C1_OP_TAKEOVER_FLAG):
+        safety_param |= VolvoSafetyFlags.C1_TAKEOVER.value
     if candidate == CAR.POLESTAR_2:
       safety_param |= VolvoSafetyFlags.LCA2_MOD15.value
     ret.safetyConfigs = [get_safety_config(structs.CarParams.SafetyModel.volvo, safety_param)]

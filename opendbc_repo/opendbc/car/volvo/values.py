@@ -181,6 +181,10 @@ class CarControllerParams:
   # Off: routes 00000041/42, the camera ignored the camera-only Cancel (sent 0.5 s from the standstill, accepted by the
   # panda) and faulted 0.64 s after the standstill as before, and this time the fault latched until an ignition cycle.
   C1_FULLSTOP_HOLD = False
+  # Takeover PoC (VolvoSafetyFlags.C1_TAKEOVER): the camera held in standby the whole drive (AEB off). Read at car start
+  # (interface.py) so the panda gets the param; the car controller then keeps the camera cancelled, tells the car ACC is
+  # active, and generates the ACC frames with the active bit set (0x160 byte 0 bit 5, 0x280 active mode/traction).
+  C1_OP_TAKEOVER_FLAG = "/data/volvo_c1_takeover"
   # Where the full stop ends: below C1_FULLSTOP_PLAN_SPEED the planner's braking alone (the model's stop point, with
   # StarPilot's Stop Distance Adjustment), not the stop decel and C1_OP_STOP_BRAKE_FLOOR, which stopped the car 4-5 m short
   # (routes 00000040-42). The brake flags stay on (at least C1_FULLSTOP_MIN_WANT): the brake module ignored their return

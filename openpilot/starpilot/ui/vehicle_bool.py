@@ -6,7 +6,7 @@ VEHICLE_BOOL_KEYS = frozenset(("AlphaLongitudinalEnabled", "SubaruAvhStartup", "
                               "RemoteStartBootsComma", "HKGRemoteStartBootsComma", "IgnoreIgnitionLine", "TeslaWakeOnCAN",
                               "VolvoC1ResumeAssist", "VolvoC1BrakeTest", "VolvoC1OpBraking", "VolvoC1OpStopBraking",
                               "VolvoNvmeStorage", "VolvoC1OpDeepen", "VolvoC1OpFullStop",
-                              "VolvoC1C3"))
+                              "VolvoC1C3", "VolvoC1Takeover"))
 
 
 def confirmation_question(request):
@@ -78,6 +78,12 @@ def confirmation_question(request):
       return ("Turn on the V40 C3 hold test? At OP's full stop OP tries to hold the car by showing stock ACC as off. " +
               "Test it in an empty car park first; an ACC fault may need an ignition cycle. Always be ready to brake.")
     return "Turn off the C3 hold test? Full stops hand over at the line again."
+  if request.key == "VolvoC1Takeover":
+    if request.value == "On":
+      return ("Turn on the V40 Full ACC takeover PoC? This turns OFF City Safety / AEB the whole time OP is engaged " +
+              "(it still works when OP is off), to hold the car at stops. Test in an empty car park first; disengage " +
+              "with the brake or gas. Takes effect next drive. Always be ready to brake.")
+    return "Turn off the Full ACC takeover PoC? Stock ACC and City Safety / AEB run normally with OP again."
   if request.key == "VolvoNvmeStorage":
     if request.value == "On":
       return ("Record drives to the NVMe drive after the next reboot? If openpilot then reports loggerd not running " +
