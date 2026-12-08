@@ -46,15 +46,18 @@ def from_sm(sm, now_ns: int) -> bool:
 # BRAKE_DELAY_S at the current speed doesn't count: the steady decel is firmer from the start (stop 2 of route
 # 0000002e: 1.33 instead of 1.11) and the car reaches the line slower.
 STOP_LINE_MARGIN_M = 15.0
+# With OP full stop OP brakes to the standstill itself (no handoff at walking pace) and stopped 4-5 m short of the line
+# (routes 00000040-42, "very un-human-like"): a 5 m smaller margin
+FULL_STOP_MARGIN_M = 10.0
 MIN_STOP_DISTANCE_M = 5.0
 BRAKE_DELAY_S = 1.0
 HOLD_NS = 1_000_000_000
 
 
-def stop_decel(v_ego: float, horizon_m: float | None) -> float:
+def stop_decel(v_ego: float, horizon_m: float | None, margin_m: float = STOP_LINE_MARGIN_M) -> float:
   if horizon_m is None or v_ego <= 0.:
     return 0.
-  return v_ego ** 2 / (2. * max(horizon_m - STOP_LINE_MARGIN_M - v_ego * BRAKE_DELAY_S, MIN_STOP_DISTANCE_M))
+  return v_ego ** 2 / (2. * max(horizon_m - margin_m - v_ego * BRAKE_DELAY_S, MIN_STOP_DISTANCE_M))
 
 
 # A mapped traffic light ahead (volvo_signals): the steady decel to stop SIGNAL_SETBACK_M before its map node, allowing
@@ -77,11 +80,13 @@ class StopDecel:
     self.value = 0.
     self.at_ns = 0
 
-  def update(self, now_ns: int, stop_braking: bool, v_ego: float, horizon_m: float | None, signal_m: float = 0.) -> float:
+  def update(self, now_ns: int, stop_braking: bool, v_ego: float, horizon_m: float | None, signal_m: float = 0.,
+             full_stop: bool = False) -> float:
     if not stop_braking:
       self.value, self.at_ns = 0., 0
       return 0.
-    decel = max(stop_decel(v_ego, horizon_m), signal_stop_decel(v_ego, signal_m))
+    margin = FULL_STOP_MARGIN_M if full_stop else STOP_LINE_MARGIN_M
+    decel = max(stop_decel(v_ego, horizon_m, margin), signal_stop_decel(v_ego, signal_m))
     if decel > 0.:
       self.value, self.at_ns = decel, now_ns
     elif now_ns - self.at_ns > HOLD_NS:

@@ -117,3 +117,8 @@ def test_full_stop_alerts_when_no_hold_comes():
 
 def test_no_alert_when_the_driver_goes():
   assert not any(run_stop([{}] * 60 + [{'brake_hold': True}] * 100 + [{'long_active': False}] * 50))
+
+
+def test_full_stop_handoff_alerts_at_the_standstill():
+  # without the hold (C1_FULLSTOP_HOLD off) OP cancels at the standstill: hold the brake at once
+  assert run_handoff(0.05, **{**STOP_HANDOFF, 'v_ego': 0.}, full_stop=True, full_stop_hold=False)

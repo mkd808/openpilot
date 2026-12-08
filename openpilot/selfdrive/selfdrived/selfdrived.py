@@ -113,6 +113,7 @@ class SelfdriveD:
     from openpilot.selfdrive.controls.lib.volvo_resume_shadow import ResumeAssistFlag
     self.volvo_op_braking_flag = ResumeAssistFlag(VolvoCCP.C1_OP_BRAKE_FLAG)  # step 2b's flag file, checked once a second
     self.volvo_full_stop_flag = ResumeAssistFlag(VolvoCCP.C1_OP_FULLSTOP_FLAG)
+    self.volvo_full_stop_hold = VolvoCCP.C1_FULLSTOP_HOLD
     self.ordinary_axis_ack_required = axis_policy_for(self.CP).ordinary_axis_ack_required
     self.aol_cruise_main_required = axis_policy_for(self.CP).cruise_main_required
     self.axis_transport_required = self.aol_replay or self.ordinary_axis_ack_required
@@ -740,7 +741,7 @@ class SelfdriveD:
       planner_fcw |= self.volvo_stop_handoff.update(time.monotonic(), cc.longActive, CS.vEgo, cc.actuators.accel,
                                                     cc.hudControl.stopBraking,
                                                     self.volvo_full_stop_flag.enabled(time.monotonic()), CS.aEgo,
-                                                    CS.brakeHoldActive)
+                                                    CS.brakeHoldActive, self.volvo_full_stop_hold)
     if (planner_fcw or model_fcw) and not self.CP.notCar:
       self.events.add(EventName.fcw)
 

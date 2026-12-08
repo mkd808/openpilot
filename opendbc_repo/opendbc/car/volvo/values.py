@@ -177,7 +177,9 @@ class CarControllerParams:
   # (the camera can't re-engage below 30 km/h, so the driver drives off and sets ACC again), at most C1_C2_MAX_FRAMES.
   # Anything unexpected ends it with the BRAKE alert; openpilot stays engaged C1_C2_END_FRAMES for that.
   # Without C1_FULLSTOP_HOLD: the clean handoff at the standstill (both brake flags on, Cancel, BRAKE).
-  C1_FULLSTOP_HOLD = True
+  # Off: routes 00000041/42, the camera ignored the camera-only Cancel (sent 0.5 s from the standstill, accepted by the
+  # panda) and faulted 0.64 s after the standstill as before, and this time the fault latched until an ignition cycle.
+  C1_FULLSTOP_HOLD = False
   C1_C2_CANCEL_FRAMES = 50  # the camera-only Cancel, while the camera is still active
   C1_C2_MAX_FRAMES = int(58. / DT_CTRL)  # before the panda's 60 s
   C1_C2_END_FRAMES = 100
