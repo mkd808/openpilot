@@ -998,10 +998,6 @@ class FeatureSettingsOwner:
       volvo_resume_capability = volvo_resume.capability(self)
       if volvo_resume_capability is not None:
         rows.append(volvo_resume.row(self, parked, volvo_resume_capability))
-      from openpilot.starpilot.car.volvo import brake_test_settings as volvo_brake_test
-      volvo_brake_test_capability = volvo_brake_test.capability(self)
-      if volvo_brake_test_capability is not None:
-        rows.append(volvo_brake_test.row(self, parked, volvo_brake_test_capability))
       from openpilot.starpilot.car.volvo import op_braking_settings as volvo_op_braking
       volvo_op_braking_capability = volvo_op_braking.capability(self)
       if volvo_op_braking_capability is not None:
@@ -1018,14 +1014,6 @@ class FeatureSettingsOwner:
       volvo_op_fullstop_capability = volvo_op_fullstop.capability(self)
       if volvo_op_fullstop_capability is not None:
         rows.append(volvo_op_fullstop.row(self, parked, volvo_op_fullstop_capability))
-      from openpilot.starpilot.car.volvo import op_c3_settings as volvo_c3
-      volvo_c3_capability = volvo_c3.capability(self)
-      if volvo_c3_capability is not None:
-        rows.append(volvo_c3.row(self, parked, volvo_c3_capability))
-      from openpilot.starpilot.car.volvo import op_takeover_settings as volvo_tko
-      volvo_tko_capability = volvo_tko.capability(self)
-      if volvo_tko_capability is not None:
-        rows.append(volvo_tko.row(self, parked, volvo_tko_capability))
       from openpilot.starpilot.car.volvo import nvme_storage_settings as volvo_nvme
       volvo_nvme_capability = volvo_nvme.capability(self)
       if volvo_nvme_capability is not None:
@@ -1529,9 +1517,6 @@ class FeatureSettingsOwner:
     if key == "VolvoC1ResumeAssist":
       from openpilot.starpilot.car.volvo.resume_assist_settings import apply
       return apply(self, request)
-    if key == "VolvoC1BrakeTest":
-      from openpilot.starpilot.car.volvo.brake_test_settings import apply
-      return apply(self, request)
     if key == "VolvoC1OpBraking":
       from openpilot.starpilot.car.volvo.op_braking_settings import apply
       return apply(self, request)
@@ -1543,12 +1528,6 @@ class FeatureSettingsOwner:
       return apply(self, request)
     if key == "VolvoC1OpFullStop":
       from openpilot.starpilot.car.volvo.op_fullstop_settings import apply
-      return apply(self, request)
-    if key == "VolvoC1C3":
-      from openpilot.starpilot.car.volvo.op_c3_settings import apply
-      return apply(self, request)
-    if key == "VolvoC1Takeover":
-      from openpilot.starpilot.car.volvo.op_takeover_settings import apply
       return apply(self, request)
     if key == "VolvoNvmeStorage":
       from openpilot.starpilot.car.volvo.nvme_storage_settings import apply
