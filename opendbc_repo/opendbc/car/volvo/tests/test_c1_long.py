@@ -1303,6 +1303,22 @@ def test_no_full_stop_behind_a_lead_or_without_its_toggle(stop_flag):
   assert drive.cc.c1_fs_stage == 0
 
 
+def test_full_stop_ends_on_the_planner(fullstop_flags):
+  # below 20 km/h the planner's braking (the model's stop point), the flags kept on even when it barely brakes
+  drive = Drive(param=50)
+  stop_brake(drive, 200, v_ego=6.)
+  out = stop_brake(drive, 300, v_ego=4., accel=-0.2, stop_decel=1.5)
+  assert drive.cc.c1_ob_active and braking(out) and -9 < fs_bits(out)[3] < 0  # not the -0.8 floor or the stop decel
+  out = stop_brake(drive, 300, v_ego=4., accel=-1.2, stop_decel=0.5)
+  assert fs_bits(out)[3] <= -12  # firmer when the planner is
+
+
+def test_without_full_stop_the_stop_floor_stays(stop_flag):
+  drive = Drive(param=50)
+  out = stop_brake(drive, 300, v_ego=5., accel=-0.2, stop_decel=0.)
+  assert braking(out) and (out[FSM2][7] & 0x7F) - 64 <= -9
+
+
 def test_full_stop_keeps_braking_through_an_overshoot(fullstop_flags):
   # route 0000003f at 161.7 s: braking at -2.3 for -1.5, the flags dropped and the brake module ignored their return
   drive = Drive(param=50)
