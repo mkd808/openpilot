@@ -1014,6 +1014,10 @@ class FeatureSettingsOwner:
       volvo_op_fullstop_capability = volvo_op_fullstop.capability(self)
       if volvo_op_fullstop_capability is not None:
         rows.append(volvo_op_fullstop.row(self, parked, volvo_op_fullstop_capability))
+      from openpilot.starpilot.car.volvo import op_takeover_settings as volvo_op_takeover
+      volvo_op_takeover_capability = volvo_op_takeover.capability(self)
+      if volvo_op_takeover_capability is not None:
+        rows.append(volvo_op_takeover.row(self, parked, volvo_op_takeover_capability))
       from openpilot.starpilot.car.volvo import nvme_storage_settings as volvo_nvme
       volvo_nvme_capability = volvo_nvme.capability(self)
       if volvo_nvme_capability is not None:
@@ -1528,6 +1532,9 @@ class FeatureSettingsOwner:
       return apply(self, request)
     if key == "VolvoC1OpFullStop":
       from openpilot.starpilot.car.volvo.op_fullstop_settings import apply
+      return apply(self, request)
+    if key == "VolvoC1Takeover":
+      from openpilot.starpilot.car.volvo.op_takeover_settings import apply
       return apply(self, request)
     if key == "VolvoNvmeStorage":
       from openpilot.starpilot.car.volvo.nvme_storage_settings import apply
