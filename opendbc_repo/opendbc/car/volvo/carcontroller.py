@@ -61,6 +61,8 @@ class CarController(CarControllerBase):
     self.c1_c3_armed = False  # C3: the camera shown the ECM's ACC state off (C1_OP_C3_FLAG)
     self.c1_tko_armed = False  # takeover armed (C1_OP_TAKEOVER_FLAG)
     self.c1_tko_scoped = False  # eucd_p3: the camera in standby only for the low-speed stop (AEB on above C1_SCOPED_ENTER_SPEED)
+    self.c1_lt_max_bstat = 0  # v40aeb0 latch test: max 0x1B0 BrakeStatus seen during a full-stop/takeover hold attempt
+    self.c1_lt_latched = False  # v40aeb0 latch test: did BrakeHold latch during this attempt
     self.c1_tpl_160 = None  # the camera's last clean ACTIVE 0x160/0x280 (replayed in the standby hold so the brake module
     self.c1_tpl_280 = None  # latches, as it does for a real active stop; built from the standby frame it would not)
     self.c1_resync_frame = None  # eucd_p3: the frame a scoped stop drove off, within which OP re-engages the camera
@@ -315,6 +317,11 @@ class CarController(CarControllerBase):
 
   def _c1_fs_go(self, stage: int, CS, why: str) -> None:
     carlog.warning(f"volvo_c1_fullstop {self.c1_fs_stage}->{stage} ({why}) at {CS.out.vEgo * 3.6:.1f} km/h")
+    if stage in (0, 5) and self.c1_fs_stage >= 2:
+      # v40aeb0 latch test: did this hold attempt drive the BCM through BrakeStatus 5 (ACC braking) and latch BrakeHold?
+      carlog.warning(f"volvo_c1_latchtest max_BrakeStatus={self.c1_lt_max_bstat} latched={self.c1_lt_latched} "
+                     f"camera_standby(c2)={self.c1_c2} takeover={self.c1_tko_armed}")
+      self.c1_lt_max_bstat, self.c1_lt_latched = 0, False
     self.c1_fs_stage, self.c1_fs_frame = stage, self.frame
     if (stage == 3 and self._c1_hold_mode()) or (stage == 2 and self.c1_c3_armed):
       CS.c1_c2_hold = True  # from here on ACC counts as active (the camera drops to standby: C2/C3)
@@ -339,6 +346,9 @@ class CarController(CarControllerBase):
     v = CS.out.vEgo
     stopped = CS.out.standstill or v < 0.1
     hold = bool(getattr(CS, "c1_brake_hold", False))
+    if s in (1, 2, 3, 4):  # v40aeb0 latch test: track the BCM's BrakeStatus and whether the hold latched across the attempt
+      self.c1_lt_max_bstat = max(self.c1_lt_max_bstat, int(getattr(CS, "c1_brake_status", 0)))
+      self.c1_lt_latched = self.c1_lt_latched or hold
     if self.c1_c2_end is not None and self.frame >= self.c1_c2_end:
       CS.c1_c2_hold, self.c1_c2_end = False, None
     if not CC.longActive or CS.out.gasPressed or CS.out.brakePressed or not self.c1_fs_armed:

@@ -17,6 +17,7 @@ class CarState(CarStateBase):
     self.c1_msg_pscm = {}
     self.c1_lka_torque = 0
     self.c1_brake_hold = False  # stock ACC holding the car at standstill (0x1B0 byte 2 bit 6)
+    self.c1_brake_status = 0  # 0x1B0 BrakeStatus (byte 2 bits 2-0): 5 ACC braking, 1 stopping/standstill, 0 none (v40aeb0)
     # Phase C2 (CarControllerParams.C1_FULLSTOP_HOLD): set by the car controller while OP holds the car after its own stop
     # with the camera in standby; ACC then counts as active, as OP tells the car (volvo_c1.h VOLVO_C1_C2_MAX_US)
     self.c1_c2_hold = False
@@ -87,6 +88,7 @@ class CarState(CarStateBase):
     # While stock ACC brakes or holds the car it trips the same pressure bits as the pedal. Ignore them then, same as
     # volvo_c1.h. A pedal tap makes ACC cancel, which clears the ACC-owned state. See volvo_c1_acc_owns_brake.
     brake_status = int(cp.vl["BrakeMessages"]["BrakeStatus"])
+    self.c1_brake_status = brake_status  # v40aeb0 latch test: the BCM must reach 5 (ACC braking) before it will latch a hold
     self.c1_brake_hold = bool(cp.vl["BrakeMessages"]["BrakeHold"])
     self.c1_brake_pressure = int(cp.vl["BrakeMessages"]["BrakePress0"])
     self.c1_cam_acc_active = bool(cp_cam.vl["FSM0"]["ACCStatusActive"])
