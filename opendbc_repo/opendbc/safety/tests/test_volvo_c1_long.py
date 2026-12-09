@@ -1,0 +1,894 @@
+"""V40 (C1) experimental OP longitudinal, drive and coast only (safety param flag 16): OP's 0x160/0x280 are the camera's
+own recent frames with only the request or the mode and traction replaced, and the camera keeps the brakes."""
+import unittest
+from opendbc.can import CANPacker
+from opendbc.safety.tests.libsafety import libsafety_py
+from opendbc.safety.tests.test_volvo_c1 import packet
+
+lib = libsafety_py.libsafety
+packer = CANPacker('volvo_v40_2017_pt')
+VOLVO = 36
+C1 = 2
+C1_LONG = 2 | 16
+ACC_REQUEST, ACC_MODE = 0x160, 0x280
+
+# stock camera frames, route 7c7d3d5e5ff31d51/0000000d
+REQUEST = bytes.fromhex("b000dd54cfd001af")  # ACC active, request raw 47
+REQUEST_MASKED = bytes.fromhex("20000814cf00012f")
+REQUEST_BRAKE = bytes.fromhex("9000fd5433f001a5")  # hydraulic brake flags set
+MODE_DRIVE = bytes.fromhex("40000000001dde62")
+MODE_COAST = bytes.fromhex("400000000002dda3")
+MODE_BRAKE = bytes.fromhex("400000000015dc00")
+
+
+def with_request(dat: bytes, counts: int) -> bytes:
+  return dat[:7] + bytes([(dat[7] & 0x80) | (counts + 64)])
+
+
+def with_mode(dat: bytes, mode: int, traction: int) -> bytes:
+  return dat[:6] + bytes([(dat[6] & 0xFC) | mode, traction & 0xFF])
+
+
+class TestVolvoC1Long(unittest.TestCase):
+  def setUp(self, param=C1_LONG):
+    lib.set_alternative_experience(0)
+    self.assertEqual(0, lib.set_safety_hooks(VOLVO, param))
+    lib.init_tests()
+    lib.set_timer(1_000_000)
+
+  def _cam(self, addr, dat):
+    lib.safety_rx_hook(packet((addr, dat, 2)))
+
+  def _tx(self, addr, dat):
+    return lib.safety_tx_hook(packet((addr, dat, 0)))
+
+  def _engage(self):
+    lib.set_controls_allowed(True)
+
+  def test_param_admitted_and_stock_profile_unchanged(self):
+    self.setUp(C1)
+    self._engage()
+    self._cam(ACC_REQUEST, REQUEST)
+    self._cam(ACC_MODE, MODE_DRIVE)
+    self.assertFalse(self._tx(ACC_REQUEST, REQUEST))
+    self.assertFalse(self._tx(ACC_MODE, MODE_DRIVE))
+    for addr in (ACC_REQUEST, ACC_MODE):
+      self.assertEqual(0, lib.safety_fwd_hook(2, addr))
+
+  def test_forwarding_blocked_only_while_op_sends(self):
+    # route 00000026: card crashed at the engage and sent nothing, the camera's frames stayed blocked and the camera
+    # latched its ACC fault. They are held back only while OP's own copies keep coming.
+    for allowed in (False, True):
+      self.setUp()
+      lib.set_controls_allowed(allowed)
+      for addr in (ACC_REQUEST, ACC_MODE):
+        self.assertEqual(0, lib.safety_fwd_hook(2, addr))  # OP hasn't sent: the camera's frames go through
+        self.assertEqual(2, lib.safety_fwd_hook(0, addr))
+      self.assertEqual(0, lib.safety_fwd_hook(2, 0x30))
+      self.assertEqual(-1, lib.safety_fwd_hook(2, 0xD0))  # steering stays OP's, as before
+    self._cam(ACC_REQUEST, REQUEST)
+    self._cam(ACC_MODE, MODE_DRIVE)
+    self.assertTrue(self._tx(ACC_REQUEST, with_request(REQUEST, 0)))
+    self.assertEqual(-1, lib.safety_fwd_hook(2, ACC_REQUEST))
+    self.assertEqual(0, lib.safety_fwd_hook(2, ACC_MODE))  # each message on its own
+    self.assertTrue(self._tx(ACC_MODE, with_mode(MODE_DRIVE, 2, 0)))
+    self.assertEqual(-1, lib.safety_fwd_hook(2, ACC_MODE))
+    lib.set_timer(1_050_000)
+    self.assertEqual(-1, lib.safety_fwd_hook(2, ACC_REQUEST))
+    lib.set_timer(1_050_001)  # OP went quiet for longer than a missed frame
+    for addr in (ACC_REQUEST, ACC_MODE):
+      self.assertEqual(0, lib.safety_fwd_hook(2, addr))
+    self._cam(ACC_REQUEST, REQUEST)
+    self.assertFalse(self._tx(ACC_REQUEST, REQUEST_BRAKE))  # a refused frame doesn't count as OP sending
+    self.assertEqual(0, lib.safety_fwd_hook(2, ACC_REQUEST))
+
+  def test_no_forwarding_block_without_controls(self):
+    self._engage()
+    self._cam(ACC_REQUEST, REQUEST)
+    self.assertTrue(self._tx(ACC_REQUEST, with_request(REQUEST, 0)))
+    lib.set_controls_allowed(False)
+    self.assertEqual(0, lib.safety_fwd_hook(2, ACC_REQUEST))
+
+  def test_gas_hands_back_to_the_camera(self):
+    self._engage()
+    self._cam(ACC_REQUEST, REQUEST)
+    lib.safety_rx_hook(packet(packer.make_can_msg('PedalandBrake', 0, {'AccPedal': 10})))
+    self.assertTrue(lib.get_gas_pressed_prev())
+    self.assertEqual(0, lib.safety_fwd_hook(2, ACC_REQUEST))
+    self.assertFalse(self._tx(ACC_REQUEST, with_request(REQUEST, 0)))
+
+  def test_no_tx_without_controls(self):
+    self._cam(ACC_REQUEST, REQUEST)
+    self._cam(ACC_MODE, MODE_DRIVE)
+    self.assertFalse(self._tx(ACC_REQUEST, REQUEST))
+    self.assertFalse(self._tx(ACC_MODE, MODE_DRIVE))
+
+  def test_request_limits(self):
+    self._engage()
+    self._cam(ACC_REQUEST, REQUEST)
+    for counts in range(-64, 64):
+      with self.subTest(counts=counts):
+        unchanged = counts == -17  # the camera's own frame (raw 47) may go back as it is
+        self.assertEqual(-7 <= counts <= 25 or unchanged, bool(self._tx(ACC_REQUEST, with_request(REQUEST, counts))))
+
+  def test_request_only_replaces_the_request_bits(self):
+    self._engage()
+    self._cam(ACC_REQUEST, REQUEST)
+    self._cam(ACC_REQUEST, REQUEST_MASKED)
+    self.assertTrue(self._tx(ACC_REQUEST, with_request(REQUEST_MASKED, 5)))
+    for byte in range(8):
+      for bit in range(8):
+        if byte == 7 and bit < 7:
+          continue
+        dat = bytearray(with_request(REQUEST, 5))
+        dat[byte] ^= 1 << bit
+        with self.subTest(byte=byte, bit=bit):
+          self.assertFalse(self._tx(ACC_REQUEST, bytes(dat)))
+
+  def test_camera_keeps_the_brakes(self):
+    self._engage()
+    self._cam(ACC_REQUEST, REQUEST_BRAKE)
+    self.assertTrue(self._tx(ACC_REQUEST, REQUEST_BRAKE))
+    for counts in (-7, 0, 5):
+      self.assertFalse(self._tx(ACC_REQUEST, with_request(REQUEST_BRAKE, counts)))
+    self._cam(ACC_MODE, MODE_BRAKE)
+    self.assertTrue(self._tx(ACC_MODE, MODE_BRAKE))
+    self.assertFalse(self._tx(ACC_MODE, with_mode(MODE_BRAKE, 1, -20)))
+    self.assertFalse(self._tx(ACC_MODE, with_mode(MODE_BRAKE, 2, 20)))
+
+  def test_camera_keeps_the_brakes_with_either_flag(self):
+    # the camera has the brakes when either hydraulic flag is set, not only when both are
+    for byte in (2, 5):
+      self.setUp()
+      self._engage()
+      cam = bytearray(REQUEST)
+      cam[byte] |= 0x20
+      self._cam(ACC_REQUEST, bytes(cam))
+      self.assertTrue(self._tx(ACC_REQUEST, bytes(cam)))
+      for counts in (-7, 0, 5):
+        with self.subTest(byte=byte, counts=counts):
+          self.assertFalse(self._tx(ACC_REQUEST, with_request(bytes(cam), counts)))
+
+  def test_brake_flags_are_bit_5_only(self):
+    # other bits in the two flag bytes aren't brake flags: OP may still replace the request
+    self._engage()
+    cam = bytearray(REQUEST)  # byte 2 bit 0 is already set
+    cam[5] |= 0x01
+    self._cam(ACC_REQUEST, bytes(cam))
+    self.assertTrue(self._tx(ACC_REQUEST, with_request(bytes(cam), 5)))
+
+  def test_mode_and_traction(self):
+    self._engage()
+    self._cam(ACC_MODE, MODE_DRIVE)
+    for traction in range(256):
+      with self.subTest(traction=traction):
+        self.assertEqual(traction <= 186, bool(self._tx(ACC_MODE, with_mode(MODE_DRIVE, 2, traction))))
+        self.assertEqual(traction >= 0x81, bool(self._tx(ACC_MODE, with_mode(MODE_DRIVE, 1, traction))))
+        self.assertFalse(self._tx(ACC_MODE, with_mode(MODE_DRIVE, 0, traction)))  # OP never picks brake mode
+        self.assertFalse(self._tx(ACC_MODE, with_mode(MODE_DRIVE, 3, traction)))
+    self._cam(ACC_MODE, MODE_COAST)
+    self.assertTrue(self._tx(ACC_MODE, with_mode(MODE_COAST, 2, 50)))
+    for byte in range(7):
+      for bit in range(8):
+        if byte == 6 and bit < 2:
+          continue
+        dat = bytearray(with_mode(MODE_DRIVE, 2, 50))
+        dat[byte] ^= 1 << bit
+        with self.subTest(byte=byte, bit=bit):
+          self.assertFalse(self._tx(ACC_MODE, bytes(dat)))
+
+  def test_camera_frames_expire(self):
+    self._engage()
+    self._cam(ACC_REQUEST, REQUEST)
+    self._cam(ACC_MODE, MODE_DRIVE)
+    lib.set_timer(1_100_000)
+    self.assertTrue(self._tx(ACC_REQUEST, with_request(REQUEST, 0)))
+    self.assertTrue(self._tx(ACC_MODE, with_mode(MODE_DRIVE, 2, 0)))
+    lib.set_timer(1_100_001)
+    self.assertFalse(self._tx(ACC_REQUEST, with_request(REQUEST, 0)))
+    self.assertFalse(self._tx(ACC_MODE, with_mode(MODE_DRIVE, 2, 0)))
+
+  def test_no_camera_frame_no_tx(self):
+    self._engage()
+    self.assertFalse(self._tx(ACC_REQUEST, REQUEST))
+    self.assertFalse(self._tx(ACC_MODE, MODE_DRIVE))
+
+  def test_wrong_bus(self):
+    self._engage()
+    self._cam(ACC_REQUEST, REQUEST)
+    self.assertFalse(lib.safety_tx_hook(packet((ACC_REQUEST, REQUEST, 2))))
+    self.assertFalse(lib.safety_tx_hook(packet((ACC_REQUEST, REQUEST[:7], 0))))
+
+
+C1_BRAKE_TEST = C1_LONG | 32
+
+
+def with_flags(dat: bytes, a: int, b: int) -> bytes:
+  out = bytearray(dat)
+  out[2] = (out[2] & 0xDF) | (0x20 * a)
+  out[5] = (out[5] & 0xDF) | (0x20 * b)
+  return bytes(out)
+
+
+class TestVolvoC1BrakeTest(TestVolvoC1Long):
+  """Brake-test branch (flag 32 with 16): OP may also brake lightly the way the camera does, never while it brakes.
+  Inherits the long tests that hold with the flag; the ones that change are overridden below."""
+  def setUp(self, param=C1_BRAKE_TEST):
+    super().setUp(param)
+
+  def test_param_admitted_and_stock_profile_unchanged(self):
+    self.assertEqual(0, lib.set_safety_hooks(VOLVO, C1_BRAKE_TEST))
+    self.assertEqual(-1, lib.set_safety_hooks(VOLVO, C1 | 32))  # the brake test needs long
+
+  def test_request_limits(self):
+    self._engage()
+    self._cam(ACC_REQUEST, REQUEST)
+    for counts in range(-64, 64):
+      with self.subTest(counts=counts):
+        unchanged = counts == -17
+        self.assertEqual(-28 <= counts <= 25 or unchanged, bool(self._tx(ACC_REQUEST, with_request(REQUEST, counts))))
+
+  def test_request_only_replaces_the_request_bits(self):
+    # as in step 1, except that the two flags may now change together
+    self._engage()
+    self._cam(ACC_REQUEST, REQUEST)
+    for byte in range(8):
+      for bit in range(8):
+        if (byte == 7 and bit < 7) or (byte in (2, 5) and bit == 5):
+          continue
+        dat = bytearray(with_request(REQUEST, -5))
+        dat[byte] ^= 1 << bit
+        with self.subTest(byte=byte, bit=bit):
+          self.assertFalse(self._tx(ACC_REQUEST, bytes(dat)))
+
+  def test_op_brake_flags(self):
+    self._engage()
+    self._cam(ACC_REQUEST, REQUEST)
+    for counts in range(-20, 10):
+      for a, b in ((0, 0), (1, 1), (1, 0), (0, 1)):
+        unchanged = counts == -17 and (a, b) == (0, 0)  # the camera's own frame (raw 47)
+        expected = unchanged or (-28 <= counts <= 25 and ((a, b) == (0, 0) or ((a, b) == (1, 1) and counts <= 0)))
+        with self.subTest(counts=counts, flags=(a, b)):
+          self.assertEqual(expected, bool(self._tx(ACC_REQUEST, with_flags(with_request(REQUEST, counts), a, b))))
+
+  def test_no_op_braking_while_the_camera_brakes(self):
+    self._engage()
+    self._cam(ACC_REQUEST, REQUEST_BRAKE)
+    for counts in (-13, -7, 0):
+      self.assertFalse(self._tx(ACC_REQUEST, with_request(REQUEST_BRAKE, counts)))
+    self._cam(ACC_MODE, MODE_BRAKE)
+    self.assertFalse(self._tx(ACC_MODE, with_mode(MODE_BRAKE, 1, -20)))
+
+  def test_mode_and_traction(self):
+    self._engage()
+    self._cam(ACC_MODE, MODE_DRIVE)
+    for traction in range(256):
+      with self.subTest(traction=traction):
+        self.assertEqual(traction <= 186, bool(self._tx(ACC_MODE, with_mode(MODE_DRIVE, 2, traction))))
+        self.assertEqual(traction >= 0x81, bool(self._tx(ACC_MODE, with_mode(MODE_DRIVE, 1, traction))))
+        self.assertEqual(traction == 0, bool(self._tx(ACC_MODE, with_mode(MODE_DRIVE, 0, traction))))  # OP brake mode
+        self.assertFalse(self._tx(ACC_MODE, with_mode(MODE_DRIVE, 3, traction)))
+
+
+def with_target(dat: bytes, kph: int) -> bytes:
+  return dat[:5] + bytes([kph]) + dat[6:]
+
+
+class TestVolvoC1Deepen(unittest.TestCase):
+  """Stage B: while the camera brakes, OP may deepen its request in the camera's own frame, never lessen it."""
+  def setUp(self, param=C1_BRAKE_TEST):
+    lib.set_alternative_experience(0)
+    self.assertEqual(0, lib.set_safety_hooks(VOLVO, param))
+    lib.init_tests()
+    lib.set_timer(1_000_000)
+    lib.set_controls_allowed(True)
+    self.cam = with_request(REQUEST_BRAKE, -10)  # the camera braking gently, flags on (-0.8)
+    lib.safety_rx_hook(packet((ACC_REQUEST, self.cam, 2)))
+
+  def _tx(self, dat):
+    return bool(lib.safety_tx_hook(packet((ACC_REQUEST, dat, 0))))
+
+  def test_deeper_allowed(self):
+    for counts in (-10, -15, -22, -28):
+      self.assertTrue(self._tx(with_request(self.cam, counts)), counts)
+
+  def test_never_weaker(self):
+    for counts in (-9, -5, 0, 10):
+      self.assertFalse(self._tx(with_request(self.cam, counts)), counts)
+
+  def test_not_beyond_the_brake_limit(self):
+    self.assertFalse(self._tx(with_request(self.cam, -29)))
+
+  def test_only_the_cameras_own_frame(self):
+    no_flags = with_flags(with_request(self.cam, -15), 0, 0)
+    self.assertFalse(self._tx(no_flags))  # flags dropped: not the camera's braking frame
+    other = bytes([self.cam[0], self.cam[1] ^ 0x01]) + with_request(self.cam, -15)[2:]
+    self.assertFalse(self._tx(other))
+
+  def test_not_without_the_brake_test_permission(self):
+    self.setUp(C1_LONG)
+    self.assertFalse(self._tx(with_request(self.cam, -15)))
+    self.assertTrue(self._tx(self.cam))  # the unchanged copy as before
+
+
+def stopping(dat: bytes, a: int, b: int, counts: int, bit: int = 0x08) -> bytes:
+  out = with_flags(with_request(dat, counts), a, b)
+  return bytes([out[0] | bit]) + out[1:]
+
+
+class TestVolvoC1FullStop(unittest.TestCase):
+  """Phase C: below 5 km/h OP may set the camera's stopping bit with flag B on; at a standstill drop flag A (hold)."""
+  def setUp(self, param=C1_BRAKE_TEST):
+    lib.set_alternative_experience(0)
+    self.assertEqual(0, lib.set_safety_hooks(VOLVO, param))
+    lib.init_tests()
+    lib.set_timer(1_000_000)
+    lib.set_controls_allowed(True)
+    lib.safety_rx_hook(packet((ACC_REQUEST, REQUEST, 2)))  # the camera not braking, no stopping bit
+
+  def _speed(self, kph):
+    for _ in range(6):
+      lib.safety_rx_hook(packet(packer.make_can_msg('VehicleSpeed1', 0, {'VehicleSpeed': kph})))
+
+  def _tx(self, dat):
+    return bool(lib.safety_tx_hook(packet((ACC_REQUEST, dat, 0))))
+
+  def test_stopping_bit_below_5_kph_while_braking(self):
+    self._speed(3)
+    self.assertTrue(self._tx(stopping(REQUEST, 1, 1, -5)))
+    self.assertTrue(self._tx(stopping(REQUEST, 1, 1, 0)))
+
+  def test_stopping_bit_refused(self):
+    self._speed(20)
+    self.assertFalse(self._tx(stopping(REQUEST, 1, 1, -5)))  # at speed
+    self._speed(3)
+    self.assertFalse(self._tx(stopping(REQUEST, 0, 0, -5)))  # not braking
+    self.assertFalse(self._tx(stopping(REQUEST, 1, 1, 3)))  # asking to accelerate
+    self.assertFalse(self._tx(stopping(REQUEST, 1, 1, -5, bit=0x04)))  # another bit of byte 0
+
+  def test_hold_pattern_only_at_a_standstill(self):
+    self._speed(0)
+    self.assertTrue(self._tx(stopping(REQUEST, 0, 1, 0)))  # the camera's hold: flag A off, B on, zero request
+    self.assertFalse(self._tx(stopping(REQUEST, 0, 1, -3)))  # not with a request
+    self.assertFalse(self._tx(with_flags(REQUEST, 0, 1)))  # not without the stopping bit
+    self._speed(3)
+    self.assertFalse(self._tx(stopping(REQUEST, 0, 1, 0)))  # not while moving
+
+  def test_not_without_the_brake_test_permission(self):
+    self.setUp(C1_LONG)
+    self._speed(3)
+    self.assertFalse(self._tx(stopping(REQUEST, 1, 1, -5)))
+
+
+class TestVolvoC1BrakeTarget(unittest.TestCase):
+  """Test 5: in OP's brake mode 0x280 byte 5 (SpeedTarget) may be lowered below the camera's, never raised."""
+  def setUp(self, param=C1_BRAKE_TEST):
+    self.assertEqual(0, lib.set_safety_hooks(VOLVO, param))
+    lib.init_tests()
+    lib.set_timer(1_000_000)
+    lib.set_controls_allowed(True)
+    lib.safety_rx_hook(packet((ACC_REQUEST, REQUEST, 2)))  # camera not braking hydraulically
+
+  def _tx(self, dat):
+    return bool(lib.safety_tx_hook(packet((ACC_MODE, dat, 0))))
+
+  def test_lower_target_in_brake_mode(self):
+    lib.safety_rx_hook(packet((ACC_MODE, MODE_DRIVE, 2)))  # camera target 0x1d = 29 km/h
+    brake = with_mode(MODE_DRIVE, 0, 0)
+    for kph in range(64):
+      with self.subTest(kph=kph):
+        self.assertEqual(kph <= 29, self._tx(with_target(brake, kph)))
+
+  def test_target_floor_follows_the_current_speed(self):
+    # at 54 km/h OP may aim no lower than 54 - 17 = 37, never the camera's hard-stop 0-2
+    for _ in range(6):
+      lib.safety_rx_hook(packet(packer.make_can_msg('VehicleSpeed1', 0, {'VehicleSpeed': 54})))
+    lib.safety_rx_hook(packet((ACC_MODE, with_target(MODE_DRIVE, 60), 2)))
+    brake = with_mode(with_target(MODE_DRIVE, 60), 0, 0)
+    for kph in range(61):
+      with self.subTest(kph=kph):
+        self.assertEqual(kph >= 37, self._tx(with_target(brake, kph)))
+
+  def test_target_only_in_brake_mode(self):
+    lib.safety_rx_hook(packet((ACC_MODE, MODE_DRIVE, 2)))
+    self.assertFalse(self._tx(with_target(with_mode(MODE_DRIVE, 1, -20), 10)))
+    self.assertFalse(self._tx(with_target(with_mode(MODE_DRIVE, 2, 20), 10)))
+
+  def test_target_over_camera_engine_braking_but_not_hydraulic(self):
+    lib.safety_rx_hook(packet((ACC_MODE, MODE_BRAKE, 2)))  # camera brake mode, target 0x15 = 21
+    self.assertTrue(self._tx(with_target(MODE_BRAKE, 10)))  # camera only engine-braking
+    lib.safety_rx_hook(packet((ACC_REQUEST, REQUEST_BRAKE, 2)))
+    self.assertFalse(self._tx(with_target(MODE_BRAKE, 10)))  # camera braking hydraulically: its frame only
+    self.assertTrue(self._tx(MODE_BRAKE))
+
+  def test_not_without_the_brake_test_flag(self):
+    self.setUp(C1_LONG)
+    lib.safety_rx_hook(packet((ACC_MODE, MODE_DRIVE, 2)))
+    self.assertFalse(self._tx(with_target(with_mode(MODE_DRIVE, 0, 0), 10)))
+
+
+# car 0x1B0 frames, route 00000019: ACC braking (status 5, pressure 51/36), driving, and a driver's braking (status 0, pressure)
+BRAKE_ACC = bytes.fromhex("fc33a5020024c000")
+BRAKE_NONE = bytes.fromhex("fc00a0000000c000")
+BRAKE_DRIVER = bytes.fromhex("fc3ba003002ac000")
+BRAKE_MSGS = 0x1B0
+
+
+def masked(dat: bytes) -> bytes:
+  out = bytearray(dat)
+  out[0] &= 0xFC
+  out[1] = 0
+  out[2] &= 0xF8
+  out[4] &= 0xFC
+  out[5] = 0
+  return bytes(out)
+
+
+class TestVolvoC1BrakeRelay(unittest.TestCase):
+  """Test 2: while OP brakes, OP may relay the car's 0x1B0 to the camera with the ACC braking status and pressures zeroed."""
+  def setUp(self, param=C1_BRAKE_TEST):
+    lib.set_alternative_experience(0)
+    self.assertEqual(0, lib.set_safety_hooks(VOLVO, param))
+    lib.init_tests()
+    lib.set_timer(1_000_000)
+    lib.set_controls_allowed(True)
+    lib.safety_rx_hook(packet((ACC_REQUEST, REQUEST, 2)))
+
+  def _car(self, dat):
+    lib.safety_rx_hook(packet((BRAKE_MSGS, dat, 0)))
+
+  def _relay(self, dat):
+    return bool(lib.safety_tx_hook(packet((BRAKE_MSGS, dat, 2))))
+
+  def _op_brakes(self):
+    self.assertTrue(lib.safety_tx_hook(packet((ACC_REQUEST, with_flags(with_request(REQUEST, -12), 1, 1), 0))))
+
+  def test_only_after_op_braked(self):
+    self._car(BRAKE_ACC)
+    self.assertFalse(self._relay(masked(BRAKE_ACC)))
+    self._op_brakes()
+    self.assertTrue(self._relay(masked(BRAKE_ACC)))
+    self.assertTrue(self._relay(BRAKE_ACC))  # unchanged is fine too
+
+  def test_window_after_op_braking(self):
+    self._op_brakes()
+    lib.set_timer(1_300_000)
+    self._car(BRAKE_ACC)
+    self.assertTrue(self._relay(masked(BRAKE_ACC)))
+    lib.set_timer(1_300_001)
+    self._car(BRAKE_ACC)
+    self.assertFalse(self._relay(masked(BRAKE_ACC)))
+
+  def test_never_hides_a_drivers_braking(self):
+    self._op_brakes()
+    self._car(BRAKE_DRIVER)
+    self.assertTrue(self._relay(BRAKE_DRIVER))
+    self.assertFalse(self._relay(masked(BRAKE_DRIVER)))
+
+  def test_only_the_braking_fields_change(self):
+    self._op_brakes()
+    self._car(BRAKE_ACC)
+    keep = (0xFC, 0x00, 0xF8, 0xFF, 0xFC, 0x00, 0xFF, 0xFF)
+    for byte in range(8):
+      for bit in range(8):
+        if not keep[byte] >> bit & 1:
+          continue
+        dat = bytearray(masked(BRAKE_ACC))
+        dat[byte] ^= 1 << bit
+        with self.subTest(byte=byte, bit=bit):
+          self.assertFalse(self._relay(bytes(dat)))
+    partly = bytearray(masked(BRAKE_ACC))
+    partly[1] = BRAKE_ACC[1]  # one pressure left in: all three fields zero together or none
+    self.assertFalse(self._relay(bytes(partly)))
+
+  def test_car_frames_expire(self):
+    self._op_brakes()
+    self._car(BRAKE_ACC)
+    lib.set_timer(1_100_001)
+    lib.safety_rx_hook(packet((ACC_REQUEST, REQUEST, 2)))  # a fresh camera frame, but the car's 0x1B0 is now stale
+    self._op_brakes()
+    self.assertFalse(self._relay(masked(BRAKE_ACC)))
+
+  def test_not_without_controls_or_on_the_wrong_bus(self):
+    self._op_brakes()
+    self._car(BRAKE_ACC)
+    self.assertFalse(bool(lib.safety_tx_hook(packet((BRAKE_MSGS, masked(BRAKE_ACC), 0)))))
+    lib.set_controls_allowed(False)
+    self.assertFalse(self._relay(masked(BRAKE_ACC)))
+
+  def test_forwarding_pauses_while_op_relays(self):
+    self.assertEqual(2, lib.safety_fwd_hook(0, BRAKE_MSGS))
+    self._op_brakes()
+    self._car(BRAKE_ACC)
+    self.assertTrue(self._relay(masked(BRAKE_ACC)))
+    self.assertEqual(-1, lib.safety_fwd_hook(0, BRAKE_MSGS))
+    lib.set_timer(1_025_001)
+    self.assertEqual(2, lib.safety_fwd_hook(0, BRAKE_MSGS))
+
+  def test_not_without_the_brake_test_flag(self):
+    self.setUp(C1_LONG)
+    self._car(BRAKE_ACC)
+    self.assertFalse(self._relay(masked(BRAKE_ACC)))
+    self.assertFalse(self._relay(BRAKE_ACC))
+
+
+# camera FSM0 (0x30) frames, routes 00000016/0000001b: ACC active, active + tracking, and ACC off (after the fault)
+FSM0_ACTIVE = bytes.fromhex("b1906f000000638e")
+FSM0_OFF = bytes.fromhex("b1906f102000638a")
+FSM0 = 0x30
+
+
+def tracking(dat: bytes) -> bytes:
+  return dat[:7] + bytes([dat[7] | 0x01])
+
+
+class TestVolvoC1Fsm0Relay(TestVolvoC1BrakeRelay):
+  """Test 3: while OP brakes, OP may relay the camera's FSM0 to the car with only ACCStatusTracking set."""
+  def _fsm0(self, dat):
+    lib.safety_rx_hook(packet((FSM0, dat, 2)))
+
+  def _relay0(self, dat):
+    return bool(lib.safety_tx_hook(packet((FSM0, dat, 0))))
+
+  def test_fsm0_only_after_op_braked(self):
+    self._fsm0(FSM0_ACTIVE)
+    self.assertFalse(self._relay0(tracking(FSM0_ACTIVE)))
+    self._op_brakes()
+    self._fsm0(FSM0_ACTIVE)
+    self.assertTrue(self._relay0(tracking(FSM0_ACTIVE)))
+    self.assertTrue(self._relay0(FSM0_ACTIVE))
+
+  def test_fsm0_tracking_only_while_acc_active(self):
+    self._op_brakes()
+    self._fsm0(FSM0_OFF)  # ACC off also ends controls, so nothing goes out, least of all a set tracking bit
+    self.assertFalse(self._relay0(tracking(FSM0_OFF)))
+
+  def test_fsm0_only_the_tracking_bit(self):
+    self._op_brakes()
+    self._fsm0(FSM0_ACTIVE)
+    for byte in range(8):
+      for bit in range(8):
+        if byte == 7 and bit == 0:
+          continue
+        dat = bytearray(tracking(FSM0_ACTIVE))
+        dat[byte] ^= 1 << bit
+        with self.subTest(byte=byte, bit=bit):
+          self.assertFalse(self._relay0(bytes(dat)))
+
+  def test_fsm0_forwarding_pauses_while_op_relays(self):
+    self.assertEqual(0, lib.safety_fwd_hook(2, FSM0))
+    self._op_brakes()
+    self._fsm0(FSM0_ACTIVE)
+    self.assertTrue(self._relay0(tracking(FSM0_ACTIVE)))
+    self.assertEqual(-1, lib.safety_fwd_hook(2, FSM0))
+    lib.set_timer(1_025_001)
+    self.assertEqual(0, lib.safety_fwd_hook(2, FSM0))
+
+  def test_fsm0_not_without_the_brake_test_flag(self):
+    self.setUp(C1_LONG)
+    self._fsm0(FSM0_ACTIVE)
+    self.assertFalse(self._relay0(FSM0_ACTIVE))
+
+
+class TestVolvoC1AccBrakeGrace(unittest.TestCase):
+  """ACC's brake pressure bleeds off after the status clears: while ACC stays active it isn't the driver's for 1 s."""
+  def setUp(self):
+    self.assertEqual(0, lib.set_safety_hooks(VOLVO, C1_LONG))
+    lib.init_tests()
+    lib.set_timer(1_000_000)
+
+  def _state(self, status, pressure, acc_active):
+    lib.safety_rx_hook(packet((FSM0, FSM0_ACTIVE if acc_active else FSM0_OFF, 2)))
+    lib.safety_rx_hook(packet(packer.make_can_msg('BrakeMessages', 0, {'BrakeStatus': status, 'BrakePress0': 60 if pressure else 0})))
+    lib.safety_rx_hook(packet(packer.make_can_msg('PedalandBrake', 0, {'BrakePedalActive': int(pressure)})))
+    return bool(lib.get_brake_pressed_prev())
+
+  def test_pressure_after_acc_braking_is_not_the_driver(self):
+    self.assertFalse(self._state(5, True, True))
+    lib.set_timer(1_500_000)
+    self.assertFalse(self._state(0, True, True))  # route 0000001b at 89.3 s: status 0, pressure still up
+    lib.set_timer(2_400_000)
+    self.assertFalse(self._state(0, True, True))  # 0.9 s after the last status 5 (seen at 1.5 s, before the status 0 frame)
+    lib.set_timer(2_500_001)
+    self.assertTrue(self._state(0, True, True))
+
+  def test_acc_off_ends_the_grace(self):
+    self.assertFalse(self._state(5, True, True))
+    self.assertTrue(self._state(0, True, False))  # the driver's tap cancels ACC
+
+  def test_no_grace_without_acc_braking_first(self):
+    self.assertTrue(self._state(0, True, True))
+
+
+def warning(dat: bytes) -> bytes:
+  return dat[:3] + bytes([dat[3] | 0x03]) + dat[4:]
+
+
+class TestVolvoC1CollisionWarning(TestVolvoC1Fsm0Relay):
+  """City Safety: from the camera's collision warning (FSM0 byte 3 bits 1-0, route 00000030 at 379.1 s) the camera's own
+  0x160, 0x280 and FSM0 reach the car untouched for 3 s, whatever bits its automatic braking uses."""
+  def _op_long(self):
+    self.assertTrue(lib.safety_tx_hook(packet((ACC_REQUEST, with_request(REQUEST, 0), 0))))
+    lib.safety_rx_hook(packet((ACC_MODE, MODE_DRIVE, 2)))
+    self.assertTrue(lib.safety_tx_hook(packet((ACC_MODE, with_mode(MODE_DRIVE, 2, 0), 0))))
+
+  def test_warning_hands_everything_to_the_camera(self):
+    self._fsm0(FSM0_ACTIVE)
+    self._op_long()
+    self.assertEqual(-1, lib.safety_fwd_hook(2, ACC_REQUEST))
+    self._fsm0(warning(FSM0_ACTIVE))
+    self.assertTrue(lib.get_controls_allowed())  # no disengagement: the camera simply has it
+    for addr in (ACC_REQUEST, ACC_MODE, FSM0):
+      self.assertEqual(0, lib.safety_fwd_hook(2, addr))  # OP's last frame was just now
+    self.assertFalse(lib.safety_tx_hook(packet((ACC_REQUEST, with_request(REQUEST, 0), 0))))
+    self.assertFalse(lib.safety_tx_hook(packet((ACC_MODE, with_mode(MODE_DRIVE, 2, 0), 0))))
+    self.assertFalse(lib.safety_tx_hook(packet((ACC_REQUEST, REQUEST, 0))))  # not even an unchanged copy
+
+  def test_warning_ends_op_braking_and_its_relays(self):
+    self._fsm0(FSM0_ACTIVE)
+    self._op_brakes()
+    self._car(BRAKE_ACC)
+    self.assertTrue(self._relay(masked(BRAKE_ACC)))
+    self.assertTrue(self._relay0(tracking(FSM0_ACTIVE)))
+    self._fsm0(warning(FSM0_ACTIVE))
+    self.assertFalse(self._relay(masked(BRAKE_ACC)))
+    self.assertFalse(self._relay0(tracking(warning(FSM0_ACTIVE))))
+    self.assertFalse(lib.safety_tx_hook(packet((ACC_REQUEST, with_flags(with_request(REQUEST, -12), 1, 1), 0))))
+    self.assertEqual(2, lib.safety_fwd_hook(0, BRAKE_MSGS))  # the car's real brake status reaches the camera
+    self.assertEqual(0, lib.safety_fwd_hook(2, FSM0))
+
+  def test_lockout_lasts_3_s_after_the_last_warning_frame(self):
+    self._fsm0(warning(FSM0_ACTIVE))
+    lib.set_timer(1_000_000 + 2_900_000)
+    self._fsm0(warning(FSM0_ACTIVE))  # still warning: the 3 s run from here
+    lib.set_timer(1_000_000 + 5_800_000)
+    self._fsm0(FSM0_ACTIVE)
+    lib.safety_rx_hook(packet((ACC_REQUEST, REQUEST, 2)))
+    self.assertFalse(lib.safety_tx_hook(packet((ACC_REQUEST, with_request(REQUEST, 0), 0))))
+    lib.set_timer(1_000_000 + 5_900_001)
+    lib.safety_rx_hook(packet((ACC_REQUEST, REQUEST, 2)))
+    self._op_long()
+
+  def test_self_cancel_code_is_not_a_warning(self):
+    self._fsm0(bytes.fromhex("b1906f100000638e"))  # byte 3 = 0x10, the camera's own cancel
+    self._op_long()
+
+
+if __name__ == "__main__":
+  unittest.main()
+
+
+# Phase C2: OP holds after its own stop while the camera is in standby (route 00000040 frames)
+FSM0_STANDBY = bytes.fromhex("b1906f102000638a")  # after the cancel/fault: main on, not active, reason 0x10
+FSM0_HELD = bytes.fromhex("b1906f002000638e")  # OP's copy for the car: ACCStatusActive set, reason cleared
+BUTTONS_STOCK = bytes.fromhex("f8b1906f00008000")
+CANCEL_STOCK = bytes.fromhex("f8b1906f00008010")
+
+
+class TestVolvoC1Hold(unittest.TestCase):
+  def setUp(self):
+    lib.set_alternative_experience(0)
+    self.assertEqual(0, lib.set_safety_hooks(VOLVO, C1_BRAKE_TEST))
+    lib.init_tests()
+    lib.set_timer(1_000_000)
+    lib.safety_rx_hook(packet((0x10, BUTTONS_STOCK, 0)))
+    self._cam(FSM0_ACTIVE)
+    lib.set_controls_allowed(True)
+    lib.safety_rx_hook(packet((ACC_REQUEST, REQUEST, 2)))
+    lib.safety_rx_hook(packet((ACC_MODE, MODE_DRIVE, 2)))
+    self._speed(0)
+
+  def _cam(self, fsm0):
+    lib.safety_rx_hook(packet((FSM0, fsm0, 2)))
+
+  def _speed(self, kph):
+    for _ in range(6):
+      lib.safety_rx_hook(packet(packer.make_can_msg('VehicleSpeed1', 0, {'VehicleSpeed': kph})))
+
+  def _tx(self, addr, dat, bus=0):
+    return bool(lib.safety_tx_hook(packet((addr, dat, bus))))
+
+  def _stop(self):
+    self.assertTrue(self._tx(ACC_REQUEST, stopping(REQUEST, 1, 1, 0)))  # OP's stopping frame at the standstill
+
+  def _hold(self):
+    self._stop()
+    self.assertTrue(self._tx(0x10, CANCEL_STOCK, bus=2))  # the camera only
+    self._cam(FSM0_STANDBY)
+    self.assertTrue(lib.get_controls_allowed())
+
+  def _keep_sending(self):
+    lib.safety_rx_hook(packet((ACC_REQUEST, REQUEST, 2)))  # the camera keeps sending in standby
+    self.assertTrue(self._tx(ACC_REQUEST, stopping(REQUEST, 0, 1, 0)))
+
+  def test_hold_after_ops_stop(self):
+    self._hold()
+    self.assertTrue(self._tx(FSM0, FSM0_HELD))
+    self.assertTrue(self._tx(ACC_REQUEST, stopping(REQUEST, 0, 1, 0)))
+    self.assertTrue(self._tx(ACC_MODE, MODE_BRAKE[:5] + bytes([0, MODE_BRAKE[6], 0])))
+    self.assertEqual(-1, lib.safety_fwd_hook(2, FSM0))  # the camera's standby 0x30 stays off the car
+
+  def test_only_the_hold_in_the_hold(self):
+    self._hold()
+    self.assertFalse(self._tx(ACC_REQUEST, REQUEST))  # no stopping bit: no driving off
+    self.assertFalse(self._tx(ACC_REQUEST, stopping(REQUEST, 0, 0, 0)))  # flag B off
+    self.assertFalse(self._tx(ACC_MODE, MODE_DRIVE))
+    self.assertFalse(self._tx(FSM0, FSM0_STANDBY[:7] + bytes([0x8f])))  # tracking: only the active bit may differ
+    self.assertFalse(self._tx(FSM0, bytes([0xb2]) + FSM0_HELD[1:]))
+
+  def test_no_hold_without_ops_stop(self):
+    self._cam(FSM0_STANDBY)  # the camera cancelled on its own
+    self.assertFalse(lib.get_controls_allowed())
+    self.assertFalse(self._tx(FSM0, FSM0_HELD))
+
+  def test_no_hold_after_the_arm_window(self):
+    self._stop()
+    lib.set_timer(1_000_000 + 2_000_000)
+    self._cam(FSM0_STANDBY)
+    self.assertFalse(lib.get_controls_allowed())
+
+  def test_camera_only_cancel_needs_ops_stop(self):
+    self.assertFalse(self._tx(0x10, CANCEL_STOCK, bus=2))
+    self._speed(3)
+    self._stop()
+    self._speed(10)
+    self.assertFalse(self._tx(0x10, CANCEL_STOCK, bus=2))  # moving
+
+  def _ends(self):
+    self.assertFalse(lib.get_controls_allowed())
+    self.assertFalse(self._tx(FSM0, FSM0_HELD))
+    self.assertFalse(self._tx(ACC_REQUEST, stopping(REQUEST, 0, 1, 0)))
+
+  def test_gas_ends_the_hold(self):
+    self._hold()
+    lib.safety_rx_hook(packet(packer.make_can_msg('PedalandBrake', 0, {'AccPedal': 30})))
+    self._cam(FSM0_STANDBY)
+    self._ends()
+
+  def test_moving_ends_the_hold(self):
+    self._hold()
+    self._speed(2)
+    self._ends()
+
+  def test_the_hold_times_out(self):
+    self._hold()
+    t = 1_000_000
+    for _ in range(59):
+      t += 1_000_000
+      lib.set_timer(t)
+      self._keep_sending()
+      self._cam(FSM0_STANDBY)
+    self.assertTrue(lib.get_controls_allowed())  # held for a minute
+    for _ in range(3):
+      t += 1_000_000
+      lib.set_timer(t)
+      lib.safety_rx_hook(packet((ACC_REQUEST, REQUEST, 2)))
+      self._tx(ACC_REQUEST, stopping(REQUEST, 0, 1, 0))
+      self._cam(FSM0_STANDBY)
+    self._ends()
+
+  def test_op_stopping_ends_the_hold(self):
+    self._hold()
+    lib.set_timer(1_000_000 + 200_000)
+    self._cam(FSM0_STANDBY)
+    self._ends()
+
+
+# C3: the camera shown the ECM's ACC state as off for OP's stop (route 00000041 frames)
+ECM_ACC_ON = bytes.fromhex("7047e6f11a72a71c")  # SpeedTargetACC 35.5 km/h
+ECM_ACC_OFF = bytes.fromhex("7000e6f11a72a71c")
+ECM7_ON = bytes.fromhex("5036b293633fd74b")
+ECM7_OFF = bytes.fromhex("5036b293623fd74b")
+
+
+class TestVolvoC1C3(TestVolvoC1Hold):
+  def setUp(self):
+    super().setUp()
+    lib.safety_rx_hook(packet((0x2C5, ECM_ACC_ON, 0)))
+    lib.safety_rx_hook(packet((0x2B5, ECM7_ON, 0)))
+
+  def test_ecm_acc_off_to_the_camera_while_op_stops(self):
+    self.assertFalse(self._tx(0x2C5, ECM_ACC_OFF, bus=2))  # not before OP's stopping frames
+    self._speed(2)
+    self._stop()
+    self.assertTrue(self._tx(0x2C5, ECM_ACC_OFF, bus=2))
+    self.assertTrue(self._tx(0x2B5, ECM7_OFF, bus=2))
+    self.assertEqual(-1, lib.safety_fwd_hook(0, 0x2C5))  # the car's own frame stays off the camera meanwhile
+    self.assertFalse(self._tx(0x2C5, bytes.fromhex("7000e6f11a72a71d"), bus=2))  # only the ACC state may change
+    self.assertFalse(self._tx(0x2B5, ECM7_ON[:3] + bytes([0x00]) + ECM7_ON[4:], bus=2))
+    self.assertFalse(self._tx(0x2C5, ECM_ACC_OFF, bus=0))
+
+  def test_no_ecm_acc_off_at_speed(self):
+    self._stop()
+    self._speed(20)
+    self.assertFalse(self._tx(0x2C5, ECM_ACC_OFF, bus=2))
+
+  def test_hold_entered_just_before_the_standstill(self):
+    self._speed(2)
+    self._stop()
+    self._cam(FSM0_STANDBY)  # the camera to standby while rolling at 2 km/h
+    self.assertTrue(lib.get_controls_allowed())
+    self.assertTrue(self._tx(FSM0, FSM0_HELD))
+    self._speed(0)
+    self._cam(FSM0_STANDBY)
+    self.assertTrue(lib.get_controls_allowed())
+    self._speed(1)  # moving again after the standstill: the end
+    self._ends()
+
+  def test_rolling_too_fast_ends_the_hold(self):
+    self._speed(2)
+    self._stop()
+    self._cam(FSM0_STANDBY)
+    self._speed(6)
+    self._ends()
+
+
+C1_TAKEOVER = C1_BRAKE_TEST | 64
+
+
+class TestVolvoC1Takeover(unittest.TestCase):
+  """PoC: the camera held in standby the whole drive (AEB off), OP owns ACC and controls stay via the latch."""
+  def setUp(self, param=C1_TAKEOVER):
+    lib.set_alternative_experience(0)
+    self.assertEqual(0, lib.set_safety_hooks(VOLVO, param))
+    lib.init_tests()
+    lib.set_timer(1_000_000)
+    self._speed(40)
+    self._cam(FSM0_ACTIVE)
+    lib.safety_rx_hook(packet((0x10, BUTTONS_STOCK, 0)))
+
+  def _cam(self, fsm0):
+    lib.safety_rx_hook(packet((FSM0, fsm0, 2)))
+    lib.safety_rx_hook(packet((ACC_REQUEST, REQUEST, 2)))
+    lib.safety_rx_hook(packet((ACC_MODE, MODE_DRIVE, 2)))
+
+  def _speed(self, kph):
+    for _ in range(6):
+      lib.safety_rx_hook(packet(packer.make_can_msg('VehicleSpeed1', 0, {'VehicleSpeed': kph})))
+
+  def _tx(self, addr, dat, bus=0):
+    return bool(lib.safety_tx_hook(packet((addr, dat, bus))))
+
+  def _engage_then_standby(self):
+    lib.set_controls_allowed(True)
+    self._cam(FSM0_ACTIVE)
+    self.assertTrue(lib.get_controls_allowed())
+    self.assertTrue(self._tx(ACC_REQUEST, REQUEST))  # OP driving (50 Hz) when the camera goes standby
+    self._cam(FSM0_STANDBY)  # OP cancels the camera to standby while driving
+    self.assertTrue(self._tx(ACC_REQUEST, REQUEST))
+
+  def test_controls_held_through_standby(self):
+    self._engage_then_standby()
+    self.assertTrue(lib.get_controls_allowed())  # the latch keeps OP engaged though the camera is standby
+    # OP generates driving/braking frames by numeric limits (no live active template)
+    self.assertTrue(self._tx(ACC_REQUEST, with_flags(with_request(REQUEST, 5), 0, 0)))  # +0.4 drive
+    self.assertTrue(self._tx(ACC_REQUEST, with_flags(with_request(REQUEST, -20), 1, 1)))  # braking
+    self.assertTrue(self._tx(ACC_MODE, MODE_DRIVE))
+    self.assertTrue(self._tx(ACC_MODE, MODE_BRAKE))
+    self.assertTrue(self._tx(FSM0, bytes.fromhex("b1906f002000638e")))  # 0x30 active to the car
+    self.assertTrue(self._tx(0x10, bytes.fromhex("f8b1906f00008010"), bus=2))  # camera-only Cancel, any speed
+
+  def test_limits_still_enforced(self):
+    self._engage_then_standby()
+    self.assertFalse(self._tx(ACC_REQUEST, with_request(REQUEST, 40)))  # beyond the accel limit
+    self.assertFalse(self._tx(ACC_REQUEST, with_request(REQUEST, -40)))  # beyond the brake floor
+    self.assertFalse(self._tx(ACC_REQUEST, with_flags(REQUEST, 1, 0)))  # mismatched flags
+
+  def test_gas_and_brake_end_it(self):
+    self._engage_then_standby()
+    lib.safety_rx_hook(packet(packer.make_can_msg('PedalandBrake', 0, {'AccPedal': 30})))
+    self._cam(FSM0_STANDBY)
+    self.assertFalse(lib.get_controls_allowed())
+
+  def test_camera_waking_ends_it(self):
+    self._engage_then_standby()
+    self._cam(FSM0_ACTIVE)  # camera back to active
+    self.assertFalse(lib.get_controls_allowed())
+
+  def test_not_without_the_param(self):
+    self.setUp(C1_BRAKE_TEST)
+    lib.set_controls_allowed(True)
+    self._cam(FSM0_ACTIVE)
+    self.assertTrue(self._tx(ACC_REQUEST, REQUEST))
+    self._cam(FSM0_STANDBY)
+    self.assertFalse(lib.get_controls_allowed())  # no takeover: standby drops controls as normal

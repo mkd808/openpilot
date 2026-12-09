@@ -3,7 +3,7 @@ from opendbc.car.interfaces import CarInterfaceBase
 from opendbc.car.volvo.carcontroller import CarController
 from opendbc.car.volvo.carstate import CarState
 from opendbc.car.volvo.radar_interface import RadarInterface
-from opendbc.car.volvo.values import CAR, DBC, VolvoC1PlatformConfig, VolvoEUCDPlatformConfig, VolvoSafetyFlags
+from opendbc.car.volvo.values import CAR, DBC, CarControllerParams, VolvoC1PlatformConfig, VolvoEUCDPlatformConfig, VolvoSafetyFlags
 
 TransmissionType = structs.CarParams.TransmissionType
 
@@ -45,6 +45,14 @@ class CarInterface(CarInterfaceBase):
     c1 = isinstance(platform, VolvoC1PlatformConfig)
     eucd = isinstance(platform, VolvoEUCDPlatformConfig)
     safety_param = VolvoSafetyFlags.C1.value if c1 else VolvoSafetyFlags.EUCD.value if eucd else 0
+    if c1 and alpha_long:
+      # brake-test branch: panda also allows OP's own light braking, used only by the button-triggered test
+      safety_param |= VolvoSafetyFlags.C1_LONG.value | VolvoSafetyFlags.C1_BRAKE_TEST.value
+      # takeover PoC: the panda holds the camera in standby the whole drive (AEB off). Read at start, so the toggle
+      # takes effect on the next drive (CarControllerParams.C1_OP_TAKEOVER_FLAG).
+      import os as _os
+      if _os.path.exists(CarControllerParams.C1_OP_TAKEOVER_FLAG):
+        safety_param |= VolvoSafetyFlags.C1_TAKEOVER.value
     ret.safetyConfigs = [get_safety_config(SAFETY_VOLVO, safety_param)]
     ret.dashcamOnly = False
     ret.steerActuatorDelay = 0.2 if (c1 or eucd) else 0.3
@@ -52,13 +60,20 @@ class CarInterface(CarInterfaceBase):
     ret.steerAtStandstill = not c1
     ret.steerControlType = structs.CarParams.SteerControlType.angle
     ret.radarUnavailable = Bus.radar not in DBC[candidate]
-    ret.alphaLongitudinalAvailable = eucd
+    ret.alphaLongitudinalAvailable = eucd or c1
     if eucd:
       # OP long: stock ACC engages and owns the set speed; OP replaces FSM3
       ret.openpilotLongitudinalControl = alpha_long
       if ret.openpilotLongitudinalControl:
         ret.longitudinalActuatorDelay = 0.5  # FSM3 accel to aEgo delay
         # Integral-only accel loop, the car brakes short of OP's request (route 89d)
+        ret.longitudinalTuning.kiBP = [0.]
+        ret.longitudinalTuning.kiV = [0.2]
+    elif c1:
+      # V40 OP long, drive and coast (step 2a's braking is off): stock ACC engages, owns the set speed and keeps the brakes
+      ret.openpilotLongitudinalControl = alpha_long
+      if ret.openpilotLongitudinalControl:
+        ret.longitudinalActuatorDelay = 0.4  # 0x160 request leads aEgo by 0.2-0.4 s in drive
         ret.longitudinalTuning.kiBP = [0.]
         ret.longitudinalTuning.kiV = [0.2]
     ret.pcmCruise = True

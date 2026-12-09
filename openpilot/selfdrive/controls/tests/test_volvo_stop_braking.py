@@ -1,0 +1,87 @@
+import pytest
+from types import SimpleNamespace
+
+from openpilot.selfdrive.controls.lib import volvo_stop_braking as sb
+
+
+def test_cem_stop_or_force_stop_episode():
+  assert sb.stop_braking_requested(True, True, 'cem_stop', False, 0)
+  assert sb.stop_braking_requested(False, False, '', True, 123)
+  assert not sb.stop_braking_requested(True, True, 'curve', False, 0)  # experimental for another reason
+  assert not sb.stop_braking_requested(True, False, 'cem_stop', False, 0)  # not (or no longer) experimental
+  assert not sb.stop_braking_requested(False, True, 'cem_stop', False, 0)  # stale
+  assert not sb.stop_braking_requested(False, False, '', False, 123)  # stale episode
+  assert not sb.stop_braking_requested(True, False, '', True, 0)
+
+
+class SM(dict):
+  def __init__(self, now, ages, cem, episode):
+    super().__init__(slcState=SimpleNamespace(conditionalMode=cem),
+                     starpilotLongitudinalPlan=SimpleNamespace(forceStopEpisodeMonoTime=episode))
+    self.seen = dict.fromkeys(self, True)
+    self.valid = dict.fromkeys(self, True)
+    self.logMonoTime = {k: now - ages.get(k, 0) for k in self}
+
+
+def test_from_sm_freshness():
+  now = 10_000_000_000
+  cem = SimpleNamespace(experimental=True, reason='cem_stop')
+  assert sb.from_sm(SM(now, {}, cem, 0), now)
+  assert not sb.from_sm(SM(now, {'slcState': sb.FRESH_NS + 1}, cem, 0), now)
+  idle = SimpleNamespace(experimental=False, reason='no_trigger')
+  assert sb.from_sm(SM(now, {}, idle, 5), now)
+  assert not sb.from_sm(SM(now, {'starpilotLongitudinalPlan': sb.FRESH_NS + 1}, idle, 5), now)
+  assert not sb.from_sm({}, now)  # nothing to read: never brakes
+
+
+def test_stop_decel_from_the_model_horizon():
+  # route 0000002e stop 2: 47 km/h, horizon 92 m: the driver stopped at about 1.07 m/s^2 steady; less the ~13 m covered
+  # before the brakes build, 1.33
+  assert abs(sb.stop_decel(47 / 3.6, 92.) - 1.33) < 0.01
+  assert sb.stop_decel(13., None) == 0. and sb.stop_decel(0., 50.) == 0.
+  assert sb.stop_decel(5., 10.) == 25. / (2 * sb.MIN_STOP_DISTANCE_M)  # never closer than 5 m
+
+
+def test_stop_decel_holds_through_a_missing_horizon():
+  d = sb.StopDecel()
+  assert d.update(0, True, 13., 92.) > 1.
+  held = d.update(500_000_000, True, 12., None)
+  assert held > 1.  # kept within a second
+  assert d.update(1_100_000_000, True, 11., None) == 0.  # then gone
+  assert d.update(1_200_000_000, False, 11., 50.) == 0.  # never outside a stop
+
+
+def test_plan_accel_ahead():
+  t = [0., 0.5, 1.0, 1.5, 2.0, 2.5]
+  assert sb.plan_accel_ahead([0., 0., -0.2, -0.6, -0.9, -1.2], t) == -0.9  # lowest within 0.5-2 s
+  assert sb.plan_accel_ahead([], t) == 0.
+
+
+
+def test_closing_lead():
+  # route 00000035 at 67.8 s: 76 m out, closing at 13.6 m/s, the plan slowing as "cruise"
+  assert sb.closing_lead(True, -13.6, -0.66)
+  assert not sb.closing_lead(True, -1.0, -0.66)  # an ordinary follow: the plan's source decides
+  assert not sb.closing_lead(True, -13.6, 0.2)  # the plan doesn't slow
+  assert not sb.closing_lead(False, -13.6, -0.66)
+
+
+
+def test_stopped_lead_decel():
+  # route 00000035 at 135.8 s (FSM stopped and held): 25 km/h, already below the approach speed -> 0, the FSM's
+  assert sb.stopped_lead_decel(True, 32., 25 / 3.6, -25 / 3.6) == 0.
+  # 50 km/h, a stopped car 100 m out: (13.9^2 - 8.3^2) / 2 (100 - 35 - 13.9) = 1.21
+  assert abs(sb.stopped_lead_decel(True, 100., 50 / 3.6, -50 / 3.6) - 1.21) < 0.01
+  assert sb.stopped_lead_decel(True, 100., 50 / 3.6, -5.) == 0.  # the lead moves at 8.9 m/s: not stopped
+  assert sb.stopped_lead_decel(False, 100., 50 / 3.6, -50 / 3.6) == 0.
+
+
+def test_full_stop_aims_5_m_closer():
+  # routes 00000040-42: with OP full stop the car stopped 4-5 m short of the line
+  v, horizon = 30 / 3.6, 60.
+  handoff = sb.stop_decel(v, horizon)
+  full = sb.stop_decel(v, horizon, sb.FULL_STOP_MARGIN_M)
+  assert full < handoff
+  d = sb.StopDecel()
+  assert d.update(1, True, v, horizon, full_stop=True) == pytest.approx(full)
+  assert d.update(2, True, v, horizon) == pytest.approx(handoff)
