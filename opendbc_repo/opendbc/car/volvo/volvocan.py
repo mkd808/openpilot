@@ -116,14 +116,18 @@ def create_c1_fsm0_hold(packer, stock: dict):
 
 
 def create_c1_ecm_acc_off(packer, name: str, stock: dict):
-  """C3: the car's ECM frame for the camera (bus 2) with only its ACC-active state cleared (volvo_c1.h): 0x2C5 (ACC)
-  SpeedTargetACC (byte 0 bit 0, byte 1), 0x2B5 (ECM7) byte 4 bit 0."""
+  """C3 double logic (leomonde's method): the car's ECM frame for the camera (bus 2) masked to the ACC STANDBY state, so the
+  FSM believes ACC is standby (the driver stopped the car) and raises no fault, while OP keeps the brake module believing the
+  FSM is active (create_c1_fsm0_hold). The mask must be COMPLETE and consistent or the FSM faults (route 51: active markers are
+  0x2B5 byte4 bit0 + byte2 bit6, i.e. 0x63/0xf2; standby = 0x62/0xb2; 0x2C5 byte1 = 0x45 standby / 0x00 off). The earlier C3
+  cleared only 0x2B5 byte4 bit0 and set 0x2C5 byte1=0 (off), leaving byte2 bit6 active -> half-standby/half-active -> fault."""
   values = {k: int(v) for k, v in stock.items() if k.startswith("Byte_")}
-  if name == "ACC":
+  if name == "ACC":  # 0x2C5: byte 0 bit 0 clear, byte 1 = standby value (0x45), not 0 (off)
     values["Byte_0"] &= 0xFE
-    values["Byte_1"] = 0
-  else:
+    values["Byte_1"] = 0x45
+  else:  # 0x2B5 ECM7: clear BOTH ACC-active markers - byte 4 bit 0 AND byte 2 bit 6
     values["Byte_4"] &= 0xFE
+    values["Byte_2"] &= 0xBF
   return packer.make_can_msg(name, 2, values)
 
 
