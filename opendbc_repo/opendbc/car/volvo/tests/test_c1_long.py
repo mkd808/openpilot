@@ -1445,8 +1445,8 @@ def test_c3_shows_acc_off_while_op_stops_and_holds(c3_flags):
   assert drive.cc.c1_fs_stage == 2 and drive.c2_hold
   c3_step(drive, v_ego=0.5)
   sent = dict(ecm_sent(drive))
-  # complete, consistent STANDBY state for the camera (double logic): 0x2C5 byte1=0x45, 0x2B5 both active markers clear
-  assert sent[0x2C5][1] == 0x45 and sent[0x2B5][4] & 1 == 0 and sent[0x2B5][2] & 0x40 == 0
+  # consistent ACC-off for the camera (double logic): 0x2C5 speed target zeroed, 0x2B5 BOTH active markers clear (byte4 bit0 + byte2 bit6)
+  assert sent[0x2C5][1] == 0 and sent[0x2B5][4] & 1 == 0 and sent[0x2B5][2] & 0x40 == 0
   assert not [c for c in drive.cancels if c[2] == 2]  # no camera-only Cancel in C3
   c3_step(drive, v_ego=0.5, fsm0=FSM0_STANDBY, cam_active=False)  # standby while rolling
   assert drive.cc.c1_c2 and lib.get_controls_allowed()
