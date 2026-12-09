@@ -452,10 +452,10 @@ static bool volvo_c1_c3_tx_ok(const CANPacket_t *msg) {
       bool same = true;
       for (uint8_t byte = 0U; byte < 8U; byte++) {
         uint8_t want = car[byte];
-        // C3 double logic: 0x2C5 (ACC) byte0 bit0 clear + byte1 = 0x45 (standby); 0x2B5 (ECM7) both active markers cleared
-        // - byte4 bit0 AND byte2 bit6. The COMPLETE, consistent standby state the FSM needs or it faults.
+        // C3 double logic: 0x2C5 (ACC) SpeedTargetACC zeroed (byte0 bit0 + byte1=0); 0x2B5 (ECM7) BOTH active markers
+        // cleared - byte4 bit0 AND byte2 bit6 (the old C3 cleared only byte4 -> half-standby/half-active -> fault).
         if (msg->addr == VOLVO_C1_ECM_ACC) {
-          want = (byte == 0U) ? (uint8_t)(car[0] & 0xFEU) : ((byte == 1U) ? 0x45U : car[byte]);
+          want = (byte == 0U) ? (uint8_t)(car[0] & 0xFEU) : ((byte == 1U) ? 0U : car[byte]);
         } else if (byte == 4U) {
           want = (uint8_t)(car[4] & 0xFEU);
         } else if (byte == 2U) {
