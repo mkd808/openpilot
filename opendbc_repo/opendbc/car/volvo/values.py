@@ -1,6 +1,6 @@
 from dataclasses import dataclass, field
 from enum import IntFlag
-from opendbc.car import Bus, CarSpecs, DbcDict, PlatformConfig, Platforms, uds
+from opendbc.car import DT_CTRL, Bus, CarSpecs, DbcDict, PlatformConfig, Platforms, uds
 from opendbc.car.structs import CarParams
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.docs_definitions import CarDocs, CarHarness, CarParts
@@ -18,6 +18,17 @@ class VolvoSafetyFlags(IntFlag):
   C1 = 2
   LCA2_MOD15 = 4
   EUCD = 8
+  C1_LONG = 16  # V40 experimental OP longitudinal, with C1
+  C1_BRAKE_TEST = 32  # test branch only, with C1_LONG: OP's own braking for the button-triggered brake test
+  C1_TAKEOVER = 64  # PoC, with C1_BRAKE_TEST: OP runs the camera in standby the whole drive (AEB OFF) to full-stop and hold
+
+
+# V40 distance (time gap) buttons: the car keeps a tap's bit on about 1.7 s (route 0000003a: two taps, 1.69 s each), so
+# StarPilot's 0.5 s long press fired for every tap. A press that ends within C1_GAP_TAP_S is a tap (a short press);
+# held longer, it is a press from C1_GAP_TAP_S on (long 0.5 s and very long 2.5 s later). A release counts after
+# C1_GAP_RELEASE_FRAMES without the bit.
+C1_GAP_TAP_S = 1.8
+C1_GAP_RELEASE_FRAMES = 5
 
 
 class CarControllerParams:
@@ -27,6 +38,249 @@ class CarControllerParams:
   C1_ANGLE_DELTA_UP = [2.0, 1.2, 0.25, 0.20, 0.15, 0.10, 0.10]
   C1_ANGLE_DELTA_DOWN = [2.0, 1.2, 0.25, 0.20, 0.15, 0.10, 0.10]
   C1_ANGLE_LIMITS = AngleSteeringLimits(359.9, (C1_ANGLE_DELTA_BP, C1_ANGLE_DELTA_UP), (C1_ANGLE_DELTA_BP, C1_ANGLE_DELTA_DOWN))
+  # V40 stop and go: Resume held this many frames at a held standstill, one burst per hold. volvo_c1.h lets 40 through.
+  C1_RESUME_HOLD_FRAMES = int(0.3 / DT_CTRL)
+  C1_RESUME_REARM_FRAMES = int(2.0 / DT_CTRL)  # no second burst this soon after one, even if the hold flickers
+  # V40 longitudinal encoders (0x160/0x280), fit to 7 stock-ACC routes
+  C1_ACCEL_REQUEST_MIN = -5.12  # 0x160 ACC_AccelRequest field range, 7 bits at 0.08
+  C1_ACCEL_REQUEST_MAX = 5.04
+  # 0x280 traction is 93 * request in drive and coast, no offset (MAE 4.8 / 3.5 counts; the V60's 97/94 fit worse)
+  C1_TRACTION_GAIN = 93.
+  # Mode from the request alone, with the camera's hysteresis: brake below -0.6 until the request is positive,
+  # drive above zero until it goes negative. Agrees with the stock 0x280 mode in 89% of ACC frames (V60's: 84%).
+  C1_BRAKE_ENTER = -0.60  # m/s^2
+  C1_BRAKE_EXIT = 0.04
+  C1_DRIVE_ENTER = 0.04
+  C1_DRIVE_EXIT = -0.04
+  # V40 OP longitudinal: drive and coast only, the camera keeps all braking. Step 2a's own hydraulic braking (brake
+  # mode and both flags while the camera only coasted) set the brake status to ACC braking but built no pressure, and
+  # after about 1.5 s stock ACC shut down as unavailable until an ignition cycle (route 7c7d3d5e5ff31d51/00000013,
+  # 205.6-207.1 s). Until the missing piece is found, OP never sends brake mode or the flags. Whenever the camera
+  # brakes, or the car is at a standstill, its frames go out unchanged. volvo_c1.h allows -0.56 to +2.0.
+  C1_LONG_ACCEL_MIN = -0.48  # m/s^2; below it the camera's frames go out unchanged
+  C1_LONG_ACCEL_MAX = 1.0
+  C1_LONG_JERK_UP = 2.0  # m/s^3
+  C1_LONG_JERK_DOWN = 4.0
+  # First drives: never more accel than the camera's own request, so OP can only be gentler than stock ACC
+  C1_LONG_CAMERA_CAP = True
+  # Stop handoff: OP never finishes a stop the camera isn't making. If OP brought the car to a standstill while the
+  # camera still asks to drive (no lead, below the set speed), the camera's frames would go out at the standstill and
+  # pull away. So below this speed, while OP asks to slow down and the camera isn't braking but asks to accelerate,
+  # OP cancels stock ACC: the driver gets openpilot's disengage alert, the car coasts and the driver brakes. Until ACC
+  # is off, OP's own frames keep going out, also at a standstill.
+  C1_LONG_HANDOFF_SPEED = 14 * CV.KPH_TO_MS
+  # Only while moving: at a standstill the camera holds the car and OP's planner sits at its stopping accel (-2.0), so
+  # a lead pulling away (camera asking to go) looked like a stop to hand over (route 00000025 at 333.9 s).
+  C1_LONG_HANDOFF_MIN_SPEED = 2 * CV.KPH_TO_MS
+  # The handoff's cancels stop after this long if ACC is still on (route 00000025: 194 cancels over 19 s, all ignored)
+  C1_LONG_HANDOFF_MAX_FRAMES = 100
+  # Route 00000027 at 33.97 s: right after the camera's hard braking OP's controller output, still catching up, crossed
+  # C1_LONG_HANDOFF_ACCEL for a moment (its plan wanted -0.08) as the lead pulled away, and the handoff cancelled ACC.
+  # The handoff now needs the stop wish to last C1_LONG_HANDOFF_PERSIST_FRAMES, and none within
+  # C1_LONG_HANDOFF_CAM_GRACE_FRAMES of the camera's own braking. A real stop (a stopped car, a red light, step 5's
+  # stops) keeps OP's wish there for seconds, so it still hands over, 0.5 s later.
+  C1_LONG_HANDOFF_PERSIST_FRAMES = 50
+  C1_LONG_HANDOFF_CAM_GRACE_FRAMES = 100
+  # m/s^2: OP really wants to stop. -0.3 cancelled ACC on route 00000020 at 109.6 s: 6 km/h behind a lead pulling away,
+  # the camera rightly asking to go, OP's planner still lagging at -0.46. Stopping for something the camera ignores
+  # (a stopped car, a red light) needs -1.5 or more at that speed.
+  C1_LONG_HANDOFF_ACCEL = -0.8
+  # Brake test (test branch only): with the flag file on the device, flipping the LKA switch with OP long active, above
+  # C1_BRAKE_TEST_MIN_SPEED, no lead shown and the camera not braking sends a fixed brake request the way the camera
+  # brakes (brake mode, traction 0, both hydraulic flags) until the speed has dropped C1_BRAKE_TEST_DROP or
+  # C1_BRAKE_TEST_MAX_S has passed. Gas, brake, a lead, the camera braking or OP long ending stop it at once.
+  C1_BRAKE_TEST_FLAG = "/data/volvo_c1_brake_test"
+  C1_BRAKE_TEST_ACCEL = -1.0  # m/s^2; the camera's -1.0 gave about -0.8 and pressure ~35 (route 00000016)
+  C1_BRAKE_TEST_MIN_SPEED = 30 * CV.KPH_TO_MS
+  C1_BRAKE_TEST_DROP = 15 * CV.KPH_TO_MS
+  # Step 2c stage 1: the flag file holds the depth ("1.0", "1.5" or "2.0"; empty is 1.0): (accel, speed drop, max time).
+  # Route 00000028: at -2.0 the pressure often came only after 2.2-2.4 s and the 4 s test ended while it still built,
+  # so -2.0 runs up to 6 s or 30 km/h. Every test also ends below C1_BRAKE_TEST_END_SPEED.
+  C1_BRAKE_TEST_DEPTHS = {"1.0": (-1.0, 15 * CV.KPH_TO_MS, 4.0), "1.5": (-1.5, 20 * CV.KPH_TO_MS, 4.0),
+                          "2.0": (-2.0, 30 * CV.KPH_TO_MS, 6.0)}
+  C1_BRAKE_TEST_END_SPEED = 25 * CV.KPH_TO_MS
+  # 0x280 byte 5, the speed OP's braking aims for, stays this far below the current speed (the panda's floor is 17 km/h)
+  C1_BRAKE_TARGET_DROP = 15 * CV.KPH_TO_MS
+  C1_BRAKE_TEST_MAX_S = 4.0
+  C1_BRAKE_TEST_FLAG_CHECK_FRAMES = 100  # look for the flag file once a second
+  # Test 2: while OP brakes (and this long after), OP relays the car's 0x1B0 to the camera with BrakeStatus and both
+  # pressures zeroed whenever the car reports ACC braking (status 5); volvo_c1.h allows this 0.3 s after its last braking 0x160
+  C1_BRAKE_TEST_RELAY_TAIL_FRAMES = 20
+  # Test 3: with the camera no longer faulting the brake module ramped past OP's request (route 0000001b: -0.96 asked,
+  # -2.4 reached). OP drops its hydraulic flags while the car brakes this much harder than asked, and brakes again
+  # once it's back within C1_BRAKE_TEST_REAPPLY of the request. Pressure released within ~0.6 s when the flags dropped.
+  C1_BRAKE_TEST_OVERSHOOT = 0.3  # m/s^2
+  C1_BRAKE_TEST_REAPPLY = 0.1  # m/s^2
+  # Test 4: on the camera's own braking the car decelerates ~0.25-0.3 m/s^2 less than the 0x160 request (actual =
+  # 0.084 * count + 0.28, routes 00000012/13/16), so the request comes from this table of actual decel -> request,
+  # like the V60's FSM4 brake target table. Ramped in like the camera does rather than stepped (a step wound the brake
+  # module up: pressure 1.5-3 s late, then -1.5 for -0.96 asked), and eased off by up to C1_BRAKE_TEST_EASE when the
+  # car brakes harder than the target. It never asks for more than the table.
+  C1_BRAKE_ACCEL_BP = [-2.0, -1.5, -1.0, -0.75, -0.45, -0.1, 0.0]
+  C1_BRAKE_REQUEST_V = [-2.2, -1.75, -1.25, -0.96, -0.76, -0.40, -0.32]
+  C1_BRAKE_TEST_RAMP = 1.0  # m/s^3 into the brake request
+  # Test 6 (route 0000001d): pressure only starts ~0.4-0.5 s after the request passes ~-1.1, so most of the ~1.9 s
+  # onset was the 1 m/s^3 ramp from cruising. Down to C1_BRAKE_TEST_FAST_UNTIL, where the car only engine-brakes
+  # anyway, the request ramps at C1_BRAKE_TEST_FAST_RAMP; below it at C1_BRAKE_TEST_RAMP. Easing harder (gain 1.0, was
+  # 0.6) keeps the overshoot under the limiter so the flags rarely drop.
+  C1_BRAKE_TEST_FAST_UNTIL = -0.5  # m/s^2
+  # Smoothing (route 00000029, -2.0 "grabby"): spikes to -2.6..-3.0 and 2-3 flag releases per test. The ease-off and
+  # the overshoot release scale with the depth (C1_BRAKE_DEPTH_SCALED: per m/s^2 of target, never below the fixed
+  # values), so a deep target is eased off by lowering the request instead of dropping the brakes, and the flags only
+  # drop on a large overshoot. Past C1_BRAKE_SLOW_FROM (the table's request for -1.5) the request builds at
+  # C1_BRAKE_SLOW_RAMP. -1.0 is unchanged: 0.5 ease, 0.3 release, 0.1 reapply.
+  C1_BRAKE_EASE_PER_MPS2 = 0.5
+  C1_BRAKE_OVERSHOOT_PER_MPS2 = 0.3
+  C1_BRAKE_REAPPLY_PER_MPS2 = 0.1
+  C1_BRAKE_SLOW_FROM = -1.75  # request
+  C1_BRAKE_SLOW_RAMP = 0.5  # m/s^3
+  C1_BRAKE_TEST_FAST_RAMP = 3.5  # m/s^3
+  C1_BRAKE_TEST_EASE_GAIN = 1.0
+  # Step 2b: OP's own planner brakes with the brake test's path (table, ramps, easing, limiter, relays), only with the
+  # flag file on the device, OP long active, a lead shown and the planner slowing for it (route 00000021: not for the
+  # set speed or the FSM's speed sign), above C1_OP_BRAKE_MIN_SPEED, no pedal and the camera not
+  # braking, once the planner asks for less than C1_OP_BRAKE_ENTER. Never deeper than C1_OP_BRAKE_ACCEL_MIN actual.
+  # When the need ends (or a condition fails) the request ramps back to coasting at C1_LONG_JERK_UP. Stops stay the
+  # camera's (and the stop handoff's); the panda rules are the brake test's (C1_BRAKE_TEST flag).
+  C1_OP_BRAKE_FLAG = "/data/volvo_c1_op_braking"
+  # m/s^2 actual. Step 2c stage 2: -1.5 (was -1.0), after LKA tests at -1.5 held about -1.35 with no faults (route
+  # 00000028). The camera still takes over whenever it brakes.
+  C1_OP_BRAKE_ACCEL_MIN = -1.5
+  C1_OP_BRAKE_ENTER = -0.55  # m/s^2: the planner wants more than coasting gives
+  C1_OP_BRAKE_EXIT = -0.4  # m/s^2: the planner is back to coasting
+  C1_OP_BRAKE_MIN_SPEED = 20 * CV.KPH_TO_MS
+  # Step 5 phase B (test): with its own flag file ("OP Braking for stops") OP's planner may also brake, the same way
+  # and to the same cap, while controlsd says the plan slows for a stop (hudControl.stopBraking: conditional mode's
+  # cem_stop or a Force Stop episode), down to C1_OP_STOP_BRAKE_MIN_SPEED. Below it the stop is the driver's: the
+  # stop handoff (C1_LONG_HANDOFF_SPEED) cancels stock ACC with openpilot's alert if OP still wants to stop.
+  C1_OP_STOP_BRAKE_FLAG = "/data/volvo_c1_op_stop_braking"
+  # Stage B, opt-in: while the camera brakes, OP may deepen its request in the camera's own frame (volvo_c1.h), never
+  # lessen it (routes 0000003e/37: the camera's gentle braking for a stopped car or after a set speed cut locked OP's
+  # firmer braking out). OP's request moves down from the camera's at C1_DEEPEN_RAMP.
+  C1_OP_DEEPEN_FLAG = "/data/volvo_c1_op_deepen"
+  C1_DEEPEN_RAMP = 1.0  # m/s^3
+  # Phase C, opt-in: OP stops fully for a stop (no lead) and the brake module holds, as the camera does at its own
+  # standstill (route 00000035 at 144.7 s): below C1_FULLSTOP_BIT_SPEED flags A and B with the "stopping" bit (0x160
+  # byte 0 bit 3) and a request easing to C1_FULLSTOP_STOP_ACCEL; at the standstill request 0, flag A off after
+  # C1_FULLSTOP_FLAG_A_FRAMES; the 0x1B0 hold bit then has C1_FULLSTOP_HOLD_WAIT_FRAMES to show. Held until the gas;
+  # anything unexpected (no hold, creeping past C1_FULLSTOP_CREEP) keeps the brakes on and hands over. Never drives off.
+  C1_OP_FULLSTOP_FLAG = "/data/volvo_c1_op_fullstop"
+  C1_FULLSTOP_BIT_SPEED = 3 * CV.KPH_TO_MS
+  C1_FULLSTOP_STOP_ACCEL = -0.4  # m/s^2
+  C1_FULLSTOP_FLAG_A_FRAMES = 100
+  C1_FULLSTOP_HOLD_WAIT_FRAMES = 80  # with FLAG_A within openpilot's 2 s controls-mismatch tolerance
+  C1_FULLSTOP_CREEP = 1 * CV.KPH_TO_MS
+  C1_FULLSTOP_FALLBACK_ACCEL = -1.5
+  # Route 00000040 (stops at 92.4 s and 137.1 s): OP stopped the car and the hold came on, but 0.6 s after the standstill
+  # the camera faulted (0x30 byte 3 0x10, as at the roundabout): it won't keep a stop it didn't command. Phase C2 (as the
+  # V60 port's no-target stop): at the standstill OP cancels the camera only (bus 2), and once it shows standby OP tells
+  # the car ACC is still active (0x30 with ACCStatusActive, volvo_c1.h) and keeps the hold frames: held until the gas
+  # (the camera can't re-engage below 30 km/h, so the driver drives off and sets ACC again), at most C1_C2_MAX_FRAMES.
+  # Anything unexpected ends it with the BRAKE alert; openpilot stays engaged C1_C2_END_FRAMES for that.
+  # Without C1_FULLSTOP_HOLD: the clean handoff at the standstill (both brake flags on, Cancel, BRAKE).
+  # Off: routes 00000041/42, the camera ignored the camera-only Cancel (sent 0.5 s from the standstill, accepted by the
+  # panda) and faulted 0.64 s after the standstill as before, and this time the fault latched until an ignition cycle.
+  C1_FULLSTOP_HOLD = False
+  # AEB-on hold (v40aeb0): enables the standstill hold like C1_FULLSTOP_HOLD but WITHOUT the whole-drive takeover, so the
+  # camera stays active through the approach (FSM collision warning / auto-brake ON while moving) and only the standstill
+  # is bridged (volvo_c1.h fs_standstill_hold). The camera still self-faults ~90 ms after the stop; the bridge keeps the
+  # brake-module latch past it. City Safety (CVM, independent module) is unaffected by the FSM state.
+  C1_OP_FULLSTOP_HOLD_FLAG = "/data/volvo_c1_fullstop_hold"
+  # Takeover PoC (VolvoSafetyFlags.C1_TAKEOVER): the camera held in standby the whole drive (AEB off). Read at car start
+  # (interface.py) so the panda gets the param; the car controller then keeps the camera cancelled, tells the car ACC is
+  # active, and generates the ACC frames with the active bit set (0x160 byte 0 bit 5, 0x280 active mode/traction).
+  C1_OP_TAKEOVER_FLAG = "/data/volvo_c1_takeover"
+  # Scoped takeover (eucd_p3, the V60 full-stop approach): the camera is held in standby only below
+  # C1_SCOPED_ENTER_SPEED while approaching a stop, so stock AEB / City Safety stays on at normal speeds. Latched from
+  # that low-speed approach through the hold until the drive-off (the gas), exited above C1_SCOPED_EXIT_SPEED.
+  C1_SCOPED_ENTER_SPEED = 25 * CV.KPH_TO_MS
+  C1_SCOPED_EXIT_SPEED = 28 * CV.KPH_TO_MS
+  # Resync (eucd_p3, the V60's EUCD_CAM_SET_FRAMES): after a scoped stop and the drive-off, OP sends the camera a Set
+  # above C1_RESYNC_SPEED to re-engage its ACC, so OP long + lateral come back on their own (no button). Only within
+  # C1_RESYNC_MAX_FRAMES of the drive-off and if the brake wasn't pressed since (the driver didn't mean to take over).
+  C1_RESYNC_SPEED = 33 * CV.KPH_TO_MS  # a margin above the panda's 29 km/h so the windowed speed is clearly over it
+  C1_RESYNC_SET_FRAMES = 30  # the Set burst, 0.3 s like a real press
+  C1_RESYNC_MAX_FRAMES = int(12. / DT_CTRL)  # give up this long after the drive-off (the driver can Set themselves)
+  # Where the full stop ends: below C1_FULLSTOP_PLAN_SPEED the planner's braking alone (the model's stop point, with
+  # StarPilot's Stop Distance Adjustment), not the stop decel and C1_OP_STOP_BRAKE_FLOOR, which stopped the car 4-5 m short
+  # (routes 00000040-42). The brake flags stay on (at least C1_FULLSTOP_MIN_WANT): the brake module ignored their return
+  # after a release (route 0000003f).
+  C1_FULLSTOP_PLAN_SPEED = 20 * CV.KPH_TO_MS
+  C1_FULLSTOP_MIN_WANT = -0.1
+  # C3 (its own flag file, a car park test): instead of the Cancel the camera sees the ECM's ACC state as off from OP's
+  # stopping frames on (0x2C5 SpeedTargetACC 0, 0x2B5 byte 4 bit 0 clear; routes 00000041/42 active vs standby), as the
+  # V60 port shows its camera ACC off, so it may take the stop as the driver's instead of faulting. Then the C2 hold.
+  C1_OP_C3_FLAG = "/data/volvo_c1_c3"
+  C1_C2_CANCEL_FRAMES = 50  # the camera-only Cancel, while the camera is still active
+  C1_C2_MAX_FRAMES = int(58. / DT_CTRL)  # before the panda's 60 s
+  C1_C2_END_FRAMES = 100
+  C1_OP_STOP_BRAKE_MIN_SPEED = 15 * CV.KPH_TO_MS
+  # Steady stop braking (route 0000002e: stops felt late): for a stop OP brakes at least at the steady decel that stops
+  # at the line (hudControl.stopDecel, from the model's horizon), never gentler than C1_OP_STOP_BRAKE_FLOOR, still
+  # within C1_OP_BRAKE_ACCEL_MIN. It also starts at the stop signal rather than waiting for the planner's -0.55.
+  C1_OP_STOP_BRAKE_FLOOR = 0.8  # m/s^2
+  # Once braking, OP keeps on below C1_OP_BRAKE_MIN_SPEED / C1_OP_STOP_BRAKE_MIN_SPEED down to C1_LONG_HANDOFF_MIN_SPEED
+  # (route 00000030 at 378.7 s: OP let go at 18.8 km/h behind a slowing car while the camera asked to accelerate; FCW,
+  # the driver braked hard). Below C1_LONG_HANDOFF_SPEED the handoff hands a stop the camera won't make to the driver.
+  # Deeper braking, to C1_OP_BRAKE_DEEP_MIN (tested in 2c stage 1, "firm"), for the rest of that braking once a stop
+  # needs more than C1_OP_STOP_DEEP_FROM (route 00000030 at 283 s: seen 61 m out at 40 km/h) or the planner wants more
+  # than C1_OP_BRAKE_DEEP_MIN (route 00000030 at 378 s: -2.6 wanted).
+  C1_OP_BRAKE_DEEP_MIN = -2.0  # m/s^2
+  C1_OP_STOP_DEEP_FROM = 1.5  # m/s^2 of hudControl.stopDecel
+  # Handback: the camera drops its brake flags while its request still eases up from below C1_LONG_ACCEL_MIN (engine
+  # braking). If OP may brake and wants at least C1_OP_TAKEOVER_MARGIN more than that request, OP brakes at once
+  # instead of waiting for the camera's request to rise (route 00000031 at 387.5 s: pressure fell to 0 for 0.7 s with
+  # OP's plan at -2.4 behind a slowing car).
+  C1_OP_TAKEOVER_MARGIN = 0.2  # m/s^2
+  # ... but never within this long of the camera's own hydraulic braking ending. Route 00000035 at 848.6 s: as the camera
+  # released (its flags and ACCStatusTracking off for a frame before OP's relay set it again) OP's braking carried on; the
+  # brake module had ended the ACC braking (0x1B0 status 5 -> 1, pressure to 0) and ignored it, the ECM flagged (0xB0
+  # byte 2 bit 2) and the camera cancelled with its fault (FSM0 byte 3 0x10), ACC unavailable until an ignition cycle.
+  # The brake module was back to idle (status 0) 1.3 s after the release. OP may still engine-brake meanwhile.
+  C1_CAM_RELEASE_GUARD_FRAMES = 150
+  # Easing in: OP's braking from cruising builds pressure 1.4-2.5 s after its request, but 0.26-0.5 s once the car
+  # already slows (routes 2e-31; the camera engine-brakes first, then adds its flags). So once the plan expects braking
+  # behind a lead (hudControl.planAccelAhead below C1_EASE_IN_FROM), OP engine-brakes first: brake mode without the
+  # hydraulic flags at C1_LONG_ACCEL_MIN, as the camera does. No brake lights; it ends once the plan clears C1_EASE_IN_EXIT.
+  # Routes 0000003b/3c: at -0.4 the look-ahead hovered on the threshold in traffic and the ease-in switched 45 times in
+  # 2 min, at times while the plan accelerated (+0.4), flipping 0x280 between brake, coast and drive (28 a minute, jerky
+  # braking and accel). It starts below C1_EASE_IN_FROM with the plan not accelerating, lasts at least
+  # C1_EASE_IN_MIN_FRAMES and ends once the look-ahead has been above C1_EASE_IN_EXIT for C1_EASE_IN_CLEAR_FRAMES.
+  C1_EASE_IN_FROM = -0.6  # m/s^2
+  C1_EASE_IN_MIN_FRAMES = 100
+  C1_EASE_IN_CLEAR_FRAMES = 50
+  # ... and ahead of a mapped traffic light (hudControl.signalAhead, OpenStreetMap on the device): with OP Braking for
+  # stops, no lead, within C1_SIGNAL_EASE_M of the light and the plan starting to slow (look-ahead below
+  # C1_SIGNAL_EASE_FROM, a hint the model sees a stop), engine braking before the stop signal comes (routes 37/38/3e:
+  # red lights seen 4-5 s out, the brakes then 2-3 s late). Green lights don't slow the plan.
+  C1_SIGNAL_EASE_M = 150.
+  C1_SIGNAL_EASE_FROM = -0.3  # m/s^2
+  C1_SIGNAL_EASE_EXIT = -0.1
+  # OP braking's overshoot limiter drops the hydraulic flags only this much past the target. Below it the request is only
+  # eased: route 00000032 at 230.5 s, flags dropped at 0.36 past -1.14 vented the pressure (65 -> 0) and it took 2 s
+  # to come back with OP asking -1.6 to -1.9. The LKA brake test keeps C1_BRAKE_TEST_OVERSHOOT.
+  C1_OP_BRAKE_OVERSHOOT = 0.8  # m/s^2 (route 0000001b: -0.96 asked, -2.4 reached)
+  C1_EASE_IN_EXIT = -0.3
+  # OP's braking follows the long controller's accel, but never more than this below the plan's own target
+  # (hudControl.planAccel). Above the set speed OP may only coast, so the controller winds up (routes 00000037/38: set
+  # speed 33-42 km/h at 50-54 km/h after the gas, -2.8 to -3.5 commanded against a -1.2 plan); a red light's stop braking
+  # then started at the -2.0 cap ("deep") instead of the steady stop decel the stop signs used (route 00000031 at 166 s).
+  C1_PLAN_WINDUP_MARGIN = 0.3  # m/s^2
+  # Stopped lead (hudControl.stoppedLeadDecel): behind a lead OP brakes at least at the steady decel that brings the car to
+  # 30 km/h 35 m before it, for the FSM to finish the stop and hold, while the plan agrees (below C1_STOPPED_LEAD_PLAN)
+  # so a parked car the model doesn't stop for is left alone. Deeper than -1.5 as for stops (C1_OP_STOP_DEEP_FROM).
+  C1_STOPPED_LEAD_PLAN = -0.3  # m/s^2
+  # Lead braking carries on through a lead dropout this long while the plan still wants to brake (route 00000037 at
+  # 122.8 s: cars queued at a red light lost for a moment, OP let go just as the pressure came)
+  C1_OP_LEAD_HOLD_FRAMES = 150
+  # City Safety: the camera's collision warning (FSM0 byte 3 bits 1-0) hands its frames back for this long (volvo_c1.h
+  # VOLVO_C1_CAM_ALERT_HOLD_US refuses OP's meanwhile)
+  C1_CAM_ALERT_FRAMES = 300
+  C1_BRAKE_TEST_EASE = 0.5  # m/s^2
+  C1_BRAKE_TEST_PRESSURE_SEEN = 10  # 0x1B0 BrakePress0 counts: pressure has started building
+  # Test 5: while the camera brakes, 0x280 byte 5 (SpeedTarget) is the speed it brakes towards (about the lead's speed,
+  # 0 when stopping hard; routes 13/16) instead of its cruising target. OP's brake frames send the test's end speed.
+  # volvo_c1.h never lets it go below the current speed - 17 km/h.
 
 
 @dataclass
@@ -37,7 +291,8 @@ class VolvoCarDocs(CarDocs):
 
 @dataclass
 class VolvoC1PlatformConfig(PlatformConfig):
-  dbc_dict: DbcDict = field(default_factory=lambda: {Bus.pt: 'volvo_v40_2017_pt', Bus.cam: 'volvo_v40_2017_pt'})
+  # Delphi ESR tracks (0x500..0x53F, 20 Hz) are on bus 1; read-only, nothing is sent to the radar.
+  dbc_dict: DbcDict = field(default_factory=lambda: {Bus.pt: 'volvo_v40_2017_pt', Bus.cam: 'volvo_v40_2017_pt', Bus.radar: 'ESR'})
 
 
 @dataclass
@@ -103,7 +358,39 @@ class CAR(Platforms):
 VOLVO_VERSION_REQUEST = bytes([uds.SERVICE_TYPE.READ_DATA_BY_IDENTIFIER]) + p16(0xf1a2)
 VOLVO_VERSION_RESPONSE = bytes([uds.SERVICE_TYPE.READ_DATA_BY_IDENTIFIER + 0x40]) + p16(0xf1a2)
 FW_QUERY_CONFIG = FwQueryConfig(
-  requests=[Request([VOLVO_VERSION_REQUEST], [VOLVO_VERSION_RESPONSE], bus=0, brand_query_only=True)],
+  requests=[Request([VOLVO_VERSION_REQUEST], [VOLVO_VERSION_RESPONSE], bus=0)],
   fw_version_regex=br"[0-9]{8} [A-Z]{2}\x00{13}",
 )
 DBC = CAR.create_dbc_map()
+
+
+def volvo_c1_aol_allowed(lka_state: bool, acc_on: bool) -> bool:
+  # Always on lateral needs the dash LKA switch on and stock ACC switched on (standby or active, FSM0 ACCStatusOnOff).
+  # With the ignition on and ACC still off (0x30 byte 7 = 0x88) the LKA bit alone is not enough.
+  return lka_state and acc_on
+
+
+def volvo_c1_stock_acc_owns_cruise(car_fingerprint, pcm_cruise: bool, controls_enabled: bool) -> bool:
+  # V40 is lateral-only: stock ACC owns speed, so OP never needs to cancel it. A cancel sent after OP disengages
+  # (for example when stock ACC braking trips the brake-pressure bits) can drop stock ACC.
+  # A driver brake still drops stock ACC by itself.
+  return car_fingerprint == CAR.VOLVO_V40 and pcm_cruise and not controls_enabled
+
+
+# CCButtons (0x10) signals other than the button bits in byte 7: the CEM's own bytes 0-6. A Resume that repeats them
+# looks like a real press; the panda only lets it through if they equal the last stock frame it saw.
+C1_BUTTON_STOCK_SIGNALS = ("byte0", "byte1", "byte2", "byte3", "byte4", "byte5", "byte6",
+                           "ACCMinusBtn", "TimeGapIncreaseBtn", "TimeGapDecreaseBtn")
+
+
+def volvo_c1_acc_owns_brake(brake_status: int, brake_hold: bool, acc_active: bool) -> bool:
+  """True while stock ACC (not the driver) is braking or holding the car, so the 0x55 pressure bits are not a pedal.
+  Mirrors volvo_c1_update_brake_pressed() in volvo_c1.h.
+  0x1B0 byte 2: 0xA5 = ACC braking (status 5, always ACC), 0xA1 = just before/after a braking event (status 1),
+  0xE0/0xE1 = ACC holding at standstill (hold bit). 0xA1 and the hold bit only count while ACC is active (0x30 byte 7 bit 2)."""
+  return brake_status == 5 or (acc_active and (brake_status == 1 or brake_hold))
+
+
+# After ACC braking ends its pressure bleeds off for up to ~0.7 s: while ACC stays active the pressure bits keep counting
+# as ACC's this long (100 Hz frames) after ACC last owned the brake. Mirrors VOLVO_C1_ACC_BRAKE_GRACE_US in volvo_c1.h.
+C1_ACC_BRAKE_GRACE_FRAMES = 100

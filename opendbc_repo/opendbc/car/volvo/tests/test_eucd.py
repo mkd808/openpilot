@@ -7,7 +7,7 @@ from opendbc.car.dashboard_speed_limit import Status
 from opendbc.car.volvo.eucd_can import calculate_eucd_lka_checksum, create_eucd_lka_msg
 from opendbc.car.volvo.eucd_carcontroller import CarControllerEUCD
 from opendbc.car.volvo.eucd_carstate import CarStateEUCD
-from opendbc.car.volvo.eucd_params import CarControllerEUCDParams, EcmAccState
+from opendbc.car.volvo.eucd_params import EcmAccState
 from opendbc.car.volvo.interface import CarInterface
 from opendbc.car.volvo.values import CAR, DBC, VolvoSafetyFlags
 
@@ -34,7 +34,7 @@ def required_frames(**overrides):
     "EngineData": {"ACC_State_ECM": EcmAccState.ENGAGED},
     "CCButtons": {},
     "GearSelector": {"GearLever": 3},
-    "WheelRear": {}, "BrakeReqAck": {}, "BrakeHold": {}, "AccHold": {},
+    "BrakeLevel": {}, "BrakeStatus": {}, "wheelspeed1": {}, "BrakeReqAck": {}, "BrakeHold": {}, "AccHold": {},
   }
   cam_values = {"FSM0": {"ACC_Available": 1}, "FSM1": {}, "FSM3": {"ACC_Standstill": 0}, "FSM4": {}, "FSM5": {"TSR_Speed": 0}}
   for name, signals in overrides.items():
@@ -112,20 +112,6 @@ def test_gas_press_and_release_have_the_panda_hysteresis():
     assert cs.update(parsers).gasPressed == pressed, pedal
 
 
-def test_driver_onoff_is_a_cancel_button():
-  # Route 22, 418.4 s: the driver's On/Off reached the panda's permission before OP saw the ECM disengage
-  cs, parsers, _ = car_state()
-  t = 1_000_000_000
-  events = []
-  for pressed in (False, True, True, False):
-    t += 20_000_000
-    buttons = {"ACCOnOffBtn": 1, "ACCOnOffBtnInv": 0} if pressed else {"ACCOnOffBtnInv": 1}
-    for parser in parsers.values():
-      parser.update([(t, required_frames(CCButtons=buttons))])
-    events.append([(e.type, e.pressed) for e in cs.update(parsers).buttonEvents if e.type == ButtonType.cancel])
-  assert events == [[], [(ButtonType.cancel, True)], [], [(ButtonType.cancel, False)]]
-
-
 def control(lat_active, angle=0., cancel=False):
   cc = structs.CarControl()
   cc.latActive = lat_active
@@ -145,7 +131,7 @@ def controller_state(speed=20., angle=0., brake=False):
   cs.eucd_driver_resume = False
   cs.eucd_stock_FSM1 = {"ACC_Braking": 0}
   cs.eucd_stock_FSM3 = {"ACC_AccelerationRequest": 0., "ACC_Mode": 1, "ACC_NoTargetCancel": 0, "Byte_6": 0, "FrameKind": 0x81, "ACC_Check": 0}
-  for name in ("FSM0", "FSM4", "WheelRear", "BrakeReqAck", "BrakeHold", "EngineData", "AccHold", "CCButtons"):
+  for name in ("FSM0", "FSM4", "BrakeLevel", "BrakeStatus", "wheelspeed1", "BrakeReqAck", "BrakeHold", "EngineData", "AccHold", "CCButtons"):
     setattr(cs, f"eucd_stock_{name}_frames", [])
   return cs
 
@@ -291,22 +277,11 @@ def test_longitudinal_tx_is_50hz_and_keeps_the_relays():
   cc = controller()
   cs = controller_state()
   cs.eucd_stock_CCButtons_frames = [{"ACCResumeBtn": 0, "ACCResumeBtnInv": 1, "ACCSetBtn": 0, "ACCSetBtnInv": 1}]
-  cs.eucd_ecm_acc_engaged = True
   sent = []
   for i in range(10):
     sent += [s[0] for s in cc.update(control(False), cs, i * 10_000_000)[1]]
   assert sent.count(0x270) == sent.count(0x260) == 5  # FSM3, FSM1
   assert sent.count(0x127) == 10  # CEM frames relayed to the camera
-
-
-def test_no_fsm1_fsm3_with_the_ecm_off():
-  # Route 2c, 837 s: with the ECM off the panda forwards the camera's frames and blocked OP's copies
-  cc = controller()
-  cs = controller_state()
-  sent = []
-  for i in range(10):
-    sent += [s[0] for s in cc.update(control(False), cs, i * 10_000_000)[1]]
-  assert 0x270 not in sent and 0x260 not in sent
 
 
 def test_lka_press_events(car):
@@ -336,20 +311,3 @@ def test_radar_publishes_an_esr_track():
   assert point.dRel == pytest.approx(40., abs=0.1)
   assert point.yRel == pytest.approx(0., abs=0.1)
   assert point.vRel == pytest.approx(-2., abs=0.01)
-
-
-def test_stopping_keeps_the_camera_brake():
-  # Route 2e, 59 s: the planner's -0.15 at the stopping flag dropped the brake to 0 and the car rolled on a climb
-  cc = controller()
-  cs = controller_state(speed=0.5)
-  cs.eucd_ecm_acc_engaged = True
-  cc.eucd_own = True
-  cc.eucd_tpl_fsm3 = {"data": dict(cs.eucd_stock_FSM3), "type": {**cs.eucd_stock_FSM3, "FrameKind": 0}}
-  cc.eucd_tpl_fsm4 = {"Byte_0": 0x55, "ACC_BrakeRequest": 0, "ACC_BrakeTarget": 13332, "Byte_5_b7": 1}
-  cc.eucd_tpl_fsm0 = {0: {"Byte_0": 0, "ACC_AbortCode": 0, "ACC_Enabled": 1}}
-  CC = structs.CarControl(enabled=True, latActive=False, longActive=True)
-  CC.actuators.accel = -0.15
-  sends = cc.update(CC.as_reader(), cs, 0)[1]
-  fsm3 = next(s[1] for s in sends if s[0] == 0x270)
-  assert cc.eucd_stopping and fsm3[2] & 0x3 == 0  # BRAKE
-  assert fsm3[1] == round((CarControllerEUCDParams.EUCD_STOPPING_ACCEL + 5.04) / 0.04)

@@ -15,7 +15,9 @@
 #define VOLVO_EUCD_Brake_Info    0x20AU  // RX, driver brake pressed
 #define VOLVO_EUCD_CCButtons     0x127U  // TX by OP, CC buttons
 #define VOLVO_EUCD_PSCM1         0x246U  // TX by OP to camera, PSCM state
-#define VOLVO_EUCD_WHEEL_REAR    0x220U  // TX by OP to camera, rear wheel speeds + brake request active
+#define VOLVO_EUCD_BRAKE_LEVEL   0x133U  // TX by OP to camera, brake level
+#define VOLVO_EUCD_BRAKE_ACK     0x323U  // TX by OP to camera, brake applied
+#define VOLVO_EUCD_WHEELSPEED1   0x220U  // TX by OP to camera, rear wheel speeds + brake request active
 #define VOLVO_EUCD_BRAKE_REQ_ACK 0x299U  // TX by OP to camera, brake request ack
 #define VOLVO_EUCD_BRAKE_HOLD    0x1FFU  // TX by OP to camera, brake hold state (masked in OP's no-target stop)
 #define VOLVO_EUCD_ACC_HOLD      0x325U  // TX by OP to camera, ECM ACC hold state (shown as standby in OP's no-target stop)
@@ -24,7 +26,7 @@
 #define VOLVO_EUCD_FSM3          0x270U  // TX by OP, ACC accel request + status
 #define VOLVO_EUCD_FSM4          0x31AU  // TX by OP, camera's relayed; brake request
 
-// The camera's own FSM3/FSM4 just received: relayed unchanged while it drives (OP's long off), even past OP's limits
+// The camera's own FSM3/FSM4 just received: may go back unchanged beyond OP's limits, nothing else
 #define VOLVO_EUCD_CAM_FRAMES 4U
 #define VOLVO_EUCD_CAM_FRAME_MAX_AGE_US 100000U
 typedef struct {
@@ -82,7 +84,8 @@ static void volvo_eucd_rx_hook(const CANPacket_t *msg) {
     if (addr == VOLVO_EUCD_AccPedal) {
       // Signal: AccPedal
       unsigned int gas_raw = (((unsigned int)msg->data[2] & 0x03U) << 8) | (unsigned int)msg->data[3];
-      // 10% to press, under 9% to release, or a held foot flickers it (route 00000007, 273.7 s)
+      // 10% to press, under 9% to release: a foot held at 10% flickered it each frame (route 00000007, 273.7 s),
+      // dropping and restoring OP's long out of step with the host, which ended the drive with controlsMismatch
       gas_pressed = gas_raw >= (gas_pressed ? VOLVO_EUCD_GAS_RELEASE : VOLVO_EUCD_GAS_PRESS);
     }
 
@@ -97,7 +100,8 @@ static void volvo_eucd_rx_hook(const CANPacket_t *msg) {
     }
 
     if (addr == VOLVO_EUCD_PSCM1) {
-      // Signal: SteeringAngleServo (factor 0.0447, offset -1465 deg), stored as angle_deg * 100
+      // Signal: SteeringAngleServo (16-bit big-endian, bytes 2-3, factor 0.0447, offset -1465 deg).
+      // Stored as angle_deg * 100 to match VOLVO_EUCD_STEERING_LIMITS.angle_deg_to_can in the tx hook.
       unsigned int angle_raw = ((unsigned int)msg->data[2] << 8) | (unsigned int)msg->data[3];
       int angle_meas_new = ROUND(((angle_raw * 0.0447f) - 1465.0f) * 100.0f);
       update_sample(&angle_meas, angle_meas_new);
@@ -134,7 +138,8 @@ static void volvo_eucd_optional_rx(const CANPacket_t *msg) {
   }
 }
 
-// EUCD sends LKAAngleReq=0 when not steering, so the angle must be exactly zero while disabled
+// EUCD sends LKAAngleReq=0 with LKASteerDirection=NONE when not steering, so the commanded angle must
+// be exactly zero while disabled, not near the measurement like the shared angle check requires.
 static bool volvo_eucd_angle_cmd_checks(int desired_angle, const AngleSteeringLimits limits) {
   const bool allowed = lateral_controls_allowed();
   bool violation = false;
@@ -175,7 +180,8 @@ static bool volvo_eucd_tx_hook(const CANPacket_t *msg) {
     },
   };
 
-  // FSM3 byte1 accel: raw = byte1 - 126, 0.04 m/s^2 per step (+2.0 to -3.52)
+  // FSM3 byte1 = ACC_AccelerationRequest (factor 0.04, offset -5.04); raw_accel = byte1 - 126.
+  // +50 raw = +2.0 m/s^2 max accel; -88 raw = -3.52 m/s^2 max decel (openpilot's -3.5 on the 0.04 step).
   static const LongitudinalLimits VOLVO_EUCD_LONG_LIMITS = {
     .max_accel = 50,
     .min_accel = -88,
@@ -186,12 +192,14 @@ static bool volvo_eucd_tx_hook(const CANPacket_t *msg) {
   bool violation = false;
   const unsigned int addr = msg->addr;
 
-  // Only ACC engaged, the same condition the fwd hook blocks the camera's frames on
+  // Only ACC engaged: lateral has its own AOL axis, while a late host request must not drop the camera's
+  // frames on their way to the ECM, as the fwd hook blocks them on this same condition.
   const bool long_allowed = controls_allowed && !gas_pressed_prev;
 
   // CC buttons to the car; the camera bus gets every CEM frame relayed, which cannot engage the ECM
   if ((addr == VOLVO_EUCD_CCButtons) && (msg->bus == VOLVO_EUCD_MAIN_BUS)) {
-    // No resume without controls allowed, no cancel without cruise engaged
+    // Violation if resume button is pressed while controls not allowed, or
+    // if cancel button is pressed when cruise isn't engaged.
     violation |= !cruise_engaged_prev && (GET_BIT(msg, 59U) || !(GET_BIT(msg, 43U)));  // Signals: ACCOnOffBtn, ACCOnOffBtnInv (cancel)
     violation |= !controls_allowed && (GET_BIT(msg, 61U) || !(GET_BIT(msg, 45U)));  // Signals: ACCResumeBtn, ACCResumeBtnInv (resume)
   }
@@ -204,11 +212,13 @@ static bool volvo_eucd_tx_hook(const CANPacket_t *msg) {
 
   // Safety check for Lane Keep Assist action.
   if (addr == VOLVO_EUCD_FSM2) {
-    // Signal: LKAAngleReq (14 bits, 0.04 deg, offset -327.68), as angle_deg * 100
+    // Signal: LKAAngleReq (14-bit big-endian over bytes 3-4, factor 0.04, offset -327.68 deg).
+    // raw*0.04 - 327.68 deg, carried here as angle_deg * 100 => raw*4 - 32768.
     unsigned int angle_raw = (((unsigned int)msg->data[3] & 0x3FU) << 8) | (unsigned int)msg->data[4];
     int desired_angle = ((int)angle_raw * 4) - 32768;
 
-    // Gate on the angle, not LKASteerDirection, which pauses ~8 frames on a direction change
+    // Gate on the angle command, not LKASteerDirection: EUCD needs a ~8-frame NONE pause on a
+    // direction change while OP still emits a tracking angle; gating direction would stall lateral.
     if (volvo_eucd_angle_cmd_checks(desired_angle, VOLVO_EUCD_STEERING_LIMITS)) {
       violation = true;
     }
@@ -222,10 +232,14 @@ static bool volvo_eucd_tx_hook(const CANPacket_t *msg) {
     }
   }
 
-  // Long: controls_allowed and range check; stock FSM3 still flows cam->main
+  // Longitudinal control: gate on controls_allowed + range check.
+  // check_relay=false lets stock FSM3 flow cam->main; OP overlays only when long-active.
   if (addr == VOLVO_EUCD_FSM3) {
     int raw_accel = (int)msg->data[1] - 126;
-    // Neutral accel only without controls; with them the accel range, or the camera's own frame while it drives
+    // When controls are not allowed, only the inactive (neutral) accel is permitted so OP
+    // can relay stock FSM3 at 50Hz without faulting the ECU. When controls are allowed,
+    // enforce the standard accel range.
+    // The camera's own frame (its hard brake below the limit) may go back unchanged while OP's long is allowed.
     const bool cam_frame = long_allowed && volvo_eucd_cam_frames_match(&volvo_eucd_cam_fsm3, msg);
     bool accel_violation;
     if (controls_allowed) {
@@ -286,11 +300,13 @@ static safety_config volvo_eucd_init(uint16_t param) {
   }
   static const CanMsg VOLVO_EUCD_TX_MSGS[] = {
     {VOLVO_EUCD_CCButtons, VOLVO_EUCD_MAIN_BUS,  8, .check_relay = false},
-    // relayed by OP, Set/Minus/Resume released while the camera is shown standby; check_relay so the CEM's frame does not pass
+    // relayed by OP with Set to re-engage the camera's ACC; check_relay so the CEM's frame does not pass along with it
     {VOLVO_EUCD_CCButtons, VOLVO_EUCD_PARTY_BUS, 8, .check_relay = true},
     {VOLVO_EUCD_PSCM1,     VOLVO_EUCD_PARTY_BUS, 8, .check_relay = true},  // OP replaces stock steering servo state
     // car -> camera, relayed by OP
-    {VOLVO_EUCD_WHEEL_REAR,    VOLVO_EUCD_PARTY_BUS, 8, .check_relay = true},
+    {VOLVO_EUCD_BRAKE_LEVEL,   VOLVO_EUCD_PARTY_BUS, 8, .check_relay = true},
+    {VOLVO_EUCD_BRAKE_ACK,     VOLVO_EUCD_PARTY_BUS, 8, .check_relay = true},
+    {VOLVO_EUCD_WHEELSPEED1,   VOLVO_EUCD_PARTY_BUS, 8, .check_relay = true},
     {VOLVO_EUCD_BRAKE_REQ_ACK, VOLVO_EUCD_PARTY_BUS, 8, .check_relay = true},
     {VOLVO_EUCD_BRAKE_HOLD,    VOLVO_EUCD_PARTY_BUS, 8, .check_relay = true},
     {VOLVO_EUCD_ACC_HOLD,      VOLVO_EUCD_PARTY_BUS, 8, .check_relay = true},

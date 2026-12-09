@@ -27,11 +27,10 @@ class CarStateEUCD(CarStateBase):
     self._eucd_pending_delta = 0
     self._eucd_custom_acc_step = 1
     self.eucd_gap_button_states = {"TimeGapIncreaseBtn": False, "TimeGapDecreaseBtn": False}
-    self.eucd_driver_onoff = False  # driver's ACC On/Off held (bit set, inverted copy cleared)
     self.eucd_driver_resume = False  # driver's Resume held (bit set, inverted copy cleared)
-    # Set by the carcontroller: while OP owns the ECM, the ACC standstill is OP's
-    self.eucd_op_owns_ecm = False
-    self.eucd_op_standstill = False
+    # Set by the carcontroller: OP's stop to 0 owns the ACC standstill
+    self.eucd_full_stop_active = False
+    self.eucd_full_stop_standstill = False
     self.eucd_ecm_standstill_ready = False
     self.eucd_lka_on = False  # the driver's LKA on/off, always on lateral follows it
     self.eucd_gas_pressed = False
@@ -49,7 +48,8 @@ class CarStateEUCD(CarStateBase):
     ret.vEgo, ret.aEgo = self.update_speed_kf(ret.vEgoRaw)
     ret.standstill = ret.vEgoRaw < 0.1
 
-    # Gas: 10% to press, under 9% to release, as the panda (route 00000007)
+    # gas pedal
+    # 10% to press, under 9% to release, as the panda: a foot held at 10% flickered it each frame (route 00000007)
     self.eucd_gas_pressed = pt_cp.vl["AccPedal"]["AccPedal"] >= (9 if self.eucd_gas_pressed else 10)
     ret.gasPressed = self.eucd_gas_pressed
 
@@ -74,9 +74,9 @@ class CarStateEUCD(CarStateBase):
     # ECM is the ACC master
     self.eucd_ecm_acc_engaged = int(pt_cp.vl["EngineData"]["ACC_State_ECM"]) == EcmAccState.ENGAGED
     ret.cruiseState.enabled = self.eucd_ecm_acc_engaged
-    # Camera standstill hold, gated by the car's standstill; OP's own while it owns the ECM
-    if self.eucd_op_owns_ecm:
-      ret.cruiseState.standstill = self.eucd_op_standstill and ret.standstill
+    # Camera standstill hold, gated by the car's standstill; OP's own in its stop to 0
+    if self.eucd_full_stop_active:
+      ret.cruiseState.standstill = self.eucd_full_stop_standstill and ret.standstill
     else:
       ret.cruiseState.standstill = bool(cam_cp.vl["FSM3"]["ACC_Standstill"]) and ret.standstill
     # The car holds the stop (BrakeReqAck b0 bit7, route 807)
@@ -143,10 +143,6 @@ class CarStateEUCD(CarStateBase):
       pressed = bool(pt_cp.vl["CCButtons"][signal]) and not pt_cp.vl["CCButtons"][signal + "Inv"]
       button_events.extend(create_button_events(pressed, self.eucd_gap_button_states[signal], {True: ButtonType.gapAdjustCruise}))
       self.eucd_gap_button_states[signal] = pressed
-    # Driver's On/Off as cancel, so OP disengages before the panda drops permission (route 22, 418.4 s)
-    driver_onoff = bool(pt_cp.vl["CCButtons"]["ACCOnOffBtn"]) and not pt_cp.vl["CCButtons"]["ACCOnOffBtnInv"]
-    button_events.extend(create_button_events(driver_onoff, self.eucd_driver_onoff, {True: ButtonType.cancel}))
-    self.eucd_driver_onoff = driver_onoff
     driver_resume = bool(pt_cp.vl["CCButtons"]["ACCResumeBtn"]) and not pt_cp.vl["CCButtons"]["ACCResumeBtnInv"]
     button_events.extend(create_button_events(driver_resume, self.eucd_driver_resume, {True: ButtonType.resumeCruise}))
     self.eucd_driver_resume = driver_resume
@@ -169,7 +165,9 @@ class CarStateEUCD(CarStateBase):
     # Frames carcontroller relays 1:1
     self.eucd_stock_FSM0_frames = eucd_all_frames(cam_cp, "FSM0")
     self.eucd_stock_FSM4_frames = eucd_all_frames(cam_cp, "FSM4")
-    self.eucd_stock_WheelRear_frames = eucd_all_frames(pt_cp, "WheelRear")
+    self.eucd_stock_BrakeLevel_frames = eucd_all_frames(pt_cp, "BrakeLevel")
+    self.eucd_stock_BrakeStatus_frames = eucd_all_frames(pt_cp, "BrakeStatus")
+    self.eucd_stock_wheelspeed1_frames = eucd_all_frames(pt_cp, "wheelspeed1")
     self.eucd_stock_BrakeReqAck_frames = eucd_all_frames(pt_cp, "BrakeReqAck")
     self.eucd_stock_BrakeHold_frames = eucd_all_frames(pt_cp, "BrakeHold")
     self.eucd_stock_EngineData_frames = eucd_all_frames(pt_cp, "EngineData")
@@ -198,7 +196,9 @@ class CarStateEUCD(CarStateBase):
       ("EngineData", 66),
       ("CCButtons", 66),
       ("GearSelector", 66),
-      ("WheelRear", 50),
+      ("BrakeLevel", 50),
+      ("BrakeStatus", 25),
+      ("wheelspeed1", 50),
       ("BrakeReqAck", 50),
       ("BrakeHold", 50),
       ("AccHold", 25),

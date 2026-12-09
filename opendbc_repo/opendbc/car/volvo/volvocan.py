@@ -1,3 +1,7 @@
+from opendbc.car.volvo.eucd_params import LongMode
+from opendbc.car.volvo.values import CarControllerParams
+
+
 def create_c1_pscm_message(packer, msg_pscm: dict):
   values = {
     "LKATorque": 0,
@@ -34,5 +38,121 @@ def create_c1_steering_control(packer, apply_angle: float, lat_active: bool):
   return packer.make_can_msg("FSM1", 0, values)
 
 
-def create_c1_cancel(packer):
-  return packer.make_can_msg("CCButtons", 0, {"ACCStopBtn": 1})
+def create_c1_cancel(packer, stock: dict | None = None, bus: int = 0):
+  """ACC Cancel. With the stock frame's bytes (carstate.c1_buttons_stock) it carries what a real press carries (route
+  0000002e: the car ignored the all-zero frame); on bus 2 it is the relay of one of the car's frames to the camera."""
+  values = {**stock} if stock else {}
+  values["ACCStopBtn"] = 1
+  return packer.make_can_msg("CCButtons", bus, values)
+
+
+def create_c1_set(packer, stock: dict | None = None, bus: int = 0):
+  """Set (+) button for the camera: re-engages its ACC above 30 km/h after a scoped stop (eucd_p3 resync)."""
+  values = {**stock} if stock else {}
+  values["ACCSetBtn"] = 1
+  return packer.make_can_msg("CCButtons", bus, values)
+
+
+def create_c1_resume(packer, stock: dict | None = None, bus: int = 0):
+  """Resume button. With the stock frame's bytes 0-6 (carstate.c1_buttons_stock) it carries what a real press carries;
+  without them it falls back to the cancel frame's shape (all other bytes 0). On bus 2 it is the relay of one of the
+  car's frames to the camera."""
+  values = {**stock} if stock else {}
+  values["ACCResumeBtn"] = 1
+  return packer.make_can_msg("CCButtons", bus, values)
+
+
+# V40 longitudinal: the camera's 0x160 (FSM2, accel request) and 0x280 (FSM4, mode and traction) carry no counter or
+# checksum, so OP's frames are the stock frame with its own values. Copying the stock frame keeps the camera's masked
+# copy (every 5th 0x160) and every bit OP doesn't decide.
+# The masked copy is the frame before it ANDed with this:
+C1_FSM2_MASK = bytes((0x6F, 0xFF, 0x2A, 0xBF, 0xFF, 0x2F, 0xFF, 0x7F))
+
+def c1_next_long_mode(mode: LongMode, accel: float) -> LongMode:
+  CCP = CarControllerParams
+  if mode == LongMode.BRAKE and accel < CCP.C1_BRAKE_EXIT:
+    return LongMode.BRAKE
+  if mode == LongMode.DRIVE and accel >= CCP.C1_DRIVE_EXIT:
+    return LongMode.DRIVE
+  if accel < CCP.C1_BRAKE_ENTER:
+    return LongMode.BRAKE
+  if accel >= CCP.C1_DRIVE_ENTER:
+    return LongMode.DRIVE
+  return LongMode.COAST
+
+
+def c1_traction(accel: float, mode: LongMode) -> int:
+  # 0x280 ACC_TractionRequest: unsigned in drive, signed in coast, 0 in brake
+  if mode == LongMode.BRAKE:
+    return 0
+  traction = round(CarControllerParams.C1_TRACTION_GAIN * accel)
+  if mode == LongMode.DRIVE:
+    return min(max(traction, 0), 255)
+  return min(max(traction, -127), -1) & 0xFF
+
+
+def create_c1_acc_request(packer, stock_fsm2: dict, accel: float, brake: bool | None = None):
+  # 0x160 with OP's accel request; brake sets both hydraulic request flags
+  CCP = CarControllerParams
+  values = {**stock_fsm2, "ACC_AccelRequest": min(max(accel, CCP.C1_ACCEL_REQUEST_MIN), CCP.C1_ACCEL_REQUEST_MAX)}
+  if brake is not None:
+    values["ACC_BrakeRequest"] = int(brake)
+    values["ACC_BrakeRequest_B"] = int(brake)
+  return packer.make_can_msg("FSM2", 0, values)
+
+
+def create_c1_fullstop_request(packer, stock_fsm2: dict, accel: float, flag_a: bool, flag_b: bool):
+  """Phase C: 0x160 as the camera sends it at its own standstill, the stopping bit (byte 0 bit 3) set, flags A/B as given."""
+  values = {**stock_fsm2, "Byte_0": int(stock_fsm2["Byte_0"]) | 0x08,
+            "ACC_AccelRequest": min(max(accel, CarControllerParams.C1_ACCEL_REQUEST_MIN), 0.),
+            "ACC_BrakeRequest": int(flag_a), "ACC_BrakeRequest_B": int(flag_b)}
+  return packer.make_can_msg("FSM2", 0, values)
+
+
+def create_c1_fsm0_hold(packer, stock: dict):
+  """Phase C2: the camera's standby 0x30 for the car with ACCStatusActive set and its cancel reason cleared (volvo_c1.h)."""
+  values = {**stock, "ACCStatusActive": 1, "Byte_3_b7_2": 0, "FCWSomething": 0}
+  return packer.make_can_msg("FSM0", 0, values)
+
+
+def create_c1_ecm_acc_off(packer, name: str, stock: dict):
+  """C3: the car's ECM frame for the camera (bus 2) with only its ACC-active state cleared (volvo_c1.h): 0x2C5 (ACC)
+  SpeedTargetACC (byte 0 bit 0, byte 1), 0x2B5 (ECM7) byte 4 bit 0."""
+  values = {k: int(v) for k, v in stock.items() if k.startswith("Byte_")}
+  if name == "ACC":
+    values["Byte_0"] &= 0xFE
+    values["Byte_1"] = 0
+  else:
+    values["Byte_4"] &= 0xFE
+  return packer.make_can_msg(name, 2, values)
+
+
+def create_c1_brake_relay(packer, stock: dict):
+  # The car's 0x1B0 for the camera (bus 2): while the car reports ACC braking (status 5), with the status and both
+  # pressures zeroed so the camera doesn't see braking it didn't ask for; otherwise unchanged
+  values = {**stock}
+  if int(stock["BrakeStatus"]) == 5:
+    values.update({"BrakeStatus": 0, "BrakePress0": 0, "BrakePress1": 0})
+  return packer.make_can_msg("BrakeMessages", 2, values)
+
+
+def create_c1_fsm0_relay(packer, stock: dict, tracking: bool):
+  # The camera's FSM0 (0x30) for the car (bus 0): ACCStatusTracking set while OP brakes and ACC is active, as the
+  # camera sets it in every frame of its own braking; otherwise unchanged
+  values = {**stock}
+  if tracking and int(stock["ACCStatusActive"]):
+    values["ACCStatusTracking"] = 1
+  return packer.make_can_msg("FSM0", 0, values)
+
+
+def create_c1_acc_mode(packer, stock_fsm4: dict, accel: float | None = None, mode: LongMode | None = None,
+                       target_kph: float | None = None):
+  # 0x280 with OP's mode and its traction for accel; without a mode the stock frame is copied. In brake mode a target
+  # speed (byte 5 SpeedTarget, the speed the braking aims for) replaces the camera's when it is lower.
+  values = {**stock_fsm4}
+  if mode is not None:
+    values["ACC_Mode"] = int(mode)
+    values["ACC_TractionRequest"] = c1_traction(accel, mode)
+    if mode == LongMode.BRAKE and target_kph is not None:
+      values["SpeedTarget"] = min(int(stock_fsm4["SpeedTarget"]), max(int(round(target_kph)), 0))
+  return packer.make_can_msg("FSM4", 0, values)

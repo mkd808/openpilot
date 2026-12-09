@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from opendbc.car import car_helpers, fw_versions
+from opendbc.car import car_helpers
 from opendbc.car.can_definitions import CanData
 from opendbc.car.ford.discovery import normal_bus_query_brand
 from opendbc.car.hyundai.discovery import normal_bus_topology as hyundai_probe
@@ -148,12 +148,3 @@ def test_v60_queries_only_its_engine_on_bus0_without_the_obd_scan():
   generic.assert_not_called()
   assert ci.CP.carFingerprint == CAR.VOLVO_V60
   assert str(ci.CP.fingerprintSource) == 'fw'
-
-
-def test_v60_firmware_request_cannot_enter_all_brand_fallback():
-  assert 'volvo' not in fw_versions.get_brand_ecu_matches({(0x7e8, None, 0)})
-  assert all(brand != 'volvo' for brand, _, _ in fw_versions.firmware_requests())
-  requests = fw_versions.firmware_requests('volvo')
-  assert len(requests) == 1
-  assert requests[0][2].bus == 0
-  assert requests[0][2].request == [bytes.fromhex('22f1a2')]

@@ -1,0 +1,1583 @@
+import copy
+from types import SimpleNamespace
+
+import pytest
+
+from opendbc.can import CANPacker, CANParser
+from opendbc.car import Bus, structs
+from opendbc.car.volvo.carcontroller import CarController
+from opendbc.car.volvo.eucd_params import LongMode
+from opendbc.car.volvo.interface import CarInterface
+from opendbc.car.volvo.values import CAR, DBC as DBCS, CarControllerParams
+from opendbc.car.volvo.volvocan import C1_FSM2_MASK, c1_next_long_mode, c1_traction, create_c1_acc_mode, create_c1_acc_request
+from opendbc.safety.tests.libsafety import libsafety_py
+from opendbc.safety.tests.test_volvo_c1 import packet
+
+DBC = "volvo_v40_2017_pt"
+FSM2, FSM4 = 0x160, 0x280
+BUTTONS = 0x10
+BRAKE_MSGS = 0x1B0
+FSM0_ID = 0x30
+
+# stock camera frames, route 7c7d3d5e5ff31d51/0000000d (ACC stop and go); tools/volvo_c1/replay_encode.py checks every frame
+FSM2_ACC_OFF = bytes.fromhex("9000df5408d001bf")
+FSM2_ENGAGE = bytes.fromhex("b000dd54dbd001b0")
+FSM2_BRAKE = bytes.fromhex("9000fd5433f001a5")
+# (normal, the masked copy after it)
+FSM2_MASKED_PAIRS = [
+  (FSM2_ACC_OFF, bytes.fromhex("00000a140800013f")),
+  (bytes.fromhex("b000dd54cfd001af"), bytes.fromhex("20000814cf00012f")),
+  (bytes.fromhex("9000fd53f9f001a3"), bytes.fromhex("00002813f9200123")),
+]
+FSM2_FRAMES = [FSM2_ACC_OFF, FSM2_ENGAGE, FSM2_BRAKE] + [f for pair in FSM2_MASKED_PAIRS for f in pair]
+# (0x280 frame, the 0x160 request raw before it)
+FSM4_BRAKE = (bytes.fromhex("400000000015dc00"), 64)
+FSM4_COAST = (bytes.fromhex("400000000002dda3"), 52)
+FSM4_DRIVE = (bytes.fromhex("40000000001dde62"), 77)
+
+
+def parse(name: str, addr: int, freq: int, dat: bytes) -> dict:
+  cp = CANParser(DBC, [(name, freq)], 0)
+  cp.update([(0, [(addr, dat, 0)])])
+  return copy.copy(cp.vl[name])
+
+
+def traction_value(b: int, mode: LongMode) -> int:
+  return b - 256 if mode == LongMode.COAST and b > 127 else b
+
+
+def request(stock: bytes, accel=None, brake=None) -> bytes:
+  fsm2 = parse("FSM2", FSM2, 50, stock)
+  return create_c1_acc_request(CANPacker(DBC), fsm2, fsm2["ACC_AccelRequest"] if accel is None else accel, brake)[1]
+
+
+def mode_msg(stock: bytes, accel=None, mode=None) -> bytes:
+  return create_c1_acc_mode(CANPacker(DBC), parse("FSM4", FSM4, 40, stock), accel, mode)[1]
+
+
+@pytest.mark.parametrize("stock", FSM2_FRAMES)
+def test_request_copy_is_byte_identical(stock):
+  assert request(stock) == stock
+
+
+@pytest.mark.parametrize("stock", [FSM4_BRAKE[0], FSM4_COAST[0], FSM4_DRIVE[0]])
+def test_mode_copy_is_byte_identical(stock):
+  assert mode_msg(stock) == stock
+
+
+@pytest.mark.parametrize("normal,masked", FSM2_MASKED_PAIRS)
+def test_masked_copy_is_the_frame_and_mask(normal, masked):
+  assert bytes(a & b for a, b in zip(normal, C1_FSM2_MASK, strict=True)) == masked
+
+
+@pytest.mark.parametrize("raw", range(128))
+def test_request_writes_only_the_request_bits(raw):
+  for stock in (FSM2_ENGAGE, FSM2_MASKED_PAIRS[1][1]):
+    out = request(stock, (raw - 64) * 0.08)
+    assert out[7] & 0x7F == raw
+    assert out[7] & 0x80 == stock[7] & 0x80  # masked copies stay masked
+    assert out[:7] == stock[:7]
+
+
+def test_request_clamps_to_the_field():
+  assert request(FSM2_ENGAGE, -10.)[7] & 0x7F == 0
+  assert request(FSM2_ENGAGE, 10.)[7] & 0x7F == 127
+
+
+def test_brake_sets_both_hydraulic_flags():
+  out = request(FSM2_ENGAGE, -1.0, brake=True)
+  assert (out[2] ^ FSM2_ENGAGE[2], out[5] ^ FSM2_ENGAGE[5]) == (0x20, 0x20)
+  out = request(FSM2_BRAKE, -1.0, brake=False)
+  assert (out[2] ^ FSM2_BRAKE[2], out[5] ^ FSM2_BRAKE[5]) == (0x20, 0x20)
+  assert request(FSM2_BRAKE, brake=None) == FSM2_BRAKE
+
+
+@pytest.mark.parametrize("stock,raw,mode", [(*FSM4_BRAKE, LongMode.BRAKE), (*FSM4_COAST, LongMode.COAST), (*FSM4_DRIVE, LongMode.DRIVE)])
+def test_mode_and_traction_near_stock(stock, raw, mode):
+  out = mode_msg(stock, (raw - 64) * 0.08, mode)
+  assert out[:6] == stock[:6] and out[6] == stock[6]
+  assert abs(traction_value(out[7], mode) - traction_value(stock[7], mode)) <= 5
+
+
+def test_traction_range():
+  assert c1_traction(-2.0, LongMode.BRAKE) == 0
+  assert c1_traction(1.0, LongMode.DRIVE) == 93
+  assert c1_traction(-1.0, LongMode.DRIVE) == 0
+  assert c1_traction(5.0, LongMode.DRIVE) == 255
+  assert c1_traction(-0.5, LongMode.COAST) == (-46 & 0xFF)
+  assert c1_traction(0.5, LongMode.COAST) == 0xFF  # never positive in coast
+  assert c1_traction(-5.0, LongMode.COAST) == (-127 & 0xFF)
+
+
+def test_mode_hysteresis():
+  assert c1_next_long_mode(LongMode.COAST, -0.56) == LongMode.COAST
+  assert c1_next_long_mode(LongMode.COAST, -0.64) == LongMode.BRAKE
+  assert c1_next_long_mode(LongMode.BRAKE, -0.08) == LongMode.BRAKE  # brake holds until the request is positive
+  assert c1_next_long_mode(LongMode.BRAKE, 0.08) == LongMode.DRIVE
+  assert c1_next_long_mode(LongMode.COAST, 0.0) == LongMode.COAST
+  assert c1_next_long_mode(LongMode.COAST, 0.08) == LongMode.DRIVE
+  assert c1_next_long_mode(LongMode.DRIVE, 0.0) == LongMode.DRIVE
+  assert c1_next_long_mode(LongMode.DRIVE, -0.08) == LongMode.COAST
+
+
+# Drive-and-coast controller against the panda: everything it sends must pass volvo_c1.h
+lib = libsafety_py.libsafety
+FSM2_DRIVE = bytes.fromhex("b000dd54cfd001c5")
+ECM_ACC_ON = bytes.fromhex("7047e6f11a72a71c")  # route 00000041: 0x2C5 with ACC active (SpeedTargetACC 35.5 km/h)
+ECM7_ON = bytes.fromhex("5036b293633fd74b")  # 0x2B5, byte 4 bit 0 set while ACC is active  # FSM2_ENGAGE's bytes 0-6, request raw 69 (+0.4)
+FSM4_DRIVE_FRAME = FSM4_DRIVE[0]
+
+
+def long_params():
+  cp = CarInterface.get_non_essential_params(CAR.VOLVO_V40)
+  return CarInterface._get_params(cp, CAR.VOLVO_V40, {0: {}, 1: {}, 2: {}}, [], True, False, False)
+
+
+class Drive:
+  def __init__(self, param=18):
+    self.cc = CarController(DBCS[CAR.VOLVO_V40], long_params())
+    self.c2_hold = False  # CarState.c1_c2_hold, kept between steps as the car's CarState keeps it
+    assert lib.set_safety_hooks(36, param) == 0
+    lib.init_tests()
+    lib.set_timer(1_000_000)
+    lib.set_controls_allowed(True)
+
+  def step(self, accel, request=FSM2_DRIVE, mode=FSM4_DRIVE_FRAME, long_active=True, enabled=True, standstill=False, v_ego=20.,
+           lka=False, lead=False, gas=False, brake_msg=None, fsm0=None, a_ego=0., lead_braking=None, stop_braking=False,
+           stop_decel=0., plan_ahead=0., plan_accel=None, stopped_lead_decel=0., signal_ahead=0., brake_hold=False,
+           resume=False, brake=False, cam_active=True, button=None, ecm=False, feed_speed=False):
+    if feed_speed:
+      for _ in range(3):
+        lib.safety_rx_hook(packet(CANPacker(DBC).make_can_msg('VehicleSpeed1', 0, {'VehicleSpeed': (0. if standstill else v_ego) * 3.6})))
+    for addr, dat in ((FSM2, request), (FSM4, mode)):
+      lib.safety_rx_hook(packet((addr, dat, 2)))
+    if brake_msg is not None:
+      lib.safety_rx_hook(packet((BRAKE_MSGS, brake_msg, 0)))
+    if fsm0 is not None:
+      lib.safety_rx_hook(packet((FSM0_ID, fsm0, 2)))
+    if button is not None:
+      lib.safety_rx_hook(packet((BUTTONS, button, 0)))
+    if ecm:
+      lib.safety_rx_hook(packet((0x2C5, ECM_ACC_ON, 0)))
+      lib.safety_rx_hook(packet((0x2B5, ECM7_ON, 0)))
+    buttons = [structs.CarState.ButtonEvent(pressed=True, type=structs.CarState.ButtonEvent.Type.resumeCruise)] if resume else []
+    out = structs.CarState.new_message(standstill=standstill, vEgo=0. if standstill else v_ego, gasPressed=gas, aEgo=a_ego,
+                                       brakePressed=brake, buttonEvents=buttons).as_reader()
+    cs = SimpleNamespace(out=out, c1_lka_torque=0, c1_brake_hold=brake_hold, c1_buttons_stock=None, c1_lka_on=lka,
+                         c1_msg_pscm={'SteeringAngleServo': 0, 'byte0': 0, 'byte3': 0, 'byte4': 0, 'byte7': 0, 'LKAActive': 0},
+                         c1_stock_acc_request_frames=[parse("FSM2", FSM2, 50, request)],
+                         c1_stock_acc_mode_frames=[parse("FSM4", FSM4, 40, mode)],
+                         c1_brake_msg_frames=[] if brake_msg is None else [parse("BrakeMessages", BRAKE_MSGS, 50, brake_msg)],
+                         c1_fsm0_frames=[] if fsm0 is None else [parse("FSM0", FSM0_ID, 100, fsm0)],
+                         c1_button_frames=[] if button is None else [parse("CCButtons", BUTTONS, 50, button)],
+                         c1_cam_acc_active=cam_active, c1_c2_hold=self.c2_hold,
+                         c1_ecm_acc_frames=[parse("ACC", 0x2C5, 17, ECM_ACC_ON)] if ecm else [],
+                         c1_ecm7_frames=[parse("ECM7", 0x2B5, 25, ECM7_ON)] if ecm else [])
+    cc = structs.CarControl.new_message(longActive=long_active, enabled=enabled)
+    cc.actuators.accel = accel
+    cc.hudControl.leadVisible = lead
+    cc.hudControl.leadBraking = lead if lead_braking is None else lead_braking
+    cc.hudControl.stopBraking = stop_braking
+    cc.hudControl.stopDecel = stop_decel
+    cc.hudControl.planAccelAhead = plan_ahead
+    cc.hudControl.planAccel = accel if plan_accel is None else plan_accel
+    cc.hudControl.stoppedLeadDecel = stopped_lead_decel
+    cc.hudControl.signalAhead = signal_ahead
+    _, sends = self.cc.update(cc.as_reader(), cs, 0)
+    self.c2_hold = cs.c1_c2_hold
+    long_sends = [(a, d, b) for a, d, b in sends if a in (FSM2, FSM4)]
+    for msg in long_sends:
+      assert lib.safety_tx_hook(packet(msg)), msg
+    self.cancels = [(a, d, b) for a, d, b in sends if a == BUTTONS]
+    for msg in self.cancels:
+      assert lib.safety_tx_hook(packet(msg)), msg
+    self.relays = [(a, d, b) for a, d, b in sends if a in (BRAKE_MSGS, FSM0_ID, 0x2C5, 0x2B5)]
+    for msg in self.relays:
+      assert lib.safety_tx_hook(packet(msg)), msg
+    return {a: d for a, d, _ in long_sends}
+
+
+def test_controller_capped_to_camera_and_accepted():
+  drive = Drive()
+  for _ in range(200):
+    out = drive.step(1.0)
+  assert CarControllerParams.C1_LONG_CAMERA_CAP
+  assert out[FSM2][7] & 0x7F == 69  # held to the camera's +0.4
+  assert out[FSM4][6] & 0x3 == LongMode.DRIVE
+
+
+def test_controller_never_brakes():
+  # step 2a's own braking faulted stock ACC (route 00000013, 207 s): OP holds at its coast floor, no flags, no brake mode
+  drive = Drive()
+  for _ in range(300):
+    out = drive.step(-3.0)
+  assert (out[FSM2][7] & 0x7F) - 64 == -6  # -0.48
+  assert out[FSM2][2] & 0x20 == 0 and out[FSM2][5] & 0x20 == 0
+  assert out[FSM4][6] & 0x3 == LongMode.COAST
+
+
+def test_controller_coasts_through_camera_engine_braking():
+  # route 00000012 at 25 s: the camera flips 0x280 between coast and brake mode without the hydraulic flags (engine
+  # braking). OP's request ramps down once without restarts, never with the flags; the camera's brake mode goes out as is.
+  fsm2_coast = request(FSM2_ENGAGE, -0.16)
+  drive = Drive()
+  requests = []
+  for i in range(150):
+    mode = FSM4_BRAKE[0] if (i // 5) % 2 else FSM4_COAST[0]
+    out = drive.step(-0.8, request=fsm2_coast, mode=mode)
+    requests.append((out[FSM2][7] & 0x7F) - 64)
+    assert out[FSM2][2] & 0x20 == 0 and out[FSM2][5] & 0x20 == 0
+    if mode == FSM4_BRAKE[0]:
+      assert out[FSM4] == FSM4_BRAKE[0]
+    else:
+      assert out[FSM4][6] & 0x3 == LongMode.COAST
+  assert all(b <= a for a, b in zip(requests, requests[1:], strict=False))
+  assert requests[-1] == -6
+
+
+def test_controller_hands_standstill_to_camera():
+  # the camera made this stop (it no longer asks to drive): at the standstill its frames go out, no cancel
+  fsm2_zero = request(FSM2_ENGAGE, 0.)
+  drive = Drive()
+  for _ in range(300):
+    drive.step(-3.0, request=fsm2_zero, v_ego=2.)
+  assert drive.step(-3.0, request=fsm2_zero, standstill=True) == {FSM2: fsm2_zero, FSM4: FSM4_DRIVE_FRAME}
+  assert not drive.cancels
+
+
+def test_handoff_cancels_acc_when_op_would_stop_against_the_camera():
+  # slow, OP braking, the camera asking to accelerate (+0.4): OP cancels stock ACC and keeps its own frames
+  drive = Drive()
+  for _ in range(CarControllerParams.C1_LONG_HANDOFF_PERSIST_FRAMES - 1):
+    drive.step(-1.0, v_ego=3.)
+    assert not drive.cancels  # the stop wish has to last 0.5 s
+  drive.step(-1.0, v_ego=3.)
+  assert drive.cancels and drive.cancels[0][1][7] == 0x10 and drive.cancels[0][2] == 0
+  sent = 0
+  for _ in range(30):
+    out = drive.step(-1.0, v_ego=2.)
+    sent += len(drive.cancels)
+  assert sent == 30  # every frame while latched, so the camera's relay stays in its window
+  assert (out[FSM2][7] & 0x7F) - 64 < 0  # OP's braking, not the camera's +0.4
+
+
+def test_handoff_keeps_op_frames_at_standstill():
+  drive = Drive()
+  for _ in range(70):  # latched after 0.5 s, still within C1_LONG_HANDOFF_MAX_FRAMES of cancels
+    drive.step(-1.0, v_ego=3.)
+  out = drive.step(-1.0, standstill=True)
+  assert (out[FSM2][7] & 0x7F) - 64 == -6 and out[FSM2][2] & 0x20 == 0  # still OP's coast, never the camera's +0.4
+  assert out[FSM4][6] & 0x3 == LongMode.COAST
+
+
+def test_handoff_ends_when_acc_is_off():
+  drive = Drive()
+  drive.step(-1.0, v_ego=3.)
+  assert drive.step(-1.0, long_active=False, enabled=False) == {}
+  drive.step(0.3, v_ego=20.)
+  assert not drive.cancels
+
+
+# route 00000026 at 506.6 s: at the engage the camera sent ACC_Mode 3 (traction counting down 32 -> 3) for 0.4 s, then drive
+FSM2_ENGAGE_26 = bytes.fromhex("b000dd5730d001cb")
+FSM4_MODE3 = [bytes.fromhex(h) for h in ("40000000002adf20", "40000000002adf1e", "400000000029df18", "400000000029df03")]
+FSM4_AFTER_MODE3 = bytes.fromhex("400000000029defe")
+
+
+def test_unknown_camera_mode_passes_the_camera_frames():
+  # it crashed card (ValueError: 3 is not a valid LongMode): no frames went out, the panda still blocked the camera's,
+  # and the camera latched its ACC fault 1.5 s later
+  drive = Drive()
+  for _ in range(20):
+    drive.step(0.3, v_ego=9.4)
+  for mode3 in FSM4_MODE3:
+    out = drive.step(0.3, request=FSM2_ENGAGE_26, mode=mode3, v_ego=9.4)
+    assert out == {FSM2: FSM2_ENGAGE_26, FSM4: mode3}  # unchanged, as the panda allows
+  assert drive.cc.c1_cam_mode in tuple(LongMode)
+  out = drive.step(0.3, request=FSM2_ENGAGE_26, mode=FSM4_AFTER_MODE3, v_ego=9.4)
+  assert out[FSM4][6] & 0x3 in (LongMode.COAST, LongMode.DRIVE)  # OP's own frames again
+
+
+def test_handoff_gives_up_when_acc_stays_on():
+  # route 00000025: ACC ignored 194 cancels over 19 s. One second of cancels, then none until ACC is off
+  drive = Drive()
+  sent = 0
+  for _ in range(500):
+    drive.step(-1.0, v_ego=3.)
+    sent += len(drive.cancels)
+  assert sent == CarControllerParams.C1_LONG_HANDOFF_MAX_FRAMES
+  drive.step(-1.0, long_active=False, enabled=False)
+  for _ in range(CarControllerParams.C1_LONG_HANDOFF_PERSIST_FRAMES):
+    drive.step(-1.0, v_ego=3.)
+  assert drive.cancels  # a new engagement gets a new handoff
+
+
+@pytest.mark.parametrize("kwargs", [
+  dict(accel=-2.0, standstill=True),  # route 00000025 at 333.9 s: held by ACC, the lead pulls away, OP's planner still stopped
+  dict(accel=-2.0, v_ego=0.3),  # creeping
+  dict(accel=-1.0, v_ego=5.),  # above 14 km/h
+  dict(accel=-0.2, v_ego=3.),  # only gentle coasting
+  dict(accel=-0.46, v_ego=1.7),  # route 00000020 at 109.6 s: the lead pulls away, OP's planner lags behind
+  dict(accel=-1.0, v_ego=3., request=request(FSM2_ENGAGE, 0.)),  # the camera isn't asking to accelerate
+  dict(accel=-1.0, v_ego=3., request=FSM2_BRAKE, mode=FSM4_BRAKE[0]),  # the camera is braking
+  dict(accel=-1.0, v_ego=3., long_active=False),  # override
+])
+def test_no_handoff(kwargs):
+  drive = Drive()
+  for _ in range(150):
+    drive.step(**kwargs)
+    assert not drive.cancels
+
+
+def test_no_handoff_on_a_brief_stop_wish():
+  drive = Drive()
+  for _ in range(3):
+    for _ in range(CarControllerParams.C1_LONG_HANDOFF_PERSIST_FRAMES - 10):
+      drive.step(-1.0, v_ego=3.)
+    for _ in range(5):
+      drive.step(-0.5, v_ego=3.)  # the wish lapses: the count starts again
+      assert not drive.cancels
+  assert not drive.cc.c1_handoff
+
+
+def test_no_handoff_right_after_the_camera_braked():
+  # route 00000027 at 33.97 s: the camera braked hard for the lead, let go as it pulled away (asking to go again),
+  # and OP's output, still catching up, stayed below -0.8 a little longer. Within 1 s of the camera's braking: no
+  # handoff, however long OP's wish lasts; after that a real stop wish still hands over.
+  drive = Drive()
+  for _ in range(100):
+    drive.step(-2.0, request=FSM2_BRAKE, mode=FSM4_BRAKE[0], v_ego=3.)
+  sent = 0
+  for _ in range(CarControllerParams.C1_LONG_HANDOFF_CAM_GRACE_FRAMES - 1):
+    drive.step(-1.0, v_ego=3.)
+    sent += len(drive.cancels)
+  assert sent == 0
+  for _ in range(CarControllerParams.C1_LONG_HANDOFF_PERSIST_FRAMES + 5):
+    drive.step(-1.0, v_ego=3.)
+    sent += len(drive.cancels)
+  assert sent > 0
+
+
+def test_controller_jerk_limited():
+  # starts from the camera's +0.4, then down at 4 m/s^3 (0.04 per 10 ms step)
+  drive = Drive()
+  for _ in range(10):
+    out = drive.step(-3.0)
+  assert out[FSM2][7] & 0x7F == 64
+
+
+def test_controller_passes_camera_braking_unchanged():
+  drive = Drive()
+  drive.step(0.5)
+  out = drive.step(0.5, request=FSM2_BRAKE, mode=FSM4_BRAKE[0])
+  assert out == {FSM2: FSM2_BRAKE, FSM4: FSM4_BRAKE[0]}
+
+
+def test_controller_silent_when_disengaged():
+  drive = Drive()
+  assert drive.step(0.5, long_active=False, enabled=False) == {}
+
+
+def test_controller_relays_camera_in_an_override():
+  drive = Drive()
+  drive.step(1.0)
+  assert drive.step(1.0, long_active=False) == {FSM2: FSM2_DRIVE, FSM4: FSM4_DRIVE_FRAME}
+
+
+def test_controller_takes_over_after_camera_braking_within_limits():
+  drive = Drive()
+  drive.step(0.5)
+  drive.step(0.5, request=FSM2_BRAKE, mode=FSM4_BRAKE[0])  # camera at -2.4 with the brake flags
+  out = drive.step(0.5)  # the camera drives again: OP ramps from its own floor, not the camera's -2.4
+  assert (out[FSM2][7] & 0x7F) - 64 == -6
+  assert out[FSM2][2] & 0x20 == 0 and out[FSM4][6] & 0x3 == LongMode.COAST
+
+
+# Brake test (brake-test branch): flag file + LKA switch flip -> fixed -1.0 brake request with the flags, panda param 50
+def set_depth(monkeypatch, text):
+  depth = CarControllerParams.C1_BRAKE_TEST_DEPTHS[text]
+  monkeypatch.setattr(CarController, "_c1_brake_test_flag", staticmethod(lambda: (True, depth)))
+
+
+@pytest.fixture
+def flag_file(monkeypatch):
+  set_depth(monkeypatch, "1.0")
+
+
+def brake_test(drive, frames, **kwargs):
+  kwargs = {"v_ego": 15., **kwargs}
+  for _ in range(5):
+    drive.step(0.3, v_ego=kwargs["v_ego"])
+  out = None
+  for _ in range(frames):
+    out = drive.step(0.3, lka=True, **kwargs)
+  return out
+
+
+def braking(out) -> bool:
+  return bool(out[FSM2][2] & 0x20 and out[FSM2][5] & 0x20 and out[FSM4][6] & 0x3 == LongMode.BRAKE)
+
+
+def test_brake_test_param_on_this_branch():
+  assert long_params().safetyConfigs[0].safetyParam == 50
+
+
+def test_brake_test_runs_on_lka_flip(flag_file):
+  drive = Drive(param=50)
+  out = brake_test(drive, 60)
+  assert braking(out) and out[FSM4][7] == 0
+  counts = (out[FSM2][7] & 0x7F) - 64
+  assert -12 < counts < 0  # still ramping in at 1 m/s^3 from the camera's +0.4
+  out = brake_test(drive, 250)
+  assert (out[FSM2][7] & 0x7F) - 64 == -16  # -1.25 from the brake table for -1.0, OP's planner wanting +0.3 is ignored
+
+
+def test_brake_test_flag_file_text(monkeypatch, tmp_path):
+  flag = tmp_path / "volvo_c1_brake_test"
+  monkeypatch.setattr(CarControllerParams, "C1_BRAKE_TEST_FLAG", str(flag))
+  depths = CarControllerParams.C1_BRAKE_TEST_DEPTHS
+  assert CarController._c1_brake_test_flag() == (False, depths["1.0"])
+  for text, depth in (("", "1.0"), ("1.0\n", "1.0"), ("1.5", "1.5"), ("2.0", "2.0")):
+    flag.write_text(text)
+    assert CarController._c1_brake_test_flag() == (True, depths[depth])
+  flag.write_text("3.0")  # not a depth: no test
+  assert not CarController._c1_brake_test_flag()[0]
+
+
+@pytest.mark.parametrize("text, counts, drop_kph", [("1.5", -22, 20), ("2.0", -27, 30)])
+def test_deeper_brake_test(monkeypatch, text, counts, drop_kph):
+  # step 2c stage 1: the brake table's request for -1.5 (-1.75) and -2.0 (-2.2), accepted by the panda (floor -28)
+  set_depth(monkeypatch, text)
+  drive = Drive(param=50)
+  out = brake_test(drive, 250, v_ego=16.)
+  assert braking(out) and (out[FSM2][7] & 0x7F) - 64 == counts
+  assert drive.cc.c1_bt_accel == float("-" + text)
+  # its own end drop: still running just above it, over just below it
+  v0 = drive.cc.c1_bt_v0
+  out = drive.step(0.3, v_ego=v0 - (drop_kph - 1) / 3.6, lka=True)
+  assert drive.cc.c1_bt_active
+  # 0x280 byte 5 stays within 15 km/h of the current speed, as the panda allows
+  v = v0 - (drop_kph - 1) / 3.6
+  assert out[FSM4][5] >= int((v - CarControllerParams.C1_BRAKE_TARGET_DROP) * 3.6) - 1
+  out = drive.step(0.3, v_ego=v0 - (drop_kph + 1) / 3.6, lka=True)
+  assert not drive.cc.c1_bt_active
+
+
+def test_minus_2_brake_test_runs_6_s_and_stops_below_25_kmh(monkeypatch):
+  # route 00000028: at -2.0 the pressure often came after 2.2-2.4 s, so the test runs up to 6 s (or 30 km/h)
+  set_depth(monkeypatch, "2.0")
+  drive = Drive(param=50)
+  brake_test(drive, 550, v_ego=18.)  # 5.5 s, speed held for the test
+  assert drive.cc.c1_bt_active
+  brake_test(drive, 60, v_ego=18.)
+  assert not drive.cc.c1_bt_active  # 6 s
+  drive = Drive(param=50)
+  brake_test(drive, 100, v_ego=10.)
+  assert drive.cc.c1_bt_active
+  drive.step(0.3, v_ego=6.9, lka=True)  # below 25 km/h
+  assert not drive.cc.c1_bt_active
+
+
+def test_minus_2_eases_off_instead_of_letting_go(monkeypatch):
+  # route 00000029 ("grabby"): at -2.0 a 0.4 overshoot dropped the flags. Now the request eases off (up to 1.0) and the
+  # flags only drop at 0.6 too hard, coming back within 0.2 of the target
+  set_depth(monkeypatch, "2.0")
+  drive = Drive(param=50)
+  brake_test(drive, 400, v_ego=18.)
+  out = None
+  for _ in range(50):
+    out = drive.step(0.3, v_ego=18., lka=True, a_ego=-2.5)
+  counts = (out[FSM2][7] & 0x7F) - 64
+  assert braking(out) and not drive.cc.c1_bt_release and -22 <= counts <= -19  # -2.2 eased by 0.5
+  out = drive.step(0.3, v_ego=18., lka=True, a_ego=-2.65)
+  assert drive.cc.c1_bt_release and out[FSM2][2] & 0x20 == 0
+  drive.step(0.3, v_ego=18., lka=True, a_ego=-2.25)
+  assert drive.cc.c1_bt_release  # not yet within 0.2
+  drive.step(0.3, v_ego=18., lka=True, a_ego=-2.15)
+  assert not drive.cc.c1_bt_release
+
+
+def test_deep_request_builds_slower_past_minus_1_75(monkeypatch):
+  set_depth(monkeypatch, "2.0")
+  drive = Drive(param=50)
+  brake_test(drive, 1, v_ego=18.)
+  reqs = []
+  for _ in range(250):
+    reqs.append(drive.step(0.3, v_ego=18., lka=True)[FSM2][7] & 0x7F)
+  counts = [r - 64 for r in reqs]
+  t_175 = next(i for i, c in enumerate(counts) if c <= -22)  # -1.76
+  t_22 = next(i for i, c in enumerate(counts) if c <= -27)  # -2.16
+  assert (t_22 - t_175) * 0.01 >= 0.7  # 0.4 m/s^2 at 0.5 m/s^3 (was 1 m/s^3: 0.4 s)
+
+
+def test_minus_1_shaping_unchanged():
+  CC = CarController
+  assert CC._c1_brake_release(-1.0, -1.29, False) is False and CC._c1_brake_release(-1.0, -1.31, False) is True
+  assert CC._c1_brake_release(-1.0, -1.15, True) is True and CC._c1_brake_release(-1.0, -1.05, True) is False  # back above -1.1
+  assert abs(CC._c1_brake_request(-1.0, -2.0) - (-1.25 + 0.5)) < 1e-6  # ease capped at 0.5
+
+
+def test_brake_test_quick_onset(flag_file):
+  # fast through the engine-braking zone, then 1 m/s^3: from the camera's +0.4 the request is at -0.5 within ~0.26 s
+  drive = Drive(param=50)
+  for _ in range(5):
+    drive.step(0.3, v_ego=15.)
+  for _ in range(30):
+    out = drive.step(0.3, v_ego=15., lka=True)
+  assert (out[FSM2][7] & 0x7F) - 64 <= -6  # past -0.48 after 0.3 s (at 1 m/s^3 it would still be near +0.1)
+  for _ in range(45):
+    out = drive.step(0.3, v_ego=15., lka=True)
+  assert -16 < (out[FSM2][7] & 0x7F) - 64 <= -10  # then on the slow ramp
+
+
+def test_brake_test_eases_off_when_braking_too_hard(flag_file):
+  drive = Drive(param=50)
+  brake_test(drive, 250)
+  out = None
+  for _ in range(100):
+    out = drive.step(0.3, v_ego=15., lka=True, a_ego=-1.25)  # 0.25 harder than the target, under the limiter
+  counts = (out[FSM2][7] & 0x7F) - 64
+  assert braking(out) and -16 < counts <= -12  # eased by 1.0 * 0.25
+  assert drive.cc.c1_bt_active
+
+
+def test_brake_test_ends_after_max_time(flag_file):
+  drive = Drive(param=50)
+  out = brake_test(drive, round(CarControllerParams.C1_BRAKE_TEST_MAX_S / 0.01) + 20)
+  assert not drive.cc.c1_bt_active and not braking(out)
+
+
+@pytest.mark.parametrize("kwargs", [{"lead": True}, {"gas": True}])
+def test_brake_test_needs_a_clear_road(flag_file, kwargs):
+  drive = Drive(param=50)
+  out = brake_test(drive, 60, **kwargs) if "gas" not in kwargs else None
+  if "gas" in kwargs:
+    brake_test(drive, 20)
+    assert drive.cc.c1_bt_active
+    drive.step(0.3, v_ego=15., lka=True, gas=True, long_active=False)
+    assert not drive.cc.c1_bt_active
+  else:
+    assert not drive.cc.c1_bt_active and not braking(out)
+
+
+def test_brake_test_sends_its_end_speed_as_the_target(flag_file):
+  # 0x280 byte 5 (SpeedTarget): the camera drives with target 60, OP brakes from 54 km/h towards 54 - 15 = 39
+  fsm4_60 = FSM4_DRIVE_FRAME[:5] + bytes([60]) + FSM4_DRIVE_FRAME[6:]
+  drive = Drive(param=50)
+  for _ in range(5):
+    drive.step(0.3, v_ego=15., mode=fsm4_60)
+  out = None
+  for _ in range(60):
+    out = drive.step(0.3, v_ego=15., lka=True, mode=fsm4_60)
+  assert braking(out) and out[FSM4][5] == 39
+
+
+def test_brake_test_target_over_camera_engine_braking(flag_file):
+  # the camera's brake mode without flags (engine braking) mid-test: OP's brake frame with its target still goes out
+  engine_brake_60 = FSM4_BRAKE[0][:5] + bytes([60]) + FSM4_BRAKE[0][6:]  # brake mode, no flags, cruising target
+  drive = Drive(param=50)
+  brake_test(drive, 60)
+  out = drive.step(0.3, v_ego=15., lka=True, mode=engine_brake_60)
+  assert braking(out) and out[FSM4][5] == 39  # OP's end speed, not the camera's 60
+  out = drive.step(0.3, v_ego=15., lka=True, mode=FSM4_BRAKE[0])
+  assert out[FSM4][5] == FSM4_BRAKE[0][5]  # the camera's 21 is already lower: kept
+
+
+def test_brake_test_needs_the_flag_file():
+  drive = Drive(param=50)
+  out = brake_test(drive, 60)
+  assert not drive.cc.c1_bt_active and not braking(out)
+
+
+def test_brake_test_needs_speed(flag_file):
+  drive = Drive(param=50)
+  for _ in range(5):
+    drive.step(0.3, v_ego=7.)
+  out = None
+  for _ in range(60):
+    out = drive.step(0.3, v_ego=7., lka=True)
+  assert not drive.cc.c1_bt_active and not braking(out)
+
+
+# Test 2: the car's 0x1B0 relayed to the camera with the ACC braking status and pressures zeroed (route 00000019 frames)
+BRAKE_ACC = bytes.fromhex("fc33a5020024c000")
+BRAKE_NONE = bytes.fromhex("fc00a0000000c000")
+
+
+def test_brake_test_relays_0x1b0_masked_to_the_camera(flag_file):
+  drive = Drive(param=50)
+  for _ in range(5):
+    drive.step(0.3, v_ego=15., brake_msg=BRAKE_NONE)
+  for _ in range(60):
+    drive.step(0.3, v_ego=15., lka=True, brake_msg=BRAKE_ACC)
+  relays = [r for r in drive.relays if r[0] == BRAKE_MSGS]
+  assert drive.cc.c1_bt_active and len(relays) == 1
+  _, dat, bus = relays[0]
+  assert bus == 2 and dat[2] & 0x7 == 0 and dat[1] == 0 and dat[5] == 0 and dat[0] & 0x3 == 0
+  assert dat[0] & 0xFC == BRAKE_ACC[0] & 0xFC and dat[3] == BRAKE_ACC[3] and dat[6:] == BRAKE_ACC[6:]
+
+
+def test_relay_copies_frames_unchanged_when_not_acc_braking(flag_file):
+  drive = Drive(param=50)
+  brake_test(drive, 30)
+  drive.step(0.3, v_ego=15., lka=True, brake_msg=BRAKE_NONE)
+  assert [r[1] for r in drive.relays if r[0] == BRAKE_MSGS] == [BRAKE_NONE]
+
+
+def test_relay_stops_after_the_test(flag_file):
+  drive = Drive(param=50)
+  for _ in range(5):
+    drive.step(0.3, v_ego=15., brake_msg=BRAKE_NONE)
+  for _ in range(round(CarControllerParams.C1_BRAKE_TEST_MAX_S / 0.01) + 5):
+    drive.step(0.3, v_ego=15., lka=True, brake_msg=BRAKE_ACC)
+  assert not drive.cc.c1_bt_active
+  for _ in range(CarControllerParams.C1_BRAKE_TEST_RELAY_TAIL_FRAMES + 2):
+    drive.step(0.3, v_ego=15., lka=True, brake_msg=BRAKE_NONE)
+  assert not drive.relays
+
+
+def test_no_relay_without_the_test():
+  drive = Drive(param=50)
+  for _ in range(50):
+    drive.step(0.3, v_ego=15., brake_msg=BRAKE_ACC)
+    assert not drive.relays
+
+
+# Test 3: overshoot limiter and FSM0 ACCStatusTracking while OP brakes
+FSM0_ACTIVE = bytes.fromhex("b1906f000000638e")
+
+
+def test_overshoot_drops_and_reapplies_the_flags(flag_file):
+  drive = Drive(param=50)
+  out = brake_test(drive, 60, brake_msg=BRAKE_ACC, a_ego=-1.0)
+  assert braking(out)
+  out = drive.step(0.3, v_ego=15., lka=True, brake_msg=BRAKE_ACC, a_ego=-1.6)  # 0.6 harder than asked
+  assert drive.cc.c1_bt_active and drive.cc.c1_bt_release
+  assert out[FSM2][2] & 0x20 == 0 and out[FSM2][5] & 0x20 == 0  # flags off, pressure can release
+  out = drive.step(0.3, v_ego=15., lka=True, brake_msg=BRAKE_NONE, a_ego=-1.2)
+  assert drive.cc.c1_bt_release  # not yet back within 0.1 of the request
+  out = drive.step(0.3, v_ego=15., lka=True, brake_msg=BRAKE_NONE, a_ego=-1.05)
+  assert not drive.cc.c1_bt_release and braking(out)
+
+
+def test_fsm0_relayed_with_tracking_while_op_brakes(flag_file):
+  drive = Drive(param=50)
+  for _ in range(5):
+    drive.step(0.3, v_ego=15., fsm0=FSM0_ACTIVE)
+  for _ in range(60):
+    drive.step(0.3, v_ego=15., lka=True, brake_msg=BRAKE_ACC, fsm0=FSM0_ACTIVE)
+  fsm0 = [r for r in drive.relays if r[0] == FSM0_ID]
+  assert len(fsm0) == 1 and fsm0[0][2] == 0 and fsm0[0][1] == FSM0_ACTIVE[:7] + bytes([FSM0_ACTIVE[7] | 1])
+
+
+def test_no_fsm0_relay_without_the_test():
+  drive = Drive(param=50)
+  for _ in range(30):
+    drive.step(0.3, v_ego=15., fsm0=FSM0_ACTIVE)
+    assert not drive.relays
+
+
+# Step 2b: OP's planner braking behind a lead (flag file C1_OP_BRAKE_FLAG), same panda permission as the brake test
+@pytest.fixture
+def op_flag(monkeypatch):
+  import opendbc.car.volvo.carcontroller as carcontroller
+  monkeypatch.setattr(carcontroller.os.path, "exists", lambda path: path == CarControllerParams.C1_OP_BRAKE_FLAG)
+
+
+def op_brake(drive, frames, accel=-1.5, **kwargs):
+  out = None
+  for _ in range(frames):
+    out = drive.step(accel, **{"v_ego": 15., "lead": True, **kwargs})
+  return out
+
+
+def test_op_brake_behind_a_lead(op_flag):
+  drive = Drive(param=50)
+  out = op_brake(drive, 200)
+  assert drive.cc.c1_ob_active and braking(out) and out[FSM4][7] == 0
+  assert (out[FSM2][7] & 0x7F) - 64 == -22  # the planner's -1.5, at the step 2c cap (-1.75 request)
+  assert out[FSM4][5] <= 39  # target speed 54 - 15 km/h
+
+
+def test_op_brake_capped_at_minus_1_5(op_flag):
+  # step 2c stage 2: OP's own braking goes to -1.5 actual at most; firmer is the camera's
+  drive = Drive(param=50)
+  out = op_brake(drive, 300, accel=-1.9)  # more than -2.0 goes deeper (test_deeper_braking_when_needed)
+  assert braking(out) and (out[FSM2][7] & 0x7F) - 64 == -22
+
+
+def test_op_brake_follows_a_milder_planner(op_flag):
+  drive = Drive(param=50)
+  out = op_brake(drive, 200, accel=-0.75)
+  assert braking(out) and (out[FSM2][7] & 0x7F) - 64 == -12  # -0.96 request from the table for -0.75
+
+
+@pytest.mark.parametrize("kwargs", [{"lead": False}, {"v_ego": 4.}, {"accel": -0.3}, {"gas": True}])
+def test_no_op_brake(op_flag, kwargs):
+  drive = Drive(param=50)
+  out = op_brake(drive, 200, **kwargs)
+  assert not drive.cc.c1_ob_active and not braking(out)
+
+
+def test_no_op_brake_slowing_for_the_set_speed(op_flag):
+  # route 00000021 at 198 s: lead steady 42 m ahead, the planner slowing for the FSM's 40 km/h sign (source cruise)
+  drive = Drive(param=50)
+  out = op_brake(drive, 200, lead_braking=False)
+  assert not drive.cc.c1_ob_active and not braking(out)
+
+
+def test_op_brake_ramps_out_when_the_planner_stops_following_the_lead(op_flag):
+  drive = Drive(param=50)
+  op_brake(drive, 200)
+  # held C1_OP_LEAD_HOLD_FRAMES while the plan still brakes, then -1.75 -> -0.48 at 2 m/s^3 takes ~0.65 s
+  op_brake(drive, CarControllerParams.C1_OP_LEAD_HOLD_FRAMES + 90, lead_braking=False)
+  out = op_brake(drive, 1, lead_braking=False)
+  assert not drive.cc.c1_ob_active and not braking(out)
+
+
+def test_no_op_brake_without_the_flag():
+  drive = Drive(param=50)
+  out = op_brake(drive, 200)
+  assert not drive.cc.c1_ob_active and not braking(out)
+
+
+def test_op_brake_hands_to_the_camera_braking(op_flag):
+  drive = Drive(param=50)
+  op_brake(drive, 100)
+  out = drive.step(-1.5, request=FSM2_BRAKE, mode=FSM4_BRAKE[0], v_ego=15., lead=True)
+  assert out == {FSM2: FSM2_BRAKE, FSM4: FSM4_BRAKE[0]}
+
+
+def test_op_brake_ramps_out_when_the_lead_goes(op_flag):
+  drive = Drive(param=50)
+  op_brake(drive, 200)
+  out = op_brake(drive, CarControllerParams.C1_OP_LEAD_HOLD_FRAMES + 30, lead=False)
+  assert drive.cc.c1_ob_active  # held, then still ramping back up at 2 m/s^3 (-1.75 -> -0.48 takes ~0.65 s)
+  out = op_brake(drive, 50, lead=False)
+  assert not drive.cc.c1_ob_active and not braking(out)
+  assert (out[FSM2][7] & 0x7F) - 64 >= -6  # back on the coast floor
+
+
+def test_op_brake_overshoot_release(op_flag):
+  drive = Drive(param=50)
+  op_brake(drive, 200)
+  # route 00000032 at 230.5 s: flags dropped at 0.36 past the target vented the pressure for 2 s. Now only eased up
+  # to C1_OP_BRAKE_OVERSHOOT (0.8) past it
+  out = op_brake(drive, 1, a_ego=-2.2)  # 0.7 harder than the -1.5 target: eased off, flags kept
+  assert not drive.cc.c1_ob_release and braking(out)
+  out = op_brake(drive, 1, a_ego=-2.4)  # 0.9 harder
+  assert drive.cc.c1_ob_release and out[FSM2][2] & 0x20 == 0
+  out = op_brake(drive, 1, a_ego=-1.45)
+  assert not drive.cc.c1_ob_release and braking(out)
+
+
+# Resume Assist (route 00000024): the car's CCButtons pairs, byte 0 toggling, as the CEM sent them while ACC held
+CEM_BUTTONS = [bytes.fromhex("f9b1906f00008000"), bytes.fromhex("f8b1906f00008000")]
+HOLD = bytes.fromhex("0000e10000000000")  # 0x1B0: status 1, hold flag (byte 2 bit 6)
+
+
+def test_resume_reaches_the_car_and_the_camera():
+  cc = CarController(DBCS[CAR.VOLVO_V40], CarInterface.get_params(CAR.VOLVO_V40, {i: {} for i in range(8)}, [], False, False, False))
+  parser = CANParser(DBCS[CAR.VOLVO_V40][Bus.pt], [('CCButtons', 0)], 0)
+  assert lib.set_safety_hooks(36, 2) == 0
+  lib.init_tests()
+  lib.set_timer(1_000_000)
+  lib.safety_rx_hook(packet((0x30, bytes.fromhex("b1906f000000638f"), 2)))  # FSM0: ACC on and active
+  lib.safety_rx_hook(packet((BRAKE_MSGS, HOLD, 0)))
+  lib.set_controls_allowed(True)
+  control = structs.CarControl.new_message(enabled=True)
+  control.cruiseControl.resume = True
+  out = structs.CarState.new_message(standstill=True)
+  out.cruiseState.enabled = True
+  sent = {0: [], 2: []}
+  fwd_blocked = []
+  for frame in range(45):
+    lib.set_timer(1_000_000 + frame * 10_000)
+    cem = [CEM_BUTTONS[frame // 8 % 2]] if frame % 8 == 0 else []
+    for dat in cem:
+      lib.safety_rx_hook(packet((BUTTONS, dat, 0)))
+    parser.update([(frame * 10_000_000, [(BUTTONS, dat, 0) for dat in cem])])
+    frames = [{k: int(v[i]) for k, v in parser.vl_all['CCButtons'].items()} for i in range(len(parser.vl_all['CCButtons']['byte0']))]
+    cs = SimpleNamespace(out=out.as_reader(), c1_brake_hold=True, c1_buttons_stock=frames[-1] if frames else cc_stock(parser),
+                         c1_button_frames=frames)
+    sends = []
+    cc._c1_resume_buttons(control.as_reader(), cs, sends)
+    cc.frame += 1
+    for addr, dat, bus in sends:
+      assert addr == BUTTONS and dat[7] == 0x20
+      assert lib.safety_tx_hook(packet((addr, dat, bus))), (frame, bus, dat.hex())
+      sent[bus].append(dat)
+    fwd_blocked.append(lib.safety_fwd_hook(0, BUTTONS) == -1)
+  assert len(sent[0]) == CarControllerParams.C1_RESUME_HOLD_FRAMES  # one 0.3 s burst on the car side
+  assert all(d[1:4] == bytes.fromhex("b1906f") for d in sent[0])  # the stock shape, never the plain frame
+  assert {d[0] for d in sent[2]} == {0xF9, 0xF8} and len(sent[2]) == 4  # each car frame during the burst, relayed pressed
+  assert all(fwd_blocked[:CarControllerParams.C1_RESUME_HOLD_FRAMES])  # meanwhile the car's unpressed frames stay off the camera bus
+  assert not fwd_blocked[-1]  # and reach it again once the burst is over
+
+
+def cc_stock(parser):
+  return {k: int(v) for k, v in parser.vl['CCButtons'].items()}
+
+
+# Step 5 phase B: OP Braking for stops (its own flag file), while controlsd says the plan slows for a stop
+@pytest.fixture
+def stop_flag(monkeypatch):
+  import opendbc.car.volvo.carcontroller as carcontroller
+  monkeypatch.setattr(carcontroller.os.path, "exists", lambda path: path == CarControllerParams.C1_OP_STOP_BRAKE_FLAG)
+
+
+def stop_brake(drive, frames, accel=-1.5, **kwargs):
+  out = None
+  for _ in range(frames):
+    out = drive.step(accel, **{"v_ego": 10., "lead": False, "stop_braking": True, **kwargs})
+  return out
+
+
+def test_stop_braking_without_a_lead(stop_flag):
+  # a stop sign ahead, no lead: OP brakes like for a lead, to the same -1.5 cap
+  drive = Drive(param=50)
+  out = stop_brake(drive, 300, accel=-1.9)
+  assert drive.cc.c1_ob_active and braking(out) and (out[FSM2][7] & 0x7F) - 64 == -22
+
+
+@pytest.mark.parametrize("kwargs", [
+  dict(stop_braking=False),  # the plan slows for something else (a speed limit, a curve, the set speed)
+  dict(v_ego=4.),  # below 15 km/h the stop is the driver's
+  dict(gas=True),
+])
+def test_no_stop_braking(stop_flag, kwargs):
+  drive = Drive(param=50)
+  out = stop_brake(drive, 200, **kwargs)
+  assert not drive.cc.c1_ob_active and not braking(out)
+
+
+def test_stop_braking_needs_its_own_toggle(op_flag):
+  # OP Braking (behind a lead) alone doesn't brake for stops
+  drive = Drive(param=50)
+  out = stop_brake(drive, 200)
+  assert not drive.cc.c1_ob_active and not braking(out)
+
+
+def test_stop_braking_ramps_out_when_the_stop_goes(stop_flag):
+  drive = Drive(param=50)
+  stop_brake(drive, 200)
+  stop_brake(drive, 90, stop_braking=False)
+  out = stop_brake(drive, 1, stop_braking=False)
+  assert not drive.cc.c1_ob_active and not braking(out)
+
+
+def test_stop_braking_ends_below_the_handoff(stop_flag):
+  # it starts at 15 km/h or more, carries on below, and ends at C1_LONG_HANDOFF_MIN_SPEED (the handoff has it by then)
+  drive = Drive(param=50)
+  stop_brake(drive, 200)
+  stop_brake(drive, 90, v_ego=0.4)
+  out = stop_brake(drive, 1, v_ego=0.4)
+  assert not drive.cc.c1_ob_active and not braking(out)
+
+
+def test_handoff_cancel_copies_the_car_buttons_and_relays_them():
+  # route 0000002e: the all-zero Cancel was ignored at 10.5 km/h. With the car's CCButtons seen, the Cancel carries
+  # their bytes on the car side and each of the car's frames goes to the camera pressed, as volvo_c1.h allows
+  stock = {"byte0": 0xF8, "byte1": 0xB1, "byte2": 0x90, "byte3": 0x6F, "byte4": 0, "byte5": 0, "byte6": 0,
+           "ACCMinusBtn": 0, "TimeGapIncreaseBtn": 0, "TimeGapDecreaseBtn": 0}
+  cc = CarController(DBCS[CAR.VOLVO_V40], long_params())
+  cs = SimpleNamespace(c1_buttons_stock=stock, c1_button_frames=[stock, {**stock, "byte0": 0xF9}])
+  sends = []
+  cc._c1_cancel(cs, sends)
+  assert [(a, b) for a, _, b in sends] == [(BUTTONS, 0), (BUTTONS, 2), (BUTTONS, 2)]
+  for _, dat, _ in sends:
+    assert dat[1:4] == bytes.fromhex("b1906f") and dat[7] == 0x10
+  sends = []
+  cc._c1_cancel(SimpleNamespace(c1_buttons_stock=dict.fromkeys(stock, 0), c1_button_frames=[stock]), sends)
+  assert [(a, d, b) for a, d, b in sends] == [(BUTTONS, bytes(7) + b"\x10", 0)]  # nothing seen yet: the plain Cancel
+
+
+@pytest.mark.parametrize("stop_decel, counts", [
+  (1.2, -18),  # the steady decel that stops at the line (route 0000002e: ~0.9-1.6), the planner only wanting -0.3
+  (0.3, -13),  # a far stop: never gentler than -0.8 (request -1.02)
+  (3.0, -27),  # a close stop: deeper, to -2.0 (test_deeper_braking_when_needed)
+])
+def test_steady_stop_braking(stop_flag, stop_decel, counts):
+  drive = Drive(param=50)
+  out = stop_brake(drive, 300, accel=-0.3, stop_decel=stop_decel)
+  assert drive.cc.c1_ob_active and braking(out) and (out[FSM2][7] & 0x7F) - 64 == counts
+
+
+def test_steady_stop_decel_not_used_for_a_lead(op_flag):
+  # OP Braking behind a lead follows the planner; a stopDecel without the stop toggle changes nothing
+  drive = Drive(param=50)
+  out = op_brake(drive, 300, accel=-0.75, stop_braking=True, stop_decel=1.5)
+  assert braking(out) and (out[FSM2][7] & 0x7F) - 64 == -12
+
+
+def test_op_brake_onset_goes_straight_to_brake_mode(op_flag):
+  # route 0000002e: engine braking already near the planner's -0.8 eased the request above brake mode's -0.6, so OP
+  # coasted 0.2-1.8 s before the brake module's build-up even started. Until pressure builds: brake mode, no easing
+  drive = Drive(param=50)
+  out = op_brake(drive, 30, accel=-0.8, a_ego=-0.9)
+  assert drive.cc.c1_long_mode == LongMode.BRAKE and braking(out) and out[FSM4][7] == 0  # within 0.3 s
+  out = op_brake(drive, 120, accel=-0.8, a_ego=-0.9)
+  assert (out[FSM2][7] & 0x7F) - 64 == -13  # the table's -1.02 for -0.8, not eased
+
+
+def test_op_brake_eases_once_pressure_builds(op_flag):
+  drive = Drive(param=50)
+  op_brake(drive, 150, accel=-0.8, a_ego=-0.9)
+  drive.cc.c1_ob_pressure = True  # 0x1B0 pressure seen
+  out = op_brake(drive, 100, accel=-0.8, a_ego=-0.9)
+  assert (out[FSM2][7] & 0x7F) - 64 > -13  # eased while the car slows harder than asked
+
+
+def test_op_brake_behind_a_lead_carries_on_below_20(op_flag):
+  # route 00000030 at 378.7 s: OP let go at 18.8 km/h with the car ahead slowing and the camera asking to accelerate
+  drive = Drive(param=50)
+  op_brake(drive, 200, accel=-1.5, v_ego=25 / 3.6)
+  out = op_brake(drive, 50, accel=-1.5, v_ego=16 / 3.6)
+  assert drive.cc.c1_ob_active and braking(out)
+  # but it never starts below 20 km/h
+  drive = Drive(param=50)
+  out = op_brake(drive, 200, accel=-1.5, v_ego=16 / 3.6)
+  assert not drive.cc.c1_ob_active and not braking(out)
+
+
+def test_stop_braking_carries_on_below_15(stop_flag):
+  drive = Drive(param=50)
+  stop_brake(drive, 200, accel=-1.2, v_ego=30 / 3.6)
+  out = stop_brake(drive, 50, accel=-1.2, v_ego=12 / 3.6)
+  assert drive.cc.c1_ob_active and braking(out)
+
+
+@pytest.mark.parametrize("accel, stop_decel, counts", [
+  (-2.6, 0., -27),  # the planner wants more than -2.0 (route 00000030 at 378 s): to -2.0 (-2.2 request)
+  (-1.0, 1.8, -25),  # a stop needing -1.8 (route 00000030 at 283 s): -1.8 (-2.02 request)
+  (-1.8, 1.2, -22),  # otherwise still the -1.5 cap
+])
+def test_deeper_braking_when_needed(op_flag, stop_flag, monkeypatch, accel, stop_decel, counts):
+  import opendbc.car.volvo.carcontroller as carcontroller
+  monkeypatch.setattr(carcontroller.os.path, "exists", lambda path: True)
+  drive = Drive(param=50)
+  out = None
+  for _ in range(600):
+    out = drive.step(accel, v_ego=40 / 3.6, lead=stop_decel == 0., stop_braking=stop_decel > 0., stop_decel=stop_decel)
+  assert braking(out) and (out[FSM2][7] & 0x7F) - 64 == counts
+
+
+def test_camera_collision_warning_hands_its_frames_back(op_flag):
+  # City Safety (route 00000030 at 379.1 s): from the camera's warning OP sends no 0x160/0x280 for 3 s, as volvo_c1.h
+  # refuses them, so the camera's own frames reach the car whatever bits its automatic braking uses
+  drive = Drive(param=50)
+  out = op_brake(drive, 200, fsm0=FSM0_ACTIVE)
+  assert braking(out)
+  warning = FSM0_ACTIVE[:3] + bytes([0x03]) + FSM0_ACTIVE[4:]
+  lib.safety_rx_hook(packet((FSM0_ID, warning, 2)))
+  for _ in range(CarControllerParams.C1_CAM_ALERT_FRAMES):
+    assert op_brake(drive, 1, fsm0=warning) == {} and drive.relays == [] and not drive.cc.c1_ob_active
+  lib.set_timer(1_000_000 + 3_100_000)  # the panda's 3 s, from the last warning frame
+  assert op_brake(drive, 1, fsm0=FSM0_ACTIVE) == {}  # 3 s from the last warning frame here too
+  out = op_brake(drive, CarControllerParams.C1_CAM_ALERT_FRAMES, fsm0=FSM0_ACTIVE)
+  assert out  # OP is back, from the camera's request
+
+
+FSM2_EASING = FSM2_DRIVE[:7] + bytes([(FSM2_DRIVE[7] & 0x80) | (64 - 12)])  # no brake flags, request -0.96
+
+
+@pytest.mark.parametrize("planner, takes_over", [
+  (-2.4, True),  # route 00000031 at 387.5 s: the camera eases out at -0.96, OP's plan wants -2.4
+  (-1.0, False),  # about what the camera asks: the camera keeps it
+])
+def test_op_takes_over_when_the_camera_eases_out(op_flag, planner, takes_over):
+  drive = Drive(param=50)
+  for _ in range(5):
+    drive.step(planner, request=FSM2_BRAKE, v_ego=30 / 3.6, lead=True)  # the camera brakes: its frames go out
+  out = None
+  for _ in range(CarControllerParams.C1_CAM_RELEASE_GUARD_FRAMES + 5):  # past the camera's release
+    out = drive.step(planner, request=FSM2_EASING, v_ego=30 / 3.6, lead=True)
+  assert drive.cc.c1_ob_active == takes_over
+  assert braking(out) == takes_over  # OP's flags at once, so pressure doesn't fall away
+  if not takes_over:
+    assert out[FSM2] == FSM2_EASING  # the camera's frame unchanged
+
+
+def test_no_takeover_without_op_braking(monkeypatch):
+  import opendbc.car.volvo.carcontroller as carcontroller
+  monkeypatch.setattr(carcontroller.os.path, "exists", lambda path: False)
+  drive = Drive(param=50)
+  out = None
+  for _ in range(5):
+    out = drive.step(-2.4, request=FSM2_EASING, v_ego=30 / 3.6, lead=True)
+  assert not drive.cc.c1_ob_active and out[FSM2] == FSM2_EASING
+
+
+
+def flags(out) -> bool:
+  return bool(out[FSM2][2] & 0x20 or out[FSM2][5] & 0x20)
+
+
+def test_ease_in_engine_brakes_before_op_braking(op_flag):
+  # routes 2e-31: from cruising OP's hydraulic braking built pressure 1.4-2.5 s later, once the car already slowed
+  # 0.26-0.5 s. With braking expected 0.5-2 s ahead, OP engine-brakes first like the camera: brake mode, no flags
+  drive = Drive(param=50)
+  out = op_brake(drive, 100, accel=-0.2, v_ego=40 / 3.6, plan_ahead=-0.8)
+  assert drive.cc.c1_ease_in and not drive.cc.c1_ob_active
+  assert out[FSM4][6] & 0x3 == LongMode.BRAKE and out[FSM4][7] == 0 and not flags(out)
+  assert (out[FSM2][7] & 0x7F) - 64 == -6  # C1_LONG_ACCEL_MIN, -0.48
+  # then the plan brakes: OP's braking carries on from there, flags at once
+  out = op_brake(drive, 5, accel=-0.8, v_ego=40 / 3.6, plan_ahead=-0.9)
+  assert drive.cc.c1_ob_active and not drive.cc.c1_ease_in and braking(out)
+
+
+def test_ease_in_ends_when_the_plan_clears(op_flag):
+  drive = Drive(param=50)
+  op_brake(drive, 5, accel=-0.2, v_ego=40 / 3.6, plan_ahead=-0.8)
+  op_brake(drive, 50, accel=-0.2, v_ego=40 / 3.6, plan_ahead=-0.1)
+  assert drive.cc.c1_ease_in  # held at least C1_EASE_IN_MIN_FRAMES
+  op_brake(drive, 100, accel=-0.2, v_ego=40 / 3.6, plan_ahead=-0.35)
+  assert drive.cc.c1_ease_in  # not clear yet
+  out = op_brake(drive, CarControllerParams.C1_EASE_IN_CLEAR_FRAMES + 5, accel=0.3, v_ego=40 / 3.6, plan_ahead=-0.1)
+  assert not drive.cc.c1_ease_in and out[FSM4][6] & 0x3 != LongMode.BRAKE and not flags(out)
+
+
+def test_ease_in_does_not_flap(op_flag):
+  # routes 0000003b/3c: the look-ahead hovering around the old -0.4 switched the ease-in 45 times in 2 minutes, at
+  # times while the plan accelerated, flipping brake / coast / drive (jerky)
+  drive = Drive(param=50)
+  starts = 0
+  for i in range(600):
+    was = drive.cc.c1_ease_in
+    op_brake(drive, 1, accel=-0.1, v_ego=40 / 3.6, plan_ahead=-0.65 if i % 20 < 10 else -0.25)
+    starts += drive.cc.c1_ease_in and not was
+  assert starts <= 2
+  drive = Drive(param=50)
+  op_brake(drive, 100, accel=0.4, v_ego=40 / 3.6, plan_ahead=-0.9)  # the plan accelerating: no ease-in
+  assert not drive.cc.c1_ease_in
+
+
+@pytest.mark.parametrize("kwargs", [
+  dict(plan_ahead=-0.5),  # nothing much expected
+  dict(plan_ahead=-0.8, v_ego=15 / 3.6),  # below OP braking's 20 km/h
+  dict(plan_ahead=-0.8, lead=False),  # no lead
+  dict(plan_ahead=-0.8, gas=True),
+])
+def test_no_ease_in(op_flag, kwargs):
+  drive = Drive(param=50)
+  out = op_brake(drive, 100, **{"accel": -0.2, "v_ego": 40 / 3.6, **kwargs})
+  assert not drive.cc.c1_ease_in and not flags(out)
+
+
+def test_no_ease_in_without_op_braking(monkeypatch):
+  import opendbc.car.volvo.carcontroller as carcontroller
+  monkeypatch.setattr(carcontroller.os.path, "exists", lambda path: False)
+  drive = Drive(param=50)
+  out = op_brake(drive, 100, accel=-0.2, v_ego=40 / 3.6, plan_ahead=-0.8)
+  assert not drive.cc.c1_ease_in and out[FSM4][6] & 0x3 != LongMode.BRAKE
+
+
+
+def test_stop_braking_holds_on_when_the_model_loses_the_line(stop_flag):
+  # route 00000033 at 115.8 s: at 11 km/h stopDecel was gone and the planner asked -0.5; OP let go, no handoff, the
+  # car coasted 2 s. While the stop signal lasts OP keeps at least -0.8, and the handoff hands the stop over
+  drive = Drive(param=50)
+  stop_brake(drive, 200, accel=-1.2, v_ego=30 / 3.6, stop_decel=1.2)
+  out = stop_brake(drive, 30, accel=-0.5, v_ego=11 / 3.6, stop_decel=0.)
+  assert drive.cc.c1_ob_active and braking(out)
+  stop_brake(drive, CarControllerParams.C1_LONG_HANDOFF_PERSIST_FRAMES, accel=-0.5, v_ego=11 / 3.6, stop_decel=0.)
+  assert drive.cc.c1_handoff
+
+
+
+def test_no_op_hydraulic_braking_while_the_camera_releases(op_flag):
+  # route 00000035 at 848.6 s: OP's braking right on the camera's release; the brake module ignored it, the ECM flagged
+  # and the camera cancelled with its fault (ACC unavailable until an ignition cycle). No OP flags for 1.5 s after
+  drive = Drive(param=50)
+  for _ in range(5):
+    drive.step(-2.4, request=FSM2_BRAKE, v_ego=30 / 3.6, lead=True)
+  for _ in range(CarControllerParams.C1_CAM_RELEASE_GUARD_FRAMES - 10):
+    out = drive.step(-2.4, request=FSM2_DRIVE, v_ego=30 / 3.6, lead=True)  # released, asking to drive again
+    assert not flags(out)
+  for _ in range(20):
+    out = drive.step(-2.4, request=FSM2_DRIVE, v_ego=30 / 3.6, lead=True)
+  assert braking(out)  # then OP brakes as usual
+
+
+
+def test_lead_braking_holds_through_a_lead_dropout(op_flag):
+  # route 00000037 at 122.8 s: the queued cars at a red light dropped out a moment; OP let go as the pressure came
+  drive = Drive(param=50)
+  op_brake(drive, 200, accel=-1.2, v_ego=40 / 3.6)
+  out = op_brake(drive, CarControllerParams.C1_OP_LEAD_HOLD_FRAMES - 10, accel=-1.2, v_ego=40 / 3.6, lead=False)
+  assert drive.cc.c1_ob_active and braking(out)
+  op_brake(drive, 200, accel=-1.2, v_ego=40 / 3.6, lead=False)
+  assert not drive.cc.c1_ob_active  # gone for longer: released
+
+
+def test_lead_hold_ends_when_the_plan_stops_braking(op_flag):
+  drive = Drive(param=50)
+  op_brake(drive, 200, accel=-1.2, v_ego=40 / 3.6)
+  op_brake(drive, 100, accel=0.2, v_ego=40 / 3.6, lead=False)
+  assert not drive.cc.c1_ob_active
+
+
+def test_red_light_brakes_like_a_stop_sign_despite_controller_windup(stop_flag):
+  # routes 00000037/38: above the set speed OP may only coast, so the controller wound up to -2.8 against a -1.2 plan;
+  # the red light's stop braking then started at the -2.0 cap. It follows the steady stop decel instead, like route
+  # 00000031's stop sign: the wound-up accel counts only to 0.3 below the plan's own target
+  drive = Drive(param=50)
+  out = stop_brake(drive, 300, accel=-2.8, plan_accel=-1.2, v_ego=50 / 3.6, stop_decel=1.3)
+  assert not drive.cc.c1_ob_deep
+  assert (out[FSM2][7] & 0x7F) - 64 == -22  # -1.5 (the plan's -1.2 less 0.3) at the -1.5 cap, not -2.0 deep
+  drive = Drive(param=50)
+  out = stop_brake(drive, 300, accel=-2.8, plan_accel=-2.8, v_ego=50 / 3.6, stop_decel=1.3)
+  assert drive.cc.c1_ob_deep  # a plan that really wants -2.8 still goes deeper
+
+
+
+@pytest.mark.parametrize("decel, counts, deep", [
+  (1.2, -18, False),  # the steady decel to 30 km/h 35 m before the stopped car, the plan only -0.6
+  (1.8, -25, True),  # needs more than -1.5: deeper, as for stops
+])
+def test_stopped_lead_brakes_to_the_approach_speed(op_flag, decel, counts, deep):
+  # routes 25-37: the FSM stops and holds behind a stopped car itself below about 40 km/h within about 50 m, but at
+  # 45-50 km/h it is late or never reacts. OP brings the car to its approach speed, steadily
+  drive = Drive(param=50)
+  out = op_brake(drive, 300, accel=-0.6, v_ego=50 / 3.6, stopped_lead_decel=decel)
+  assert braking(out) and drive.cc.c1_ob_deep == deep and (out[FSM2][7] & 0x7F) - 64 == counts
+
+
+def test_stopped_lead_needs_the_plan_to_agree(op_flag):
+  # a parked car the model doesn't stop for: the plan isn't slowing, OP leaves it
+  drive = Drive(param=50)
+  out = op_brake(drive, 300, accel=0.0, v_ego=50 / 3.6, stopped_lead_decel=1.2)
+  assert not drive.cc.c1_ob_active and not braking(out)
+
+
+FSM2_CAM_GENTLE = FSM2_BRAKE[:7] + bytes([(FSM2_BRAKE[7] & 0x80) | (64 - 10)])  # the camera braking gently: -0.8
+
+
+@pytest.fixture
+def deepen_flags(monkeypatch):
+  import opendbc.car.volvo.carcontroller as carcontroller
+  flags_on = {CarControllerParams.C1_OP_BRAKE_FLAG, CarControllerParams.C1_OP_STOP_BRAKE_FLAG, CarControllerParams.C1_OP_DEEPEN_FLAG}
+  monkeypatch.setattr(carcontroller.os.path, "exists", lambda path: path in flags_on)
+
+
+def deepen(drive, frames, **kwargs):
+  out = None
+  for _ in range(frames):
+    args = {"request": FSM2_CAM_GENTLE, "v_ego": 45 / 3.6, "lead": True, **kwargs}
+    out = drive.step(args.pop("accel", -0.6), **args)
+  return out
+
+
+def test_deepens_the_cameras_gentle_braking_for_a_stopped_car(deepen_flags):
+  # route 0000003e at 09:14:09: a stopped car 92 m ahead, the camera braking at -0.8 to -1.1 and OP (wanting -1.8 and
+  # more) locked out until the driver braked. Now the camera's frame, flags on, with OP's deeper request
+  drive = Drive(param=50)
+  out = deepen(drive, 1, accel=-0.6, stopped_lead_decel=1.8)
+  assert out[FSM2] == FSM2_CAM_GENTLE  # starts from the camera's request
+  out = deepen(drive, 200, accel=-0.6, stopped_lead_decel=1.8)
+  assert out[FSM2][:7] == FSM2_CAM_GENTLE[:7]  # the camera's bytes and brake flags
+  assert (out[FSM2][7] & 0x7F) - 64 == -25  # -1.8 deep: the brake table's -2.02, from the camera's -0.8
+
+
+def test_deepen_ramps_down(deepen_flags):
+  drive = Drive(param=50)
+  deepen(drive, 1, accel=-0.6, stopped_lead_decel=1.8)
+  out = deepen(drive, 25, accel=-0.6, stopped_lead_decel=1.8)
+  counts = (out[FSM2][7] & 0x7F) - 64
+  assert -14 <= counts <= -11  # 0.25 s at 1 m/s^3 below -0.8
+
+
+@pytest.mark.parametrize("kwargs", [
+  dict(accel=-0.3),  # OP wants less than the camera: the camera's frame unchanged
+  dict(accel=-1.5, gas=True),
+  dict(accel=-1.5, lead=False, lead_braking=False),  # no reason for OP braking
+])
+def test_never_weaker_or_without_reason(deepen_flags, kwargs):
+  drive = Drive(param=50)
+  out = deepen(drive, 200, **kwargs)
+  assert out[FSM2] == FSM2_CAM_GENTLE
+
+
+def test_no_deepen_without_its_toggle(op_flag):
+  drive = Drive(param=50)
+  out = deepen(drive, 200, accel=-1.5, stopped_lead_decel=1.8)
+  assert out[FSM2] == FSM2_CAM_GENTLE
+
+
+
+def test_signal_ease_in_before_the_stop_signal(stop_flag):
+  # routes 37/38/3e: red lights seen 4-5 s out, then the brakes 2-3 s late. A mapped light 120 m ahead, no lead and the
+  # plan starting to slow: engine braking before the stop signal
+  drive = Drive(param=50)
+  out = stop_brake(drive, 50, accel=-0.2, v_ego=50 / 3.6, stop_braking=False, signal_ahead=120., plan_ahead=-0.4)
+  assert drive.cc.c1_signal_ease and drive.cc.c1_ease_in and not drive.cc.c1_ob_active
+  assert out[FSM4][6] & 0x3 == LongMode.BRAKE and not flags(out)
+  out = stop_brake(drive, 5, accel=-1.2, v_ego=48 / 3.6, stop_braking=True, stop_decel=1.4, signal_ahead=100., plan_ahead=-1.4)
+  assert drive.cc.c1_ob_active and braking(out)  # the stop braking takes over from there
+
+
+@pytest.mark.parametrize("kwargs", [
+  dict(signal_ahead=120., plan_ahead=0.1),  # a green light: the plan doesn't slow
+  dict(signal_ahead=200., plan_ahead=-0.4),  # beyond 150 m
+  dict(signal_ahead=0., plan_ahead=-0.4),  # no mapped light
+  dict(signal_ahead=120., plan_ahead=-0.4, lead=True),  # a lead: its own braking decides
+  dict(signal_ahead=120., plan_ahead=-0.4, v_ego=12 / 3.6),  # below the stop braking's 15 km/h
+])
+def test_no_signal_ease_in(stop_flag, kwargs):
+  drive = Drive(param=50)
+  stop_brake(drive, 50, **{"accel": -0.2, "v_ego": 50 / 3.6, "stop_braking": False, **kwargs})
+  assert not drive.cc.c1_signal_ease
+
+
+def test_no_signal_ease_in_without_the_stop_toggle(op_flag):
+  drive = Drive(param=50)
+  stop_brake(drive, 50, accel=-0.2, v_ego=50 / 3.6, stop_braking=False, signal_ahead=120., plan_ahead=-0.4, lead=False)
+  assert not drive.cc.c1_signal_ease
+
+
+# Phase C: OP's full stop and hold (C1_OP_FULLSTOP_FLAG)
+@pytest.fixture
+def fullstop_flags(monkeypatch):
+  import opendbc.car.volvo.carcontroller as carcontroller
+  flags = (CarControllerParams.C1_OP_STOP_BRAKE_FLAG, CarControllerParams.C1_OP_FULLSTOP_FLAG)
+  monkeypatch.setattr(carcontroller.os.path, "exists", lambda path: path in flags)
+  monkeypatch.setattr(CarControllerParams, "C1_FULLSTOP_HOLD", True)  # the hold stages; the default hands over
+
+
+def test_full_stop_hands_over_at_the_standstill(fullstop_flags, monkeypatch):
+  # route 00000040: the camera faulted 0.6 s after OP's standstill; OP cancels first with both brake flags on
+  monkeypatch.setattr(CarControllerParams, "C1_FULLSTOP_HOLD", False)
+  drive = Drive(param=50)
+  stop_brake(drive, 200, v_ego=6.)
+  stop_brake(drive, 20, v_ego=0.5)
+  out = stop_brake(drive, 1, standstill=True)
+  assert drive.cc.c1_fs_stage == 5 and drive.cc.c1_handoff
+  assert fs_bits(out)[:3] == (True, True, True) and fs_bits(out)[3] < -15
+  out = stop_brake(drive, 5, standstill=True)
+  assert drive.cancels and fs_bits(out)[1:3] == (True, True)
+
+
+def fs_bits(out):
+  d = out[FSM2]
+  return bool(d[0] & 0x08), bool(d[2] & 0x20), bool(d[5] & 0x20), (d[7] & 0x7F) - 64
+
+
+def to_hold(drive):
+  stop_brake(drive, 200, v_ego=6.)  # approach, below the old handoff
+  assert drive.cc.c1_fs_stage == 1 and not drive.cc.c1_handoff
+  out = stop_brake(drive, 20, v_ego=0.5)
+  assert drive.cc.c1_fs_stage == 2 and fs_bits(out) == (True, True, True, -5)  # stopping: -0.4 with both flags
+  out = stop_brake(drive, 50, standstill=True)
+  assert drive.cc.c1_fs_stage == 3 and fs_bits(out) == (True, True, True, 0)
+  out = stop_brake(drive, 60, standstill=True)
+  assert fs_bits(out) == (True, False, True, 0)  # the camera's hold pattern
+  assert out[FSM4][6] & 0x3 == LongMode.BRAKE
+  out = stop_brake(drive, 1, standstill=True, brake_hold=True)
+  assert drive.cc.c1_fs_stage == 4
+  return out
+
+
+def test_full_stop_stops_and_holds_without_a_handoff(fullstop_flags):
+  drive = Drive(param=50)
+  to_hold(drive)
+  out = stop_brake(drive, 500, standstill=True, brake_hold=True)
+  assert drive.cc.c1_fs_stage == 4 and not drive.cc.c1_handoff and fs_bits(out)[:3] == (True, False, True)
+
+
+def test_full_stop_ends_on_the_gas(fullstop_flags):
+  drive = Drive(param=50)
+  to_hold(drive)
+  out = stop_brake(drive, 1, standstill=True, brake_hold=True, gas=True)
+  assert drive.cc.c1_fs_stage == 0 and not fs_bits(out)[0]
+
+
+@pytest.mark.parametrize("why", ["no hold", "creeping"])
+def test_full_stop_falls_back_to_the_handoff(fullstop_flags, why):
+  drive = Drive(param=50)
+  stop_brake(drive, 200, v_ego=6.)
+  stop_brake(drive, 20, v_ego=0.5)
+  stop_brake(drive, 1, standstill=True)
+  if why == "no hold":
+    out = stop_brake(drive, 260, standstill=True)
+  else:
+    stop_brake(drive, 110, standstill=True, brake_hold=True)
+    out = stop_brake(drive, 1, v_ego=0.6, brake_hold=True)
+  assert drive.cc.c1_fs_stage == 5 and drive.cc.c1_handoff
+  assert fs_bits(out)[:3] == (True, True, True) and fs_bits(out)[3] < -15  # brakes kept on while ACC is cancelled
+  assert drive.cancels
+
+
+def test_no_full_stop_behind_a_lead_or_without_its_toggle(stop_flag):
+  drive = Drive(param=50)
+  stop_brake(drive, 200, v_ego=6.)
+  assert drive.cc.c1_fs_stage == 0
+
+
+def test_full_stop_ends_on_the_planner(fullstop_flags):
+  # below 20 km/h the planner's braking (the model's stop point), the flags kept on even when it barely brakes
+  drive = Drive(param=50)
+  stop_brake(drive, 200, v_ego=6.)
+  out = stop_brake(drive, 300, v_ego=4., accel=-0.2, stop_decel=1.5)
+  assert drive.cc.c1_ob_active and braking(out) and -9 < fs_bits(out)[3] < 0  # not the -0.8 floor or the stop decel
+  out = stop_brake(drive, 300, v_ego=4., accel=-1.2, stop_decel=0.5)
+  assert fs_bits(out)[3] <= -12  # firmer when the planner is
+
+
+def test_without_full_stop_the_stop_floor_stays(stop_flag):
+  drive = Drive(param=50)
+  out = stop_brake(drive, 300, v_ego=5., accel=-0.2, stop_decel=0.)
+  assert braking(out) and (out[FSM2][7] & 0x7F) - 64 <= -9
+
+
+def test_full_stop_keeps_braking_through_an_overshoot(fullstop_flags):
+  # route 0000003f at 161.7 s: braking at -2.3 for -1.5, the flags dropped and the brake module ignored their return
+  drive = Drive(param=50)
+  stop_brake(drive, 200, v_ego=6.)
+  assert drive.cc.c1_fs_stage == 1
+  for _ in range(30):
+    out = stop_brake(drive, 1, v_ego=3., a_ego=-3.0)
+    assert braking(out) and not drive.cc.c1_ob_release
+
+
+def test_overshoot_still_releases_without_full_stop(stop_flag):
+  drive = Drive(param=50)
+  stop_brake(drive, 200, v_ego=6.)
+  stop_brake(drive, 30, v_ego=6., a_ego=-3.5)
+  assert drive.cc.c1_ob_release
+
+
+# Phase C2: the camera in standby after OP's stop, OP holds (route 00000040 frames)
+FSM0_STANDBY = bytes.fromhex("b1906f102000638a")
+BUTTONS_STOCK = bytes.fromhex("f8b1906f00008000")
+
+
+def c2_stop(drive, **kwargs):
+  return stop_brake(drive, 1, fsm0=FSM0_ACTIVE, button=BUTTONS_STOCK, **kwargs)
+
+
+def to_c2(drive):
+  for _ in range(200):
+    c2_stop(drive, v_ego=6.)
+  for _ in range(20):
+    c2_stop(drive, v_ego=0.5)
+  c2_stop(drive, standstill=True)
+  assert drive.cc.c1_fs_stage == 3 and drive.c2_hold
+  cancels = [d for a, d, b in drive.cancels if b == 2 and d[7] == 0x10]
+  for _ in range(9):
+    c2_stop(drive, standstill=True)
+    cancels += [d for a, d, b in drive.cancels if b == 2 and d[7] == 0x10]
+  assert cancels and not [c for c in drive.cancels if c[2] == 0]  # the camera only
+  out = stop_brake(drive, 1, standstill=True, fsm0=FSM0_STANDBY, cam_active=False)
+  assert drive.cc.c1_c2 and lib.get_controls_allowed()
+  held = [d for a, d, b in drive.relays if a == FSM0_ID]
+  assert held and held[-1][7] == 0x8e and held[-1][3] == 0  # the car sees ACC active
+  return out
+
+
+def c2_hold(drive, frames, **kwargs):
+  out = None
+  for _ in range(frames):
+    out = stop_brake(drive, 1, standstill=True, fsm0=FSM0_STANDBY, cam_active=False, **kwargs)
+  return out
+
+
+def test_c2_holds_until_the_gas(fullstop_flags):
+  drive = Drive(param=50)
+  to_c2(drive)
+  c2_hold(drive, 100)
+  out = c2_hold(drive, 1000, brake_hold=True)
+  assert drive.cc.c1_fs_stage == 4 and drive.cc.c1_c2 and drive.c2_hold and lib.get_controls_allowed()
+  assert fs_bits(out)[:3] == (True, False, True)
+  out = c2_hold(drive, 1, brake_hold=True, gas=True)
+  assert drive.cc.c1_fs_stage == 0 and not drive.cc.c1_c2 and not out  # OP lets go
+  lib.safety_rx_hook(packet(CANPacker(DBC).make_can_msg('PedalandBrake', 0, {'AccPedal': 30})))  # the panda sees the gas
+  assert not lib.get_controls_allowed()
+  c2_hold(drive, 1, brake_hold=True, gas=True, long_active=False, enabled=False)
+  assert not drive.c2_hold  # the driver drives off: ACC off at once
+
+
+def test_c2_failure_lets_go_with_the_alert(fullstop_flags):
+  drive = Drive(param=50)
+  to_c2(drive)
+  c2_hold(drive, 100)
+  c2_hold(drive, 5, brake_hold=True)
+  out = c2_hold(drive, 1)  # the hold is lost
+  assert drive.cc.c1_fs_stage == 5 and not drive.cc.c1_c2 and not out and not drive.cc.c1_handoff
+  c2_hold(drive, CarControllerParams.C1_C2_END_FRAMES - 5)
+  assert drive.c2_hold  # still engaged for the BRAKE alert
+  c2_hold(drive, 10)
+  assert not drive.c2_hold
+
+
+def test_c2_held_at_most_a_minute(fullstop_flags):
+  drive = Drive(param=50)
+  to_c2(drive)
+  c2_hold(drive, 100)
+  c2_hold(drive, 5, brake_hold=True)
+  assert drive.cc.c1_fs_stage == 4
+  c2_hold(drive, CarControllerParams.C1_C2_MAX_FRAMES, brake_hold=True)
+  assert drive.cc.c1_fs_stage == 5
+
+
+# C3: the camera shown the ECM's ACC state off from OP's stopping frames on (C1_OP_C3_FLAG)
+@pytest.fixture
+def c3_flags(monkeypatch):
+  import opendbc.car.volvo.carcontroller as carcontroller
+  flags = (CarControllerParams.C1_OP_STOP_BRAKE_FLAG, CarControllerParams.C1_OP_FULLSTOP_FLAG, CarControllerParams.C1_OP_C3_FLAG)
+  monkeypatch.setattr(carcontroller.os.path, "exists", lambda path: path in flags)
+  assert not CarControllerParams.C1_FULLSTOP_HOLD
+
+
+def c3_step(drive, **kwargs):
+  return stop_brake(drive, 1, fsm0=kwargs.pop("fsm0", FSM0_ACTIVE), ecm=True, **kwargs)
+
+
+def ecm_sent(drive):
+  return [(a, d) for a, d, b in drive.relays if a in (0x2C5, 0x2B5) and b == 2]
+
+
+def test_c3_shows_acc_off_while_op_stops_and_holds(c3_flags):
+  drive = Drive(param=50)
+  for _ in range(200):
+    c3_step(drive, v_ego=6.)
+  assert drive.cc.c1_fs_stage == 1 and not ecm_sent(drive)
+  c3_step(drive, v_ego=0.5)
+  assert drive.cc.c1_fs_stage == 2 and drive.c2_hold
+  c3_step(drive, v_ego=0.5)
+  sent = dict(ecm_sent(drive))
+  assert sent[0x2C5][1] == 0 and sent[0x2B5][4] & 1 == 0  # ACC off for the camera
+  assert not [c for c in drive.cancels if c[2] == 2]  # no camera-only Cancel in C3
+  c3_step(drive, v_ego=0.5, fsm0=FSM0_STANDBY, cam_active=False)  # standby while rolling
+  assert drive.cc.c1_c2 and lib.get_controls_allowed()
+  c3_step(drive, standstill=True, fsm0=FSM0_STANDBY, cam_active=False)
+  assert drive.cc.c1_fs_stage == 3
+  for _ in range(100):
+    c3_step(drive, standstill=True, fsm0=FSM0_STANDBY, cam_active=False)
+  out = None
+  for _ in range(500):
+    out = c3_step(drive, standstill=True, fsm0=FSM0_STANDBY, cam_active=False, brake_hold=True)
+  assert drive.cc.c1_fs_stage == 4 and drive.c2_hold and fs_bits(out)[:3] == (True, False, True) and ecm_sent(drive)
+
+
+def test_c3_off_hands_over(fullstop_flags, monkeypatch):
+  monkeypatch.setattr(CarControllerParams, "C1_FULLSTOP_HOLD", False)
+  drive = Drive(param=50)
+  for _ in range(200):
+    c3_step(drive, v_ego=6.)
+  c3_step(drive, v_ego=0.5)
+  c3_step(drive, v_ego=0.5)
+  assert not ecm_sent(drive) and not drive.c2_hold
+
+
+# Takeover PoC: the camera held in standby the whole drive (C1_OP_TAKEOVER_FLAG, AEB off)
+FSM2_STANDBY = bytes.fromhex("9000df5454d001bd")  # the camera's 0x160 in standby (byte 0 = 0x90, the active bit clear)
+
+
+@pytest.fixture
+def takeover_flags(monkeypatch):
+  import opendbc.car.volvo.carcontroller as carcontroller
+  flags = (CarControllerParams.C1_OP_STOP_BRAKE_FLAG, CarControllerParams.C1_OP_FULLSTOP_FLAG,
+           CarControllerParams.C1_OP_BRAKE_FLAG, CarControllerParams.C1_OP_TAKEOVER_FLAG)
+  monkeypatch.setattr(carcontroller.os.path, "exists", lambda path: path in flags)
+
+
+def tko_step(drive, standby=True, **kwargs):
+  return stop_brake(drive, 1, fsm0=FSM0_STANDBY if standby else FSM0_ACTIVE, button=BUTTONS_STOCK, feed_speed=True,
+                    cam_active=kwargs.pop("cam_active", not standby),
+                    request=kwargs.pop("request", FSM2_STANDBY), **kwargs)
+
+
+def test_scoped_takeover_at_a_low_speed_stop(takeover_flags):
+  # eucd_p3: scoped arms while the camera is still active, approaching a stop below 25 km/h, then cancels it
+  drive = Drive(param=50 | 64)
+  for _ in range(200):
+    tko_step(drive, standby=False, cam_active=True, v_ego=6., accel=-1.5, stop_braking=True, stop_decel=1.5)
+  assert drive.cc.c1_fs_stage >= 1 and drive.cc.c1_tko_scoped  # approach engaged, scoped armed (camera still active)
+  out = None
+  for _ in range(5):  # the camera now goes standby (OP cancelled it); OP takes over
+    out = tko_step(drive, standby=True, v_ego=6., accel=-1.5, stop_braking=True, stop_decel=1.5)
+  assert out[FSM2][0] & 0x20 and lib.get_controls_allowed()
+  assert [d for a, d, b in drive.relays if a == FSM0_ID and b == 0]
+  assert [d for a, d, b in drive.cancels if b == 2 and d[7] == 0x10]
+
+
+def test_scoped_takeover_not_above_25_kmh(takeover_flags):
+  # above 25 km/h the camera stays active (AEB preserved): no takeover, no active-marker injection
+  drive = Drive(param=50 | 64)
+  out = None
+  for _ in range(10):
+    out = tko_step(drive, standby=False, cam_active=True, v_ego=40., accel=1.0)
+  assert not drive.cc.c1_tko_scoped
+  assert not [d for a, d, b in drive.cancels if b == 2 and d[7] == 0x10]
+
+
+def test_takeover_brakes_and_stops(takeover_flags):
+  drive = Drive(param=50 | 64)
+  tko_step(drive, standby=False, v_ego=6., accel=-1.5, stop_braking=True, stop_decel=1.5)
+  out = None
+  for _ in range(200):
+    out = tko_step(drive, v_ego=6., accel=-1.5, stop_braking=True, stop_decel=1.5)
+  assert drive.cc.c1_ob_active and braking(out) and (out[FSM2][0] & 0x20)
+
+
+def test_takeover_off_leaves_it_alone(fullstop_flags):
+  drive = Drive(param=50)  # no takeover param or flag
+  tko_step(drive, standby=False, v_ego=20., accel=1.0)
+  out = tko_step(drive, standby=False, v_ego=20., accel=1.0)
+  assert not drive.cc.c1_tko_armed and not (out[FSM2][0] & 0x20)
+
+
+def test_takeover_enters_the_hold_not_the_handoff(takeover_flags):
+  # with the camera standby, OP owns braking and the standstill enters the hold (stopping bit), not the handoff
+  drive = Drive(param=50 | 64)
+  tko_step(drive, standby=False, v_ego=6., accel=-1.5, stop_braking=True, stop_decel=1.5)
+  for _ in range(200):
+    tko_step(drive, v_ego=6., accel=-1.5, stop_braking=True, stop_decel=1.5)
+  assert drive.cc.c1_fs_stage == 1  # approached, OP owns it despite the standby camera's flags
+  for _ in range(30):
+    out = tko_step(drive, v_ego=0.5, accel=-1.5, stop_braking=True, stop_decel=1.5)
+  assert drive.cc.c1_fs_stage == 2 and (out[FSM2][0] & 0x08)  # stopping bit, not handed over
+  for _ in range(40):
+    out = tko_step(drive, standstill=True, accel=-0.4, stop_braking=True)
+  assert drive.cc.c1_fs_stage == 3 and not drive.cc.c1_handoff  # the hold path, not stage 5
+
+
+def test_resync_sends_set_above_30_after_a_scoped_stop(takeover_flags):
+  # eucd_p3: after a scoped stop drives off, OP sends the camera a Set above 30 km/h to re-engage it
+  drive = Drive(param=50 | 64)
+  for _ in range(200):
+    tko_step(drive, standby=False, v_ego=6., accel=-1.5, stop_braking=True, stop_decel=1.5)
+  for _ in range(5):
+    tko_step(drive, standby=True, v_ego=6., accel=-1.5, stop_braking=True, stop_decel=1.5)
+  assert drive.cc.c1_tko_scoped
+  # drive off: the gas at low speed (OP now disengaged) arms the resync, but no Set yet below 33 km/h
+  tko_step(drive, standby=True, v_ego=3., gas=True, cam_active=False, long_active=False, enabled=False)
+  assert drive.cc.c1_resync_frame is not None
+  tko_step(drive, standby=True, v_ego=3., cam_active=False, long_active=False, enabled=False, stop_braking=False)
+  assert not [d for a, d, b in drive.cancels if b == 2 and d[7] == 0x80]  # no Set below 33
+  # drive off above 33 km/h, OP disengaged: the Set burst goes to the camera (ramp so the panda speed window converges)
+  sets = []
+  for i in range(30):
+    tko_step(drive, standby=True, v_ego=4. + i, stop_braking=False, cam_active=False, long_active=False, enabled=False)
+    sets += [d for a, d, b in drive.cancels if b == 2 and d[7] == 0x80]
+  assert sets  # Set pressed to re-engage the camera
+  # the camera comes back active: resync done
+  tko_step(drive, standby=False, v_ego=15., cam_active=True, long_active=False, enabled=False)
+  assert drive.cc.c1_resync_frame is None
+
+
+def test_takeover_replays_captured_active_template(takeover_flags):
+  # eucd_p3: in the standby hold OP replays the camera's captured ACTIVE 0x160 (byte 0 0xb0) not the standby one (0x90)
+  drive = Drive(param=50 | 64)
+  # drive with the camera active (a clean, non-braking active frame) so OP captures the template
+  for _ in range(5):
+    stop_brake(drive, 1, fsm0=FSM0_ACTIVE, cam_active=True, button=BUTTONS_STOCK, feed_speed=True,
+               request=FSM2_DRIVE, v_ego=15., accel=0.5, stop_braking=False)
+  assert drive.cc.c1_tpl_160 is not None  # captured
+  # approach a stop, then the camera goes standby: OP's 0x160 is built from the captured active template
+  for _ in range(200):
+    tko_step(drive, standby=False, v_ego=6., accel=-1.5, stop_braking=True, stop_decel=1.5)
+  out = tko_step(drive, standby=True, v_ego=6., accel=-1.5, stop_braking=True, stop_decel=1.5)
+  assert out[FSM2][0] & 0x20  # active bit set, from the active template (not the standby 0x90 + flip)
+  # the active template's byte 0 is the camera's active value, carried through
+  assert out[FSM2][0] == FSM2_DRIVE[0] | 0x08 or out[FSM2][0] == FSM2_DRIVE[0]  # 0xb0 (+ stopping bit at the stop)

@@ -1,11 +1,18 @@
+import os
 from collections import deque
 import numpy as np
 from opendbc.can import CANPacker
-from opendbc.car import Bus
+from opendbc.car import DT_CTRL, Bus
+from opendbc.car.carlog import carlog
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.lateral import apply_std_steer_angle_limits
-from opendbc.car.volvo.volvocan import create_c1_cancel, create_c1_pscm_message, create_c1_steering_control
-from opendbc.car.volvo.values import CarControllerParams
+from opendbc.car.volvo.eucd_params import LongMode
+from opendbc.car.volvo.volvocan import (c1_next_long_mode, create_c1_acc_mode, create_c1_acc_request, create_c1_brake_relay, create_c1_cancel,
+                                        create_c1_ecm_acc_off, create_c1_fsm0_hold, create_c1_set,
+                                        create_c1_fullstop_request,
+                                        create_c1_fsm0_relay,
+                                        create_c1_pscm_message, create_c1_resume, create_c1_steering_control)
+from opendbc.car.volvo.values import CarControllerParams, VolvoSafetyFlags
 
 
 class CarController(CarControllerBase):
@@ -15,6 +22,70 @@ class CarController(CarControllerBase):
     self.apply_angle_last = 0.0
     self.c1_torque_samples = deque(maxlen=CarControllerParams.C1_N_ZERO_TORQUE)
     self.c1_recovery_until = -1
+    self.c1_resume_frames = 0  # V40 Resume burst, frames left
+    self.c1_resume_done = False  # this hold already got its burst
+    self.c1_resume_last_frame = None  # frame the last burst started
+    self.c1_accel = 0.0  # accel OP sent last, or the camera's while it owns the frames
+    self.c1_long_mode = LongMode.COAST
+    self.c1_cam_accel = 0.0
+    self.c1_cam_mode = LongMode.COAST
+    self.c1_long_was_active = False
+    self.c1_handoff = False  # OP is cancelling stock ACC to hand a stop it can't finish to the driver
+    self.c1_handoff_frame = None  # frame the handoff's first cancel went out
+    self.c1_handoff_gave_up = False  # ACC stayed on through C1_LONG_HANDOFF_MAX_FRAMES of cancels: none until ACC is off
+    self.c1_handoff_wish_frames = 0  # frames in a row the handoff's conditions have held
+    self.c1_cam_brake_frame = None  # last frame the camera braked
+    # OP's own braking and the brake test: the panda allows them only with the C1_BRAKE_TEST safety flag
+    self.c1_bt_capable = any(cfg.safetyParam & VolvoSafetyFlags.C1_BRAKE_TEST for cfg in CP.safetyConfigs)
+    self.c1_bt_armed = False  # the flag file is on the device
+    self.c1_bt_check_frame = None
+    self.c1_bt_lka = None  # LKA switch state last frame; a change is the trigger
+    self.c1_bt_active = False
+    self.c1_bt_start = 0
+    self.c1_bt_v0 = 0.
+    self.c1_bt_depth = CarControllerParams.C1_BRAKE_TEST_DEPTHS["1.0"]  # from the flag file: (accel, speed drop, max s)
+    self.c1_bt_accel, self.c1_bt_drop, self.c1_bt_max_s = self.c1_bt_depth  # the running test's
+    self.c1_bt_relay_until = -1  # last frame to relay 0x1B0 to the camera
+    self.c1_bt_release = False  # overshoot: flags dropped until the car is back near the request
+    self.c1_bt_flags = False  # OP's hydraulic flags went out this frame
+    self.c1_bt_pressure_logged = False
+    # step 2b: OP's planner braking (C1_OP_BRAKE_FLAG), same panda permission as the brake test
+    self.c1_ob_armed = False  # the flag file is on the device
+    self.c1_osb_armed = False  # step 5 phase B: OP Braking for stops (its own flag file)
+    self.c1_deepen_armed = False  # stage B: OP deepens the camera's braking (its own flag file)
+    self.c1_deepen_req = None  # OP's deeper request while the camera brakes, None while it doesn't deepen
+    self.c1_fs_armed = False  # Phase C: full stop (its own flag file)
+    self.c1_fs_stage = 0  # 0 off, 1 approach, 2 stopping, 3 standstill, 4 holding, 5 fallback (C1_OP_FULLSTOP_FLAG)
+    self.c1_fs_frame = 0  # the frame the current stage began
+    self.c1_c2 = False  # Phase C2: the camera is in standby and OP holds (C1_FULLSTOP_HOLD, or C3)
+    self.c1_c3_armed = False  # C3: the camera shown the ECM's ACC state off (C1_OP_C3_FLAG)
+    self.c1_tko_armed = False  # takeover armed (C1_OP_TAKEOVER_FLAG)
+    self.c1_fs_hold_armed = False  # AEB-on hold armed (C1_OP_FULLSTOP_HOLD_FLAG): standstill hold, camera stays active on the approach
+    self.c1_tko_scoped = False  # eucd_p3: the camera in standby only for the low-speed stop (AEB on above C1_SCOPED_ENTER_SPEED)
+    self.c1_lt_max_bstat = 0  # v40aeb0 latch test: max 0x1B0 BrakeStatus seen during a full-stop/takeover hold attempt
+    self.c1_lt_latched = False  # v40aeb0 latch test: did BrakeHold latch during this attempt
+    self.c1_tpl_160 = None  # the camera's last clean ACTIVE 0x160/0x280 (replayed in the standby hold so the brake module
+    self.c1_tpl_280 = None  # latches, as it does for a real active stop; built from the standby frame it would not)
+    self.c1_resync_frame = None  # eucd_p3: the frame a scoped stop drove off, within which OP re-engages the camera
+    self.c1_resync_set = 0  # the Set burst to the camera, frames left
+    self.c1_c2_end = None  # the frame the reported hold ends after the stage machine let go
+    self.c1_c2_failed = False  # stage 5 came after the camera's standby: nothing more to send
+    self.c1_ob_stop = False  # this frame OP may brake for a stop
+    self.c1_ob_check_frame = None
+    self.c1_ob_active = False  # OP's planner brakes, or ramps back out of it
+    self.c1_ob_release = False  # overshoot: flags dropped until the car is back near the target
+    self.c1_ob_pressure = False  # this OP braking has built brake pressure (0x1B0)
+    self.c1_ob_deep = False  # this OP braking may go to C1_OP_BRAKE_DEEP_MIN
+    self.c1_cam_alert_frame = None  # the camera's last collision warning (City Safety)
+    self.c1_ease_in = False  # engine braking ahead of OP's braking behind a lead (C1_EASE_IN_FROM)
+    self.c1_ease_in_frame = 0
+    self.c1_lead_ease = False  # the lead ease-in's own state (c1_ease_in is it or the traffic light one)
+    self.c1_signal_ease = False  # engine braking ahead of a mapped traffic light (C1_SIGNAL_EASE_M)
+    self.c1_signal_ease_frame = 0
+    self.c1_ease_in_clear = 0
+    self.c1_want = 0.  # what OP's braking follows: the controller's accel, wind-up limited (C1_PLAN_WINDUP_MARGIN)
+    self.c1_ob_lead_frame = None  # the last frame OP's lead braking had its lead (C1_OP_LEAD_HOLD_FRAMES)
+    self.c1_cam_hydraulic_frame = None  # the camera's last hydraulic braking frame (C1_CAM_RELEASE_GUARD_FRAMES)
 
   def update(self, CC, CS, now_nanos):
     can_sends = []
@@ -61,9 +132,618 @@ class CarController(CarControllerBase):
       self.apply_angle_last = apply_angle
 
     if CC.cruiseControl.cancel and self.frame % 10 == 0:
-      can_sends.append(create_c1_cancel(self.packer))
+      self._c1_cancel(CS, can_sends)
+
+    self._c1_resume_buttons(CC, CS, can_sends)
+    if self.CP.openpilotLongitudinalControl:
+      can_sends.extend(self._c1_longitudinal(CC, CS))
+      self._c1_resync(CC, CS, can_sends)  # re-engage the camera above 33 km/h after a scoped stop (eucd_p3)
 
     new_actuators = actuators.as_builder()
     new_actuators.steeringAngleDeg = self.apply_angle_last
+    if CC.longActive:
+      new_actuators.accel = self.c1_accel
     self.frame += 1
     return new_actuators, can_sends
+
+  def _c1_cancel(self, CS, can_sends):
+    """Cancel like a real press: the stock frame's bytes on the car side, and the car's frames relayed pressed to the
+    camera (volvo_c1.h holds back their forwarding meanwhile), as for Resume."""
+    stock = getattr(CS, "c1_buttons_stock", None)
+    # an all-zero stock frame means the car's CCButtons haven't been seen yet: the plain Cancel only
+    stock = stock if stock is not None and any(v for k, v in stock.items() if k.startswith("byte")) else None
+    can_sends.append(create_c1_cancel(self.packer, stock))
+    if stock is not None:
+      for frame in getattr(CS, "c1_button_frames", []):
+        can_sends.append(create_c1_cancel(self.packer, frame, bus=2))
+
+  def _c1_resume_buttons(self, CC, CS, can_sends):
+    """Stop and go: one Resume burst per hold when controlsd asks for it (flag on, lead gone, stock ACC still holding).
+
+    volvo_c1.h lets Resume through only at a held standstill with ACC active and caps the frames per hold."""
+    at_hold = (CS.out.cruiseState.enabled and CS.out.standstill and CS.c1_brake_hold and
+               not CS.out.gasPressed and not CS.out.brakePressed)
+    if not at_hold:
+      # A burst in progress stops when the hold ends. The next burst is allowed only once the rearm time has passed,
+      # so a brief hold flicker right after a burst cannot start a second one.
+      self.c1_resume_frames = 0
+      if (self.c1_resume_last_frame is None or
+          self.frame - self.c1_resume_last_frame >= CarControllerParams.C1_RESUME_REARM_FRAMES):
+        self.c1_resume_done = False
+      return
+
+    if CC.cruiseControl.resume and not self.c1_resume_done:
+      self.c1_resume_frames = CarControllerParams.C1_RESUME_HOLD_FRAMES
+      self.c1_resume_done = True
+      self.c1_resume_last_frame = self.frame
+
+    if self.c1_resume_frames > 0 and CS.c1_buttons_stock is not None:
+      # The stock-shaped frame only: the plain one (bytes 0-6 zero) did nothing on routes 00000022/24. The car side
+      # gets it first, then every car frame since the last update goes to the camera with the Resume bit set, so the
+      # camera sees the press too (route 00000024: it saw only the car's unpressed frames and dropped ACC).
+      can_sends.append(create_c1_resume(self.packer, CS.c1_buttons_stock))
+      for frame in CS.c1_button_frames:
+        can_sends.append(create_c1_resume(self.packer, frame, bus=2))
+      self.c1_resume_frames -= 1
+
+  def _c1_brake_test(self, CC, CS, cam_brakes) -> bool:
+    """Button-triggered brake test (see C1_BRAKE_TEST_FLAG): True while OP sends its fixed brake request."""
+    CCP = CarControllerParams
+    if not self.c1_bt_capable:
+      return False
+    if self.c1_bt_check_frame is None or self.frame - self.c1_bt_check_frame >= CCP.C1_BRAKE_TEST_FLAG_CHECK_FRAMES:
+      self.c1_bt_armed, self.c1_bt_depth = self._c1_brake_test_flag()
+      self.c1_bt_check_frame = self.frame
+    lka = bool(getattr(CS, "c1_lka_on", False))
+    flipped = self.c1_bt_lka is not None and lka != self.c1_bt_lka
+    self.c1_bt_lka = lka
+    clear = (CC.longActive and not CS.out.gasPressed and not CS.out.brakePressed and not cam_brakes and
+             not CC.hudControl.leadVisible and self.c1_bt_armed)
+    if self.c1_bt_active:
+      elapsed = (self.frame - self.c1_bt_start) * DT_CTRL
+      reason = ("speed drop" if CS.out.vEgo <= self.c1_bt_v0 - self.c1_bt_drop else
+                "low speed" if CS.out.vEgo < CCP.C1_BRAKE_TEST_END_SPEED else
+                "time" if elapsed >= self.c1_bt_max_s else None if clear else "aborted")
+      if reason is not None:
+        self.c1_bt_active = False
+        carlog.warning(f"volvo_c1_brake_test end {reason} after {elapsed:.2f}s, {self.c1_bt_v0 * 3.6:.1f} -> {CS.out.vEgo * 3.6:.1f} km/h")
+    elif flipped and clear and CS.out.vEgo >= CCP.C1_BRAKE_TEST_MIN_SPEED:
+      self.c1_bt_active, self.c1_bt_start, self.c1_bt_v0 = True, self.frame, CS.out.vEgo
+      self.c1_bt_accel, self.c1_bt_drop, self.c1_bt_max_s = self.c1_bt_depth
+      self.c1_bt_release = False
+      self.c1_bt_pressure_logged = False
+      carlog.warning(f"volvo_c1_brake_test start at {CS.out.vEgo * 3.6:.1f} km/h, {self.c1_bt_accel:+.1f} m/s^2")
+    return self.c1_bt_active
+
+  @staticmethod
+  def _c1_brake_test_flag():
+    """(armed, (accel, speed drop)) from the flag file: its text is the depth, empty is the original -1.0 test."""
+    CCP = CarControllerParams
+    try:
+      with open(CCP.C1_BRAKE_TEST_FLAG) as f:
+        text = f.read().strip()
+    except OSError:
+      return False, CCP.C1_BRAKE_TEST_DEPTHS["1.0"]
+    depth = CCP.C1_BRAKE_TEST_DEPTHS.get(text or "1.0")
+    return depth is not None, depth or CCP.C1_BRAKE_TEST_DEPTHS["1.0"]
+
+  @staticmethod
+  def _c1_brake_request(target, a_ego) -> float:
+    """The brake table's request for target, eased off (by up to 0.5 per m/s^2 of target) while the car brakes harder."""
+    CCP = CarControllerParams
+    ease_max = max(CCP.C1_BRAKE_TEST_EASE, CCP.C1_BRAKE_EASE_PER_MPS2 * abs(target))
+    ease = float(np.clip(CCP.C1_BRAKE_TEST_EASE_GAIN * (target - a_ego), 0., ease_max))
+    return float(np.interp(target, CCP.C1_BRAKE_ACCEL_BP, CCP.C1_BRAKE_REQUEST_V)) + ease
+
+  @staticmethod
+  def _c1_brake_release(target, a_ego, released, overshoot=None) -> bool:
+    """Overshoot limiter: the flags drop while the car brakes much harder than target, and come back near it."""
+    CCP = CarControllerParams
+    if overshoot is None:
+      overshoot = max(CCP.C1_BRAKE_TEST_OVERSHOOT, CCP.C1_BRAKE_OVERSHOOT_PER_MPS2 * abs(target))
+    if a_ego < target - overshoot:
+      return True
+    if a_ego > target - max(CCP.C1_BRAKE_TEST_REAPPLY, CCP.C1_BRAKE_REAPPLY_PER_MPS2 * abs(target)):
+      return False
+    return released
+
+  def _c1_brake_ramp(self) -> float:
+    CCP = CarControllerParams
+    if self.c1_accel > CCP.C1_BRAKE_TEST_FAST_UNTIL:
+      return CCP.C1_BRAKE_TEST_FAST_RAMP
+    return CCP.C1_BRAKE_TEST_RAMP if self.c1_accel > CCP.C1_BRAKE_SLOW_FROM else CCP.C1_BRAKE_SLOW_RAMP
+
+  def _c1_op_brake_allowed(self, CC, CS, cam_brakes) -> bool:
+    """Step 2b: may OP's planner brake now (see C1_OP_BRAKE_FLAG)?"""
+    CCP = CarControllerParams
+    if not self.c1_bt_capable:
+      return False
+    if self.c1_ob_check_frame is None or self.frame - self.c1_ob_check_frame >= CCP.C1_BRAKE_TEST_FLAG_CHECK_FRAMES:
+      self.c1_ob_armed = os.path.exists(CCP.C1_OP_BRAKE_FLAG)
+      self.c1_osb_armed = os.path.exists(CCP.C1_OP_STOP_BRAKE_FLAG)
+      self.c1_deepen_armed = os.path.exists(CCP.C1_OP_DEEPEN_FLAG)
+      self.c1_fs_armed = os.path.exists(CCP.C1_OP_FULLSTOP_FLAG)
+      self.c1_c3_armed = os.path.exists(CCP.C1_OP_C3_FLAG)
+      self.c1_tko_armed = os.path.exists(CCP.C1_OP_TAKEOVER_FLAG)
+      self.c1_fs_hold_armed = os.path.exists(CCP.C1_OP_FULLSTOP_HOLD_FLAG)
+      self.c1_ob_check_frame = self.frame
+    self.c1_ob_stop = False
+    if not (CC.longActive and not CS.out.gasPressed and not CS.out.brakePressed and not cam_brakes):
+      return False
+    # starts at the minimum speed; once braking it carries on down to the handoff
+    keep_on = self.c1_ob_active and (CS.out.vEgo >= CCP.C1_LONG_HANDOFF_MIN_SPEED or self.c1_fs_stage >= 1)
+    lead = (self.c1_ob_armed and CC.hudControl.leadVisible and CC.hudControl.leadBraking and
+            (CS.out.vEgo >= CCP.C1_OP_BRAKE_MIN_SPEED or keep_on))
+    if lead:
+      self.c1_ob_lead_frame = self.frame
+    elif (self.c1_ob_armed and keep_on and self.c1_ob_lead_frame is not None and
+          self.frame - self.c1_ob_lead_frame <= CCP.C1_OP_LEAD_HOLD_FRAMES and self.c1_want < CCP.C1_OP_BRAKE_EXIT):
+      lead = True  # the lead dropped out a moment ago and the plan still brakes: carry on
+    stop = (self.c1_osb_armed and CC.hudControl.stopBraking and
+            (CS.out.vEgo >= CCP.C1_OP_STOP_BRAKE_MIN_SPEED or keep_on))
+    self.c1_ob_stop = bool(stop)
+    return bool(lead or stop)
+
+  def _c1_deepen(self, CC, CS, cam_braking: bool) -> None:
+    """Stage B (C1_OP_DEEPEN_FLAG): while the camera brakes hydraulically, the request OP would send for its own braking
+    (lead, stop or stopped lead, as OP braking), when deeper than the camera's; it moves down from the camera's at
+    C1_DEEPEN_RAMP. None when OP doesn't deepen."""
+    CCP = CarControllerParams
+    target = None
+    allowed = cam_braking and self._c1_op_brake_allowed(CC, CS, False)  # also refreshes the flag files
+    if allowed and self.c1_deepen_armed:
+      want = self.c1_want
+      stop_decel = float(getattr(CC.hudControl, 'stopDecel', 0.))
+      lead_decel = float(getattr(CC.hudControl, 'stoppedLeadDecel', 0.))
+      if self.c1_ob_stop:
+        want = min(want, -max(stop_decel, CCP.C1_OP_STOP_BRAKE_FLOOR))
+      elif lead_decel > 0. and self.c1_want < CCP.C1_STOPPED_LEAD_PLAN:
+        want = min(want, -lead_decel)
+      deep = (self.c1_want < CCP.C1_OP_BRAKE_DEEP_MIN or stop_decel > CCP.C1_OP_STOP_DEEP_FROM or
+              lead_decel > CCP.C1_OP_STOP_DEEP_FROM)
+      floor = CCP.C1_OP_BRAKE_DEEP_MIN if deep else CCP.C1_OP_BRAKE_ACCEL_MIN
+      if want < CCP.C1_OP_BRAKE_ENTER:
+        target = self._c1_brake_request(max(want, floor), CS.out.aEgo)
+    if target is None or target >= self.c1_cam_accel:
+      if self.c1_deepen_req is not None:
+        carlog.warning(f"volvo_c1_deepen end at {CS.out.vEgo * 3.6:.1f} km/h, camera {self.c1_cam_accel:+.2f}")
+      self.c1_deepen_req = None
+      return
+    if self.c1_deepen_req is None:
+      carlog.warning(f"volvo_c1_deepen start at {CS.out.vEgo * 3.6:.1f} km/h, camera {self.c1_cam_accel:+.2f}, OP {target:+.2f}")
+      self.c1_deepen_req = self.c1_cam_accel
+    self.c1_deepen_req = min(max(target, self.c1_deepen_req - CCP.C1_DEEPEN_RAMP * DT_CTRL), self.c1_cam_accel)
+
+  def _c1_hold_mode(self) -> bool:
+    return CarControllerParams.C1_FULLSTOP_HOLD or self.c1_fs_hold_armed or self.c1_c3_armed or self.c1_tko_armed
+
+  def _c1_fs_go(self, stage: int, CS, why: str) -> None:
+    carlog.warning(f"volvo_c1_fullstop {self.c1_fs_stage}->{stage} ({why}) at {CS.out.vEgo * 3.6:.1f} km/h")
+    if stage in (0, 5) and self.c1_fs_stage >= 2:
+      # v40aeb0 latch test: did this hold attempt drive the BCM through BrakeStatus 5 (ACC braking) and latch BrakeHold?
+      carlog.warning(f"volvo_c1_latchtest max_BrakeStatus={self.c1_lt_max_bstat} latched={self.c1_lt_latched} "
+                     f"camera_standby(c2)={self.c1_c2} takeover={self.c1_tko_armed}")
+      self.c1_lt_max_bstat, self.c1_lt_latched = 0, False
+    self.c1_fs_stage, self.c1_fs_frame = stage, self.frame
+    if (stage == 3 and self._c1_hold_mode()) or (stage == 2 and self.c1_c3_armed):
+      CS.c1_c2_hold = True  # from here on ACC counts as active (the camera drops to standby: C2/C3)
+    if stage in (0, 5) and self.c1_c2_end is None and getattr(CS, "c1_c2_hold", False):
+      if self.c1_c2:
+        # the hold ends: engaged a little longer when it fails, so the BRAKE alert shows (not on the gas: the driver goes)
+        self.c1_c2_end = self.frame + (CarControllerParams.C1_C2_END_FRAMES if stage == 5 else 0)
+      else:
+        CS.c1_c2_hold = False  # the camera never went to standby: it is still the camera's ACC
+    if stage == 5:
+      # before the camera's standby: keep the brakes on and hand over (Cancel and the alert, as the stop handoff); after
+      # it OP just lets go (the camera is already off) and the alert shows
+      self.c1_c2_failed = self.c1_c2
+      self.c1_handoff = not self.c1_c2
+    if stage in (0, 5):
+      self.c1_c2 = False
+
+  def _c1_fullstop(self, CC, CS, cam_hydraulic: bool) -> None:
+    """Phase C stage machine (see C1_OP_FULLSTOP_FLAG). Never drives off: it ends on the gas, the brake pedal or ACC off."""
+    CCP = CarControllerParams
+    s = self.c1_fs_stage
+    v = CS.out.vEgo
+    stopped = CS.out.standstill or v < 0.1
+    hold = bool(getattr(CS, "c1_brake_hold", False))
+    if s in (1, 2, 3, 4):  # v40aeb0 latch test: track the BCM's BrakeStatus and whether the hold latched across the attempt
+      self.c1_lt_max_bstat = max(self.c1_lt_max_bstat, int(getattr(CS, "c1_brake_status", 0)))
+      self.c1_lt_latched = self.c1_lt_latched or hold
+    if self.c1_c2_end is not None and self.frame >= self.c1_c2_end:
+      CS.c1_c2_hold, self.c1_c2_end = False, None
+    if not CC.longActive or CS.out.gasPressed or CS.out.brakePressed or not self.c1_fs_armed:
+      if s:
+        self._c1_fs_go(0, CS, "gas" if CS.out.gasPressed else "brake" if CS.out.brakePressed else "released")
+      return
+    if s == 0:
+      if self.c1_osb_armed and self.c1_ob_active and self.c1_ob_stop and not CC.hudControl.leadVisible and not cam_hydraulic:
+        self._c1_fs_go(1, CS, "approach")
+      return
+    if s in (2, 3, 4) and not self.c1_c2 and self._c1_hold_mode() and not getattr(CS, "c1_cam_acc_active", True):
+      self.c1_c2 = True
+      carlog.warning(f"volvo_c1_c2 the camera is in standby at {v * 3.6:.1f} km/h, stage {s}: OP holds")
+    if s in (1, 2):
+      if self.c1_c2 and not CC.hudControl.leadVisible:
+        if stopped:
+          self._c1_fs_go(3, CS, "standstill")
+        return
+      if cam_hydraulic or CC.hudControl.leadVisible or not self.c1_ob_active:
+        self._c1_fs_go(0, CS, "the camera brakes" if cam_hydraulic else "lead" if CC.hudControl.leadVisible else "stop gone")
+      elif s == 1 and v < CCP.C1_FULLSTOP_BIT_SPEED:
+        self._c1_fs_go(2, CS, "stopping")
+      elif s == 2 and stopped:
+        hold = self._c1_hold_mode()
+        self._c1_fs_go(3 if hold else 5, CS, "standstill" if hold else "standstill: hand over")
+      return
+    if s in (3, 4):
+      since = self.frame - self.c1_fs_frame
+      if v > CCP.C1_FULLSTOP_CREEP:
+        self._c1_fs_go(5, CS, "creeping")
+      elif s == 3 and hold and since >= CCP.C1_FULLSTOP_FLAG_A_FRAMES:
+        self._c1_fs_go(4, CS, "holding")
+      elif s == 3 and since >= CCP.C1_FULLSTOP_FLAG_A_FRAMES + CCP.C1_FULLSTOP_HOLD_WAIT_FRAMES:
+        self._c1_fs_go(5, CS, "no hold")
+      elif s == 4 and not hold:
+        self._c1_fs_go(5, CS, "hold lost")
+      elif s == 4 and since >= CCP.C1_C2_MAX_FRAMES:
+        self._c1_fs_go(5, CS, "held a minute")
+
+  def _c1_longitudinal(self, CC, CS):
+    """V40 OP long: drive and coast, stock ACC engaged and keeping all braking (see C1_LONG_ACCEL_MIN).
+
+    One frame for each camera 0x160/0x280 frame, so the camera's cadence and masked copies carry through; volvo_c1.h
+    only takes the camera's recent frames with the request, the hydraulic brake flags or the mode and traction replaced.
+    OP never sends brake mode or the hydraulic flags. While the camera brakes (brake flags), asks
+    for more decel than OP may, or the car is at a standstill (the camera's hold), its frames go out unchanged. The
+    camera's brake mode without the flags is engine braking only: OP keeps the request then, and the
+    camera's 0x280 (brake mode, no traction) goes out unchanged, since volvo_c1.h passes only that while the camera is in
+    brake mode. A stop OP would have to finish while the camera asks to drive is handed to the driver by cancelling
+    stock ACC (C1_LONG_HANDOFF_SPEED); until ACC is off OP's frames keep going out, also at a standstill."""
+    CCP = CarControllerParams
+    request_frames, mode_frames = CS.c1_stock_acc_request_frames, CS.c1_stock_acc_mode_frames
+    cam_active = getattr(CS, "c1_cam_acc_active", False)
+    # Capture the camera's last clean ACTIVE templates (not braking) while it is engaged, for the takeover hold replay:
+    # the brake module latches the hold for real active frames (routes 00000035, 41/42) but not for ones synthesized from
+    # the standby frame (routes 45-47 crept). Replaying captured active frames is leomonde's V60 method.
+    if cam_active and request_frames and not any(f["ACC_BrakeRequest"] or f["ACC_BrakeRequest_B"] for f in request_frames):
+      self.c1_tpl_160 = request_frames[-1]
+      if mode_frames:
+        self.c1_tpl_280 = mode_frames[-1]
+    if self.c1_tko_armed and CC.longActive and not cam_active and self.c1_tpl_160 is not None:
+      request_frames = [self.c1_tpl_160]  # replay the captured active templates instead of the standby frames
+      mode_frames = [self.c1_tpl_280] if self.c1_tpl_280 is not None else mode_frames
+    plan = getattr(CC.hudControl, 'planAccel', None)
+    self.c1_want = CC.actuators.accel if plan is None else max(CC.actuators.accel, float(plan) - CCP.C1_PLAN_WINDUP_MARGIN)
+    # City Safety: from the camera's collision warning its own frames reach the car untouched (volvo_c1.h refuses OP's
+    # 0x160/0x280 and relays meanwhile), so OP sends none and picks up from the camera's request afterwards
+    if any(int(f["FCWSomething"]) >> 1 for f in getattr(CS, "c1_fsm0_frames", [])):
+      if self.c1_cam_alert_frame is None:
+        carlog.warning(f"volvo_c1_cam_alert at {CS.out.vEgo * 3.6:.1f} km/h: the camera's frames go out untouched")
+      self.c1_cam_alert_frame = self.frame
+    if self.c1_cam_alert_frame is not None:
+      if self.frame - self.c1_cam_alert_frame <= CCP.C1_CAM_ALERT_FRAMES:
+        self.c1_ob_active = self.c1_long_was_active = self.c1_handoff = False
+        if self.c1_fs_stage:
+          self._c1_fs_go(0, CS, "the camera's collision warning")
+          CS.c1_c2_hold, self.c1_c2_end = False, None
+        return []
+      self.c1_cam_alert_frame = None
+    if request_frames:
+      self.c1_cam_accel = float(request_frames[-1]["ACC_AccelRequest"])
+    # route 00000026 at 506.6 s: at the engage the camera sent ACC_Mode 3 for 0.3 s, which isn't a LongMode and crashed
+    # card. An unknown mode keeps the last known one, and the camera's own frames go out unchanged meanwhile.
+    cam_mode_known = True
+    if mode_frames:
+      raw_mode = int(mode_frames[-1]["ACC_Mode"])
+      cam_mode_known = raw_mode in LongMode._value2member_map_
+      if cam_mode_known:
+        self.c1_cam_mode = LongMode(raw_mode)
+    cam_hydraulic = any(f["ACC_BrakeRequest"] or f["ACC_BrakeRequest_B"] for f in request_frames)
+    cam_brakes = cam_hydraulic or self.c1_cam_accel < CCP.C1_LONG_ACCEL_MIN
+    if cam_hydraulic:
+      self.c1_cam_hydraulic_frame = self.frame
+    cam_releasing = (self.c1_cam_hydraulic_frame is not None and
+                     self.frame - self.c1_cam_hydraulic_frame <= CCP.C1_CAM_RELEASE_GUARD_FRAMES)
+    if (cam_brakes and not cam_hydraulic and not cam_releasing and not self.c1_bt_active and
+        self._c1_op_brake_allowed(CC, CS, False)):
+      # the camera engine-brakes (or eases out of its braking): OP takes over if it wants clearly more (C1_OP_TAKEOVER_MARGIN)
+      want = self.c1_want
+      if self.c1_ob_stop and getattr(CC.hudControl, 'stopDecel', 0.) > 0.:
+        want = min(want, -max(float(CC.hudControl.stopDecel), CCP.C1_OP_STOP_BRAKE_FLOOR))
+      if want < min(self.c1_cam_accel - CCP.C1_OP_TAKEOVER_MARGIN, CCP.C1_OP_BRAKE_ENTER):
+        if not self.c1_ob_active:
+          carlog.warning(f"volvo_c1_op_brake takes over from the camera at {CS.out.vEgo * 3.6:.1f} km/h, " +
+                         f"camera {self.c1_cam_accel:+.2f}, OP {want:+.2f}")
+        cam_brakes = False
+
+    # Stop handoff (see C1_LONG_HANDOFF_SPEED): latched until ACC is off, once OP's stop wish has lasted
+    # C1_LONG_HANDOFF_PERSIST_FRAMES and the camera hasn't braked for C1_LONG_HANDOFF_CAM_GRACE_FRAMES
+    if cam_brakes:
+      self.c1_cam_brake_frame = self.frame
+    cam_grace = self.c1_cam_brake_frame is not None and self.frame - self.c1_cam_brake_frame < CCP.C1_LONG_HANDOFF_CAM_GRACE_FRAMES
+    wish = (CC.enabled and CC.longActive and not CS.out.standstill and
+            CCP.C1_LONG_HANDOFF_MIN_SPEED <= CS.out.vEgo < CCP.C1_LONG_HANDOFF_SPEED and
+            (self.c1_want < CCP.C1_LONG_HANDOFF_ACCEL or (self.c1_ob_active and self.c1_ob_stop)) and
+            self.c1_fs_stage == 0 and
+            not cam_brakes and not cam_grace and self.c1_cam_accel > 0.)
+    self.c1_handoff_wish_frames = self.c1_handoff_wish_frames + 1 if wish else 0
+    if not CC.enabled:
+      self.c1_handoff = self.c1_handoff_gave_up = False
+    elif self.c1_handoff_wish_frames >= CCP.C1_LONG_HANDOFF_PERSIST_FRAMES and not self.c1_handoff_gave_up:
+      if not self.c1_handoff:
+        carlog.warning(f"volvo_c1_handoff at {CS.out.vEgo * 3.6:.1f} km/h, OP {CC.actuators.accel:+.2f}, camera {self.c1_cam_accel:+.2f}")
+      self.c1_handoff = True
+    if self.c1_handoff and self.c1_handoff_frame is not None and self.frame - self.c1_handoff_frame >= CCP.C1_LONG_HANDOFF_MAX_FRAMES:
+      carlog.warning("volvo_c1_handoff gave up: stock ACC still on after the cancels")
+      self.c1_handoff, self.c1_handoff_gave_up = False, True
+    cam_owns = cam_brakes or not cam_mode_known or (CS.out.standstill and not self.c1_handoff)
+    tko_standby = self.c1_tko_scoped and CC.longActive and not getattr(CS, "c1_cam_acc_active", True)
+    if tko_standby:
+      cam_owns = False  # takeover: the camera is standby, its frames aren't commands; OP owns the drive
+    self._c1_deepen(CC, CS, cam_hydraulic and cam_owns and cam_mode_known and not CS.out.standstill)
+    self._c1_fullstop(CC, CS, cam_hydraulic and not tko_standby)  # the standby camera isn't really braking
+    if self.c1_fs_stage >= 2:
+      cam_owns = False  # OP's stop and hold (also at the standstill, which otherwise is the camera's)
+    brake_test = self._c1_brake_test(CC, CS, cam_brakes)
+    op_brake_ok = not brake_test and self._c1_op_brake_allowed(CC, CS, cam_brakes)
+    # what OP wants: the planner's accel, and for a stop at least the steady decel that stops at the line
+    op_want = self.c1_want
+    stop_decel = float(getattr(CC.hudControl, 'stopDecel', 0.))
+    # for a stop at least C1_OP_STOP_BRAKE_FLOOR until its signal ends, also once the model loses the line close to it
+    # (route 00000033 at 115.8 s: stopDecel gone at 11 km/h, the planner at -0.5, OP let go and the car coasted)
+    fs_planner = self.c1_fs_stage >= 1 and self.c1_ob_stop and CS.out.vEgo < CCP.C1_FULLSTOP_PLAN_SPEED
+    if op_brake_ok and fs_planner:
+      op_want = min(op_want, CCP.C1_FULLSTOP_MIN_WANT)  # the model's stop point (C1_FULLSTOP_PLAN_SPEED)
+    elif op_brake_ok and self.c1_ob_stop:
+      op_want = min(op_want, -max(stop_decel, CCP.C1_OP_STOP_BRAKE_FLOOR))
+    # a stopped lead: at least the steady decel to the FSM's approach speed, while the plan agrees
+    lead_decel = float(getattr(CC.hudControl, 'stoppedLeadDecel', 0.))
+    stopped_lead = op_brake_ok and not self.c1_ob_stop and lead_decel > 0. and self.c1_want < CCP.C1_STOPPED_LEAD_PLAN
+    if stopped_lead:
+      op_want = min(op_want, -lead_decel)
+    if op_brake_ok and op_want < CCP.C1_OP_BRAKE_ENTER and not self.c1_ob_active:
+      self.c1_ob_active, self.c1_ob_release, self.c1_ob_pressure, self.c1_ob_deep = True, False, False, False
+      reason = "stop" if CC.hudControl.stopBraking and not CC.hudControl.leadBraking else "lead"
+      carlog.warning(f"volvo_c1_op_brake start at {CS.out.vEgo * 3.6:.1f} km/h, planner {self.c1_want:+.2f}, {reason}")
+    if brake_test or not CC.longActive:
+      self.c1_ob_active = False
+
+    # easing in ahead of OP's braking behind a lead: allowed as OP braking is, but not braking yet
+    ahead = float(getattr(CC.hudControl, 'planAccelAhead', 0.))
+    lead_ok = op_brake_ok and not self.c1_ob_stop and not cam_brakes
+    allowed = lead_ok and not self.c1_ob_active
+    if not self.c1_lead_ease:
+      ease_in = allowed and ahead < CCP.C1_EASE_IN_FROM and self.c1_want < 0.1
+      if ease_in:
+        self.c1_ease_in_frame = self.frame
+        self.c1_ease_in_clear = 0
+        carlog.warning(f"volvo_c1_ease_in at {CS.out.vEgo * 3.6:.1f} km/h, plan {self.c1_want:+.2f}, ahead {ahead:+.2f}")
+    else:
+      self.c1_ease_in_clear = self.c1_ease_in_clear + 1 if ahead > CCP.C1_EASE_IN_EXIT else 0
+      held = self.frame - self.c1_ease_in_frame < CCP.C1_EASE_IN_MIN_FRAMES
+      ease_in = allowed and (held or self.c1_ease_in_clear < CCP.C1_EASE_IN_CLEAR_FRAMES)
+    self.c1_lead_ease = ease_in
+    self.c1_ease_in = ease_in
+    # easing in ahead of a mapped traffic light (C1_SIGNAL_EASE_M)
+    signal_m = float(getattr(CC.hudControl, 'signalAhead', 0.))
+    signal_ok = (self.c1_osb_armed and CC.longActive and not CS.out.gasPressed and not CS.out.brakePressed and
+                 not cam_brakes and not brake_test and not self.c1_ob_active and not CC.hudControl.leadVisible and
+                 CS.out.vEgo >= CCP.C1_OP_STOP_BRAKE_MIN_SPEED and 0. < signal_m <= CCP.C1_SIGNAL_EASE_M)
+    if not self.c1_signal_ease:
+      signal_ease = signal_ok and ahead < CCP.C1_SIGNAL_EASE_FROM and self.c1_want < 0.1
+      if signal_ease:
+        self.c1_signal_ease_frame = self.frame
+        carlog.warning(f"volvo_c1_signal_ease_in at {CS.out.vEgo * 3.6:.1f} km/h, light {signal_m:.0f} m, ahead {ahead:+.2f}")
+    else:
+      held = self.frame - self.c1_signal_ease_frame < CCP.C1_EASE_IN_MIN_FRAMES
+      signal_ease = signal_ok and (held or ahead < CCP.C1_SIGNAL_EASE_EXIT)
+    self.c1_signal_ease = signal_ease
+    self.c1_ease_in = self.c1_ease_in or signal_ease
+
+    if not CC.longActive:
+      self.c1_long_was_active = False
+      if not CC.enabled:
+        return []  # the panda forwards the camera's frames itself
+      # Engaged without long (an override): the panda may already block the camera's frames, so they go out unchanged.
+      # It only takes them while it blocks, so the car never gets both.
+      cam_owns = True
+    else:
+      if cam_owns or not self.c1_long_was_active:
+        # hand back from (or start at) the camera's request, so OP's ramps from where the car is. The camera's brake
+        # mode carries on as OP's only with its hydraulic flags; without them it was engine braking, so OP coasts.
+        self.c1_accel = self.c1_cam_accel
+        self.c1_long_mode = LongMode.COAST if self.c1_cam_mode == LongMode.BRAKE and not cam_hydraulic else self.c1_cam_mode
+      self.c1_long_was_active = True
+
+    if not cam_owns and brake_test:
+      # request from the brake table for the target, eased off while the car brakes harder than the target, ramped in
+      # at C1_BRAKE_TEST_RAMP the way the camera does (out of braking it may rise at the normal jerk limit)
+      target = self.c1_bt_accel
+      request = self._c1_brake_request(target, CS.out.aEgo)
+      self.c1_accel = min(max(request, self.c1_accel - self._c1_brake_ramp() * DT_CTRL), self.c1_accel + CCP.C1_LONG_JERK_DOWN * DT_CTRL)
+      if not self.c1_bt_pressure_logged and getattr(CS, "c1_brake_pressure", 0) > CCP.C1_BRAKE_TEST_PRESSURE_SEEN:
+        self.c1_bt_pressure_logged = True
+        carlog.warning(f"volvo_c1_brake_test pressure after {(self.frame - self.c1_bt_start) * DT_CTRL:.2f}s, request {self.c1_accel:+.2f}")
+      # overshoot limiter: drop the flags while the car brakes much harder than asked
+      released = self._c1_brake_release(target, CS.out.aEgo, self.c1_bt_release)
+      if released and not self.c1_bt_release:
+        carlog.warning(f"volvo_c1_brake_test overshoot release at {CS.out.aEgo:+.2f} m/s^2")
+      self.c1_bt_release = released
+      self.c1_long_mode = LongMode.BRAKE if self.c1_accel < 0. else LongMode.COAST
+    elif not cam_owns and self.c1_ob_active:
+      # step 2b/2c: the planner's braking, never deeper than C1_OP_BRAKE_ACCEL_MIN actual; back to coasting once the need
+      # ends or a condition fails, ramping up at the normal jerk limit, then the normal path takes over
+      braking = op_brake_ok and (op_want < CCP.C1_OP_BRAKE_EXIT or fs_planner)
+      deep = (self.c1_want < CCP.C1_OP_BRAKE_DEEP_MIN or (self.c1_ob_stop and stop_decel > CCP.C1_OP_STOP_DEEP_FROM) or
+              (stopped_lead and lead_decel > CCP.C1_OP_STOP_DEEP_FROM))
+      if braking and deep and not self.c1_ob_deep:
+        self.c1_ob_deep = True
+        carlog.warning(f"volvo_c1_op_brake deep at {CS.out.vEgo * 3.6:.1f} km/h, planner {self.c1_want:+.2f}, " +
+                       f"stop decel {stop_decel:.2f}")
+      floor = CCP.C1_OP_BRAKE_DEEP_MIN if self.c1_ob_deep else CCP.C1_OP_BRAKE_ACCEL_MIN
+      target = max(op_want, floor) if braking else CCP.C1_LONG_ACCEL_MIN
+      self.c1_ob_pressure |= getattr(CS, "c1_brake_pressure", 0) > CCP.C1_BRAKE_TEST_PRESSURE_SEEN
+      onset = braking and not self.c1_ob_pressure
+      if braking:
+        # onset: the table's request, not eased while engine braking already slows the car as much, so brake mode and
+        # the brake module's 1.3-2.4 s build-up start at once (route 0000002e: eased, OP coasted 0.2-1.8 s first)
+        goal = (float(np.interp(target, CCP.C1_BRAKE_ACCEL_BP, CCP.C1_BRAKE_REQUEST_V)) if onset else
+                self._c1_brake_request(target, CS.out.aEgo))
+        released = self._c1_brake_release(target, CS.out.aEgo, self.c1_ob_release, CCP.C1_OP_BRAKE_OVERSHOOT)
+        if self.c1_fs_stage >= 1:
+          # a full stop never lets go: the brake module ignored the re-apply after a release (route 0000003f at 161.7 s
+          # and 240 s, 10-12 km/h: no pressure again, the car crawled at 8.5 km/h); the request eases instead
+          released = False
+        if released and not self.c1_ob_release:
+          carlog.warning(f"volvo_c1_op_brake overshoot release at {CS.out.aEgo:+.2f} m/s^2, target {target:+.2f}")
+        self.c1_ob_release = released
+      else:
+        goal = target
+        self.c1_ob_release = False
+      self.c1_accel = min(max(goal, self.c1_accel - self._c1_brake_ramp() * DT_CTRL), self.c1_accel + CCP.C1_LONG_JERK_UP * DT_CTRL)
+      self.c1_long_mode = c1_next_long_mode(self.c1_long_mode, self.c1_accel)
+      if onset and self.c1_accel < 0.:
+        self.c1_long_mode = LongMode.BRAKE  # brake mode from the first frame, as in the LKA brake tests
+      if not braking and self.c1_accel >= CCP.C1_LONG_ACCEL_MIN:
+        self.c1_ob_active = False
+        self.c1_long_mode = LongMode.COAST if self.c1_long_mode == LongMode.BRAKE else self.c1_long_mode
+        carlog.warning(f"volvo_c1_op_brake end at {CS.out.vEgo * 3.6:.1f} km/h")
+    elif not cam_owns:
+      accel = min(max(CC.actuators.accel, CCP.C1_LONG_ACCEL_MIN), CCP.C1_LONG_ACCEL_MAX)
+      if self.c1_ease_in:
+        accel = CCP.C1_LONG_ACCEL_MIN
+      if CCP.C1_LONG_CAMERA_CAP:
+        accel = min(accel, max(self.c1_cam_accel, CCP.C1_LONG_ACCEL_MIN))
+      # ramp from the last request, within OP's range: after the camera's braking that is OP's floor
+      last = min(max(self.c1_accel, CCP.C1_LONG_ACCEL_MIN), CCP.C1_LONG_ACCEL_MAX)
+      accel = min(max(accel, last - CCP.C1_LONG_JERK_DOWN * DT_CTRL), last + CCP.C1_LONG_JERK_UP * DT_CTRL)
+      self.c1_accel = accel
+      mode = c1_next_long_mode(self.c1_long_mode, accel)
+      self.c1_long_mode = LongMode.COAST if mode == LongMode.BRAKE else mode
+      if self.c1_ease_in and accel < 0.:
+        self.c1_long_mode = LongMode.BRAKE  # engine braking in brake mode, without the hydraulic flags
+
+    test_flags = brake_test and not self.c1_bt_release
+    op_flags = self.c1_ob_active and not self.c1_ob_release and not cam_releasing
+    self.c1_bt_flags = (test_flags or op_flags) and not cam_owns and self.c1_long_mode == LongMode.BRAKE and self.c1_accel < 0.
+    sends = []
+    if (self.c1_fs_stage == 5 and self.c1_c2_failed) or self.c1_c2_end is not None:
+      return []  # the hold ended after the camera's standby: the panda has dropped the controls
+    if self.c1_fs_stage >= 2 and CC.longActive:
+      # Phase C: the camera's own stop-and-hold sequence (C1_OP_FULLSTOP_FLAG), with the 0x1B0 relay as OP's braking
+      s, since = self.c1_fs_stage, self.frame - self.c1_fs_frame
+      if self.c1_c3_armed:
+        # C3: the camera sees the ECM's ACC state off from OP's stopping frames on
+        sends += [create_c1_ecm_acc_off(self.packer, "ACC", f) for f in getattr(CS, "c1_ecm_acc_frames", [])]
+        sends += [create_c1_ecm_acc_off(self.packer, "ECM7", f) for f in getattr(CS, "c1_ecm7_frames", [])]
+      elif (s == 3 and CCP.C1_FULLSTOP_HOLD and getattr(CS, "c1_cam_acc_active", False) and
+            since < CCP.C1_C2_CANCEL_FRAMES):
+        # C2: the car's own button frames pressed Cancel, to the camera only, so it goes to standby
+        sends += [create_c1_cancel(self.packer, f, bus=2) for f in getattr(CS, "c1_button_frames", [])]
+      accel = {2: CCP.C1_FULLSTOP_STOP_ACCEL, 5: CCP.C1_FULLSTOP_FALLBACK_ACCEL}.get(s, 0.)
+      flag_a = s in (2, 5) or (s == 3 and since < CCP.C1_FULLSTOP_FLAG_A_FRAMES)
+      self.c1_accel, self.c1_long_mode, self.c1_bt_flags = accel, LongMode.BRAKE, True
+      self.c1_bt_relay_until = self.frame + CCP.C1_BRAKE_TEST_RELAY_TAIL_FRAMES
+      sends += [create_c1_fullstop_request(self.packer, f, accel, flag_a, True) for f in request_frames]
+      sends += [create_c1_acc_mode(self.packer, f, accel, LongMode.BRAKE, 0.) for f in mode_frames]
+      request_frames = mode_frames = []
+      if self.c1_c2 or s in (3, 4):
+        # Assert ACC active from the standstill on, BEFORE the camera faults ~90 ms after the stop (route 00000051: the
+        # hold latched then released the instant the camera went 0x8e->0x8a). Sending it now blocks the camera's 0x30 at
+        # the panda so the brake module never sees ACC drop and keeps the latch. volvo_c1.h allows this at a validated
+        # full-stop standstill. The brake relay is only cut once the camera is actually in standby (c2).
+        sends += [create_c1_fsm0_hold(self.packer, f) for f in getattr(CS, "c1_fsm0_frames", [])]
+        if self.c1_c2:
+          self.c1_bt_relay_until = -1
+    for frame in request_frames:
+      if cam_owns:
+        cam_request = float(frame["ACC_AccelRequest"])
+        cam_flags = bool(frame["ACC_BrakeRequest"] or frame["ACC_BrakeRequest_B"])
+        if self.c1_deepen_req is not None and cam_flags and self.c1_deepen_req < cam_request:
+          cam_request = self.c1_deepen_req  # stage B: the camera's frame and flags, OP's deeper request
+        sends.append(create_c1_acc_request(self.packer, frame, cam_request))
+      else:
+        brake = self.c1_bt_flags
+        sends.append(create_c1_acc_request(self.packer, frame, self.c1_accel, brake))
+        if brake:
+          # relay the car's 0x1B0 to the camera from OP's first braking frame on, as volvo_c1.h allows
+          self.c1_bt_relay_until = self.frame + CCP.C1_BRAKE_TEST_RELAY_TAIL_FRAMES
+    for frame in mode_frames:
+      # the camera's engine-braking frames go out as they are, except while OP brakes hydraulically: then OP's brake frame
+      # with its target speed (volvo_c1.h allows it while the camera itself isn't braking hydraulically)
+      cam_frame = cam_owns or (int(frame["ACC_Mode"]) == LongMode.BRAKE and not self.c1_bt_flags)
+      # the speed the braking aims for: the test's end speed, never more than C1_BRAKE_TARGET_DROP below the current
+      # speed (the panda's floor); for the planner C1_BRAKE_TARGET_DROP below the current speed
+      target = CS.out.vEgo - CCP.C1_BRAKE_TARGET_DROP
+      if brake_test:
+        target = max(self.c1_bt_v0 - self.c1_bt_drop, target)
+      target_kph = target * 3.6 if self.c1_bt_flags else None
+      sends.append(create_c1_acc_mode(self.packer, frame) if cam_frame else
+                   create_c1_acc_mode(self.packer, frame, self.c1_accel, self.c1_long_mode, target_kph))
+    if self.frame <= self.c1_bt_relay_until:
+      for frame in getattr(CS, "c1_brake_msg_frames", []):
+        sends.append(create_c1_brake_relay(self.packer, frame))
+      for frame in getattr(CS, "c1_fsm0_frames", []):
+        sends.append(create_c1_fsm0_relay(self.packer, frame, self.c1_bt_flags))
+    if self.c1_handoff:
+      # every cycle while latched (at most C1_LONG_HANDOFF_MAX_FRAMES), so the camera's relay stays within its window
+      if self.c1_handoff_frame is None:
+        self.c1_handoff_frame = self.frame
+      self._c1_cancel(CS, sends)
+    if not self.c1_handoff:
+      self.c1_handoff_frame = None
+    # Scoped entry: only approaching a stop below C1_SCOPED_ENTER_SPEED (AEB stays on above), latched through the hold
+    # until the drive-off, so the camera is in standby only for the low-speed stop.
+    if self.c1_tko_armed and CC.longActive and self.c1_fs_stage >= 1 and CS.out.vEgo < CCP.C1_SCOPED_ENTER_SPEED:
+      self.c1_tko_scoped = True
+    elif (CS.out.gasPressed or not CC.longActive or CS.out.brakePressed or
+          (self.c1_fs_stage == 0 and CS.out.vEgo > CCP.C1_SCOPED_EXIT_SPEED)):
+      self.c1_tko_scoped = False
+    if self.c1_tko_scoped and self.c1_tko_armed and CC.enabled and CC.longActive:
+      sends = self._c1_takeover(CC, CS, sends)
+    else:
+      CS.c1_tko_hold = False
+    return sends
+
+  def _c1_resync(self, CC, CS, can_sends):
+    """eucd_p3: after a scoped stop drives off, re-engage the camera's ACC above C1_RESYNC_SPEED with a Set burst, so OP
+    long + lateral come back on their own. Armed when the scoped hold ends with the gas; gated to C1_RESYNC_MAX_FRAMES,
+    no brake since. Runs even while OP is disengaged (that's the point)."""
+    CCP = CarControllerParams
+    if self.c1_tko_scoped and CS.out.gasPressed and self.c1_tko_armed and self.c1_resync_frame is None:
+      self.c1_resync_frame = self.frame  # drove off from a scoped stop (gas): arm the resync window
+    if self.c1_resync_frame is not None and (CS.out.gasPressed or not CC.longActive):
+      self.c1_tko_scoped = False  # the scoped latch clears once we drive off (the longitudinal path may not run)
+    if self.c1_resync_frame is not None:
+      give_up = self.frame - self.c1_resync_frame > CCP.C1_RESYNC_MAX_FRAMES
+      if give_up or CS.out.brakePressed or getattr(CS, "c1_cam_acc_active", True) or not self.c1_tko_armed:
+        self.c1_resync_frame, self.c1_resync_set = None, 0  # the camera is back, the driver braked, or it timed out
+      elif CS.out.vEgo > CCP.C1_RESYNC_SPEED and self.c1_resync_set == 0 and not CS.out.gasPressed:
+        self.c1_resync_set = CCP.C1_RESYNC_SET_FRAMES  # above the resync speed, off the gas: start the Set burst
+    if self.c1_resync_set > 0 and getattr(CS, "c1_button_frames", None):
+      self.c1_resync_set -= 1
+      can_sends += [create_c1_set(self.packer, f, bus=2) for f in CS.c1_button_frames]
+
+  def _c1_takeover(self, CC, CS, sends):
+    """Takeover PoC (C1_OP_TAKEOVER_FLAG, AEB off): keep the camera in standby the whole drive so it never faults on a
+    stop it didn't command, while OP owns ACC. Keeps OP engaged (CarState keeps cruiseState.enabled), cancels the camera
+    continuously, tells the car ACC is active (0x30), and sets the active bit on OP's 0x160 so the car treats it as a
+    live ACC command. The full-stop + hold then reuse the C2 path, which no longer faults as the camera is already
+    standby. Disengage is the brake or gas (ACC is already 'off' to the camera)."""
+    CS.c1_tko_hold = True  # CarState keeps ACC active for openpilot through the camera's standby transition
+    cam_standby = not getattr(CS, "c1_cam_acc_active", True)
+    out = []
+    for addr, dat, bus in sends:
+      if cam_standby and addr == 0x160 and bus == 0:
+        dat = bytes([dat[0] | 0x20]) + dat[1:]  # the camera's active marker (byte 0 bit 5), once the camera is standby
+      out.append((addr, dat, bus))
+    # keep pushing the camera to standby: its copy of the car's buttons, pressed Cancel
+    out += [create_c1_cancel(self.packer, f, bus=2) for f in getattr(CS, "c1_button_frames", [])]
+    if cam_standby:
+      # with the camera standby OP supplies the car's ACC-active 0x30 (the panda validates it against the live frame, so
+      # it stays based on that, only ACCStatusActive set). The 0x160/0x280 command frames use the captured active
+      # templates instead (above), which is what makes the brake module latch the hold.
+      out += [create_c1_fsm0_hold(self.packer, f) for f in getattr(CS, "c1_fsm0_frames", [])]
+    return out
