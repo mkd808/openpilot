@@ -647,10 +647,14 @@ class CarController(CarControllerBase):
       sends += [create_c1_fullstop_request(self.packer, f, accel, flag_a, True) for f in request_frames]
       sends += [create_c1_acc_mode(self.packer, f, accel, LongMode.BRAKE, 0.) for f in mode_frames]
       request_frames = mode_frames = []
-      if self.c1_c2:
-        # the car keeps seeing ACC active; the camera, in standby, gets no relays (its 0x1B0 and 0x30 as they are)
+      if self.c1_c2 or s in (3, 4):
+        # Assert ACC active from the standstill on, BEFORE the camera faults ~90 ms after the stop (route 00000051: the
+        # hold latched then released the instant the camera went 0x8e->0x8a). Sending it now blocks the camera's 0x30 at
+        # the panda so the brake module never sees ACC drop and keeps the latch. volvo_c1.h allows this at a validated
+        # full-stop standstill. The brake relay is only cut once the camera is actually in standby (c2).
         sends += [create_c1_fsm0_hold(self.packer, f) for f in getattr(CS, "c1_fsm0_frames", [])]
-        self.c1_bt_relay_until = -1
+        if self.c1_c2:
+          self.c1_bt_relay_until = -1
     for frame in request_frames:
       if cam_owns:
         cam_request = float(frame["ACC_AccelRequest"])

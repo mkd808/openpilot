@@ -803,7 +803,12 @@ static bool volvo_c1_tx_hook(const CANPacket_t *msg) {
     }
   }
   if ((msg->addr == VOLVO_C1_FSM_0) && (msg->bus == VOLVO_MAIN_BUS)) {
-    const bool c2_status = (volvo_c1_c2_hold || volvo_c1_tko_active) && volvo_c1_long_allowed() && volvo_c1_fsm0_hold_ok(msg);
+    // v40aeb0: assert ACCStatusActive during a validated full-stop standstill, BEFORE the camera faults, so the brake
+    // module never sees the camera drop active (route 00000051: the hold latched then released 90 ms later when the
+    // camera went 0x8e->0x8a; c2_hold/tko_active arm on that same transition, one frame too late). Bounded: brake test,
+    // controls allowed, recently full-stopping, stopped; the hold frame still passes volvo_c1_fsm0_hold_ok.
+    const bool fs_standstill_hold = volvo_c1_brake_test && volvo_c1_fullstop_recent() && !vehicle_moving;
+    const bool c2_status = (volvo_c1_c2_hold || volvo_c1_tko_active || fs_standstill_hold) && volvo_c1_long_allowed() && volvo_c1_fsm0_hold_ok(msg);
     tx &= c2_status || (volvo_c1_brake_test && volvo_c1_long_allowed() && !volvo_c1_c2_hold &&
           volvo_c1_recent(volvo_c1_op_braked, volvo_c1_op_brake_ts, VOLVO_C1_BRAKE_RELAY_WINDOW_US) && volvo_c1_fsm0_relay_ok(msg));
     if (tx) {
