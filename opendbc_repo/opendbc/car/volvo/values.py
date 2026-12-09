@@ -181,6 +181,11 @@ class CarControllerParams:
   # Off: routes 00000041/42, the camera ignored the camera-only Cancel (sent 0.5 s from the standstill, accepted by the
   # panda) and faulted 0.64 s after the standstill as before, and this time the fault latched until an ignition cycle.
   C1_FULLSTOP_HOLD = False
+  # AEB-on hold (v40aeb0): enables the standstill hold like C1_FULLSTOP_HOLD but WITHOUT the whole-drive takeover, so the
+  # camera stays active through the approach (FSM collision warning / auto-brake ON while moving) and only the standstill
+  # is bridged (volvo_c1.h fs_standstill_hold). The camera still self-faults ~90 ms after the stop; the bridge keeps the
+  # brake-module latch past it. City Safety (CVM, independent module) is unaffected by the FSM state.
+  C1_OP_FULLSTOP_HOLD_FLAG = "/data/volvo_c1_fullstop_hold"
   # Takeover PoC (VolvoSafetyFlags.C1_TAKEOVER): the camera held in standby the whole drive (AEB off). Read at car start
   # (interface.py) so the panda gets the param; the car controller then keeps the camera cancelled, tells the car ACC is
   # active, and generates the ACC frames with the active bit set (0x160 byte 0 bit 5, 0x280 active mode/traction).

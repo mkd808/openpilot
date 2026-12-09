@@ -60,6 +60,7 @@ class CarController(CarControllerBase):
     self.c1_c2 = False  # Phase C2: the camera is in standby and OP holds (C1_FULLSTOP_HOLD, or C3)
     self.c1_c3_armed = False  # C3: the camera shown the ECM's ACC state off (C1_OP_C3_FLAG)
     self.c1_tko_armed = False  # takeover armed (C1_OP_TAKEOVER_FLAG)
+    self.c1_fs_hold_armed = False  # AEB-on hold armed (C1_OP_FULLSTOP_HOLD_FLAG): standstill hold, camera stays active on the approach
     self.c1_tko_scoped = False  # eucd_p3: the camera in standby only for the low-speed stop (AEB on above C1_SCOPED_ENTER_SPEED)
     self.c1_lt_max_bstat = 0  # v40aeb0 latch test: max 0x1B0 BrakeStatus seen during a full-stop/takeover hold attempt
     self.c1_lt_latched = False  # v40aeb0 latch test: did BrakeHold latch during this attempt
@@ -264,6 +265,7 @@ class CarController(CarControllerBase):
       self.c1_fs_armed = os.path.exists(CCP.C1_OP_FULLSTOP_FLAG)
       self.c1_c3_armed = os.path.exists(CCP.C1_OP_C3_FLAG)
       self.c1_tko_armed = os.path.exists(CCP.C1_OP_TAKEOVER_FLAG)
+      self.c1_fs_hold_armed = os.path.exists(CCP.C1_OP_FULLSTOP_HOLD_FLAG)
       self.c1_ob_check_frame = self.frame
     self.c1_ob_stop = False
     if not (CC.longActive and not CS.out.gasPressed and not CS.out.brakePressed and not cam_brakes):
@@ -313,7 +315,7 @@ class CarController(CarControllerBase):
     self.c1_deepen_req = min(max(target, self.c1_deepen_req - CCP.C1_DEEPEN_RAMP * DT_CTRL), self.c1_cam_accel)
 
   def _c1_hold_mode(self) -> bool:
-    return CarControllerParams.C1_FULLSTOP_HOLD or self.c1_c3_armed or self.c1_tko_armed
+    return CarControllerParams.C1_FULLSTOP_HOLD or self.c1_fs_hold_armed or self.c1_c3_armed or self.c1_tko_armed
 
   def _c1_fs_go(self, stage: int, CS, why: str) -> None:
     carlog.warning(f"volvo_c1_fullstop {self.c1_fs_stage}->{stage} ({why}) at {CS.out.vEgo * 3.6:.1f} km/h")

@@ -5,7 +5,7 @@ VEHICLE_BOOL_KEYS = frozenset(("AlphaLongitudinalEnabled", "SubaruAvhStartup", "
                               "TeslaCoopSteering", "TeslaAOLScreenTap", "TeslaAOLDisengageOnBrake",
                               "RemoteStartBootsComma", "HKGRemoteStartBootsComma", "IgnoreIgnitionLine", "TeslaWakeOnCAN",
                               "VolvoC1ResumeAssist", "VolvoC1OpBraking", "VolvoC1OpStopBraking",
-                              "VolvoNvmeStorage", "VolvoC1OpDeepen", "VolvoC1OpFullStop", "VolvoC1Takeover",
+                              "VolvoNvmeStorage", "VolvoC1OpDeepen", "VolvoC1OpFullStop", "VolvoC1Takeover", "VolvoC1FullStopHold",
                               ))
 
 
@@ -70,6 +70,11 @@ def confirmation_question(request):
       return ("Turn on Volvo V40 ACC takeover (test)? OP holds the camera in standby and owns ACC for the WHOLE drive, so " +
               "Automatic Emergency Braking is OFF the entire drive. Test only in a quiet spot, foot ready. Takes effect next drive.")
     return "Turn off Volvo V40 ACC takeover? Stock ACC and Automatic Emergency Braking run normally again."
+  if request.key == "VolvoC1FullStopHold":
+    if request.value == "On":
+      return ("Turn on Volvo V40 'OP full stop HOLD' (test)? At a bare stop OP holds the car hands-free while keeping the " +
+              "camera (AEB) active the whole approach - only the standstill is bridged, City Safety stays on. Press the gas to go.")
+    return "Turn off 'OP full stop HOLD'? Bare stops are handed back to you at the standstill again."
   if request.key == "VolvoNvmeStorage":
     if request.value == "On":
       return ("Record drives to the NVMe drive after the next reboot? If openpilot then reports loggerd not running " +
