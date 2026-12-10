@@ -1266,7 +1266,7 @@ def to_hold(drive):
   stop_brake(drive, 200, v_ego=6.)  # approach, below the old handoff
   assert drive.cc.c1_fs_stage == 1 and not drive.cc.c1_handoff
   out = stop_brake(drive, 20, v_ego=0.5)
-  assert drive.cc.c1_fs_stage == 2 and fs_bits(out) == (True, True, True, -5)  # stopping: -0.4 with both flags
+  assert drive.cc.c1_fs_stage == 2 and fs_bits(out) == (True, True, True, -25)  # stopping + creep clamp: -2.0 with both flags
   out = stop_brake(drive, 50, standstill=True)
   assert drive.cc.c1_fs_stage == 3 and fs_bits(out) == (True, True, True, 0)
   out = stop_brake(drive, 60, standstill=True)
@@ -1289,6 +1289,20 @@ def test_full_stop_ends_on_the_gas(fullstop_flags):
   to_hold(drive)
   out = stop_brake(drive, 1, standstill=True, brake_hold=True, gas=True)
   assert drive.cc.c1_fs_stage == 0 and not fs_bits(out)[0]
+
+
+def test_full_stop_creep_clamp_holds_a_true_zero_until_latched(fullstop_flags):
+  # routes 59/5a: the automatic's idle creep beat the gentle -0.4/0 near 0, so OP brakes firmly while rolling + not latched
+  drive = Drive(param=50)
+  stop_brake(drive, 200, v_ego=6.)
+  out = stop_brake(drive, 20, v_ego=0.5)  # rolling (1.8 km/h), not latched -> firm clamp -2.0 (request -25), both flags
+  assert drive.cc.c1_fs_stage == 2 and fs_bits(out) == (True, True, True, -25)
+  out = stop_brake(drive, 50, standstill=True)  # a true 0, not latched -> eases to the hold sequence (request 0)
+  assert drive.cc.c1_fs_stage == 3 and fs_bits(out)[3] == 0
+  out = stop_brake(drive, 1, v_ego=0.2)  # crept back up (0.7 km/h) while still not latched -> clamp re-applies
+  assert drive.cc.c1_fs_stage == 3 and fs_bits(out)[3] == -25
+  out = stop_brake(drive, 1, standstill=True, brake_hold=True)  # latched -> eases, lets the BCM hold
+  assert fs_bits(out)[3] == 0
 
 
 @pytest.mark.parametrize("why", ["no hold", "creeping"])
