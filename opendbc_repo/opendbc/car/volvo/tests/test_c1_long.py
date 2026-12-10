@@ -1586,6 +1586,26 @@ def test_cmd_stop_hold_replays_the_active_fsm0_not_the_standby(cmd_stop_flag):
   assert held[4] == 0x00 and (held[7] & 0x04)  # the ACTIVE byte4 (not the standby 0x20), ACCStatusActive set
 
 
+def test_cmd_stop_masks_the_brake_hold_to_the_camera(cmd_stop_flag):
+  # routes 57/5a: the FSM faults if it sees the brake module's hold (0x1B0 byte2 bit6) while C3 shows ACC off. OP keeps
+  # relaying 0x1B0 to the camera through the hold with the hold flag cleared (leomonde's V60 masks it too).
+  drive = Drive(param=50)
+  double_tap(drive, v_ego=10.)
+  for _ in range(200):
+    cmd_step(drive, v_ego=6.)
+  brake_held = bytes([0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00])  # the car reports BrakeHold (byte2 bit6)
+  cmd_step(drive, v_ego=0.5, brake_msg=brake_held)
+  cmd_step(drive, v_ego=0.5, fsm0=FSM0_STANDBY, cam_active=False, brake_msg=brake_held)
+  relayed = None
+  for _ in range(5):
+    cmd_step(drive, standstill=True, fsm0=FSM0_STANDBY, cam_active=False, brake_hold=True, brake_msg=brake_held)
+    r = [d for a, d, b in drive.relays if a == BRAKE_MSGS and b == 2]
+    if r:
+      relayed = r[-1]
+  assert relayed is not None and drive.cc.c1_c2  # relayed through the standstill hold
+  assert relayed[2] & 0x40 == 0  # the hold flag masked to the camera (byte2 bit6 cleared)
+
+
 # Takeover PoC: the camera held in standby the whole drive (C1_OP_TAKEOVER_FLAG, AEB off)
 FSM2_STANDBY = bytes.fromhex("9000df5454d001bd")  # the camera's 0x160 in standby (byte 0 = 0x90, the active bit clear)
 
