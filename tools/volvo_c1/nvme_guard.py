@@ -27,7 +27,7 @@ DEV = "/dev/nvme0"
 MOUNT = "/data/media"
 LOG = "/data/nvme_guard.log"
 LOG_MAX = 1_000_000
-CAP_STATE = 0  # no power cap: the 2026-12-09 reseat + 10-min full-power stress (93 GB, 0 I/O errors) proved the dropout was the M.2 CONNECTION (vibration), not power. Guard still does fallback + offroad sync.
+CAP_STATE = 2  # re-enabled 2026-12-10: the reseat held a 90s bench shake (85 cycles / 43.5 GB, 0 errors) yet the drive still dropped on the road - so it's not purely the M.2 contact. Cap the operational power state (PS2 ~2.19W) to test the peak-power-draw theory. Applies when the guard manages the active drive (NVMe recording on). Guard still does fallback + offroad sync.
 CHECK_S = 1.0
 CAP_CHECK_S = 10.0
 PROBE = os.path.join(MOUNT, ".nvme_guard")
@@ -145,7 +145,7 @@ def sync_nvme():
 def fall_back(reason):
   dmesg = subprocess.run(["dmesg"], capture_output=True, text=True).stdout.splitlines()
   log(f"NVMe failed ({reason}); falling back to internal storage. Kernel log:\n  " +
-      "\n  ".join(line for line in dmesg[-80:] if any(k in line.lower() for k in ("nvme", "ext4", "i/o", "pci", "aer", "link"))))
+      "\n  ".join(line for line in dmesg[-400:] if any(k in line.lower() for k in ("nvme", "ext4", "i/o", "pci", "aer", "link"))))  # -400 so the nvme/pcie ROOT lines (link down vs controller reset vs none) survive the EXT4 flood
   subprocess.run(["umount", "-l", MOUNT])
   state = nvme_mounted()
   log(f"after unmount: /data/media is {'still the NVMe (' + state + ')' if state else 'internal storage'}")
