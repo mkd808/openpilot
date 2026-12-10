@@ -486,8 +486,9 @@ static bool volvo_c1_c3_tx_ok(const CANPacket_t *msg) {
 }
 
 static bool volvo_c1_brake_relay_ok(const CANPacket_t *msg) {
-  // Fields OP may zero: BrakePress0 (byte 0 bits 1-0, byte 1), BrakeStatus (byte 2 bits 2-0), BrakePress1 (byte 4 bits 1-0, byte 5)
-  static const uint8_t keep[8] = {0xFCU, 0x00U, 0xF8U, 0xFFU, 0xFCU, 0x00U, 0xFFU, 0xFFU};
+  // Fields OP may zero: BrakePress0 (byte 0 bits 1-0, byte 1), BrakeStatus (byte 2 bits 2-0), the hold flag (byte 2 bit 6),
+  // BrakePress1 (byte 4 bits 1-0, byte 5). byte 2 keep is 0xB8 (was 0xF8): bit 6 is now zeroable so OP can hide the hold.
+  static const uint8_t keep[8] = {0xFCU, 0x00U, 0xB8U, 0xFFU, 0xFCU, 0x00U, 0xFFU, 0xFFU};
   bool zeroed = true;
   for (uint8_t byte = 0U; byte < 8U; byte++) {
     zeroed = zeroed && ((msg->data[byte] & (uint8_t)(~keep[byte])) == 0U);
@@ -502,7 +503,9 @@ static bool volvo_c1_brake_relay_ok(const CANPacket_t *msg) {
         unchanged = unchanged && (msg->data[byte] == car[byte]);
         same_kept = same_kept && ((msg->data[byte] & keep[byte]) == (car[byte] & keep[byte]));
       }
-      const bool acc_braking = (car[2] & 0x7U) == 5U;
+      // OP may mask the car's frame while it is ACC braking (status 5) OR the brake module is holding (byte 2 bit 6): both
+      // are states the camera never commanded in OP's stop, so hiding them keeps the FSM from faulting on the hold.
+      const bool acc_braking = ((car[2] & 0x7U) == 5U) || ((car[2] & 0x40U) != 0U);
       ok = ok || unchanged || (same_kept && zeroed && acc_braking);
     }
   }

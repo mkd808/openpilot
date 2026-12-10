@@ -132,11 +132,13 @@ def create_c1_ecm_acc_off(packer, name: str, stock: dict):
 
 
 def create_c1_brake_relay(packer, stock: dict):
-  # The car's 0x1B0 for the camera (bus 2): while the car reports ACC braking (status 5), with the status and both
-  # pressures zeroed so the camera doesn't see braking it didn't ask for; otherwise unchanged
+  # The car's 0x1B0 for the camera (bus 2): hide braking OR the standstill HOLD the camera never asked for, so the FSM
+  # never sees "ACC off (C3) but the brake module is holding" and faults (routes 00000057/5a: the FSM faulted ~20 ms after
+  # BrakeHold latched). While the car reports ACC braking (status 5) OR the brake module has latched the hold (byte 2 bit 6),
+  # the status, both pressures and the hold flag are zeroed; otherwise unchanged. leomonde's V60 masks the hold the same way.
   values = {**stock}
-  if int(stock["BrakeStatus"]) == 5:
-    values.update({"BrakeStatus": 0, "BrakePress0": 0, "BrakePress1": 0})
+  if int(stock["BrakeStatus"]) == 5 or int(stock.get("BrakeHold", 0)):
+    values.update({"BrakeStatus": 0, "BrakePress0": 0, "BrakePress1": 0, "BrakeHold": 0})
   return packer.make_can_msg("BrakeMessages", 2, values)
 
 
