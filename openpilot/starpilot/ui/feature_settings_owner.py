@@ -59,6 +59,7 @@ from openpilot.starpilot.speed_limits.runtime_settings import (
 from openpilot.starpilot.aol.vehicle import policy_for as aol_policy_for
 from openpilot.starpilot.car.hyundai import software_cruise_settings as hyundai_software_cruise, stock_slc_settings
 from openpilot.starpilot.car.subaru import software_cruise_settings as subaru_software_cruise
+from openpilot.starpilot.car.volvo import vehicle_settings as volvo_vehicle_settings
 from openpilot.starpilot.car.volkswagen.preferences import MUTE_CLUSTER_TAKEOVER, cluster_takeover_mute_supported
 from openpilot.starpilot.feature_capabilities import longitudinal_supported as feature_longitudinal_supported
 from openpilot.starpilot.lateral.torque_settings import DOCUMENT_KEY, LEGACY_KEYS
@@ -1456,6 +1457,8 @@ class FeatureSettingsOwner:
       return stock_slc_settings.apply(self, request)
     if key == "SubaruRedneckCruise":
       return subaru_software_cruise.apply(self, request)
+    if key in volvo_vehicle_settings.KEYS:
+      return volvo_vehicle_settings.apply(self, request)
     if key in ("VoltSNG", "GMAutoHold", "VoltOnePedalMode"):
       return self._apply_gm_stop(request)
     if key == "LongPitch":

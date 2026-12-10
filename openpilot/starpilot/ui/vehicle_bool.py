@@ -1,12 +1,13 @@
 """Confirmation text for parked vehicle preferences."""
 
 from openpilot.starpilot.car.volkswagen.preferences import MUTE_CLUSTER_TAKEOVER
+from openpilot.starpilot.car.volvo import vehicle_settings as volvo_vehicle_settings
 
 VEHICLE_BOOL_KEYS = frozenset((MUTE_CLUSTER_TAKEOVER, "KonaRadarTesting", "AlphaLongitudinalEnabled", "SubaruAvhStartup", "SubaruStopStartOff", "SubaruSNG",
                               "SubaruRedneckCruise", "RedneckCruise", "SLCCruiseAdjustments", "ToyotaEnhancedBsm", "ToyotaDashDistanceSync",
                               "GMPedalLongitudinal", "DisableOpenpilotLongitudinal", "LongPitch", "VoltSNG", "SNGHack", "GMAutoHold", "VoltOnePedalMode",
                               "TeslaCoopSteering", "TeslaAOLDisengageOnBrake", "TeslaSpeedSync",
-                              "RemoteStartBootsComma", "HKGRemoteStartBootsComma", "IgnoreIgnitionLine", "TeslaWakeOnCAN"))
+                              "RemoteStartBootsComma", "HKGRemoteStartBootsComma", "IgnoreIgnitionLine", "TeslaWakeOnCAN")) | volvo_vehicle_settings.KEYS
 
 
 def confirmation_question(request):
@@ -16,6 +17,8 @@ def confirmation_question(request):
   from openpilot.starpilot.ui.panda_wake_feature import LABELS
   if request.key in LABELS:
     return f"{verb} {LABELS[request.key][0].lower()}? This changes Panda firmware after the next device restart."
+  if request.key in volvo_vehicle_settings.KEYS:
+    return volvo_vehicle_settings.confirmation_question(request)
   if request.key == "KonaRadarTesting":
     if request.vehicle_fingerprint == "KIA_EV6_2025":
       return f"{verb} the parked Alpha Long startup test? Keep the car in Park and out of READY until the test finishes."
