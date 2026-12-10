@@ -707,14 +707,14 @@ class CarController(CarControllerBase):
         # Assert ACC active from the standstill on, BEFORE the camera faults ~90 ms after the stop (route 00000051: the
         # hold latched then released the instant the camera went 0x8e->0x8a). Sending it now blocks the camera's 0x30 at
         # the panda so the brake module never sees ACC drop and keeps the latch. volvo_c1.h allows this at a validated
-        # full-stop standstill. The brake relay is only cut once the camera is actually in standby (c2).
+        # full-stop standstill. The 0x1B0 relay now keeps going through the hold (create_c1_brake_relay masks the hold flag),
+        # so the camera never sees "ACC off (C3) but the brake module holding" and faults (route 00000057/5a). It used to be
+        # cut at c2, which exposed the car's real 0x1B0 (BrakeHold=1) to the camera.
         # Replay the captured clean ACTIVE 0x30 (route 00000057: the frame built from the live standby frame carried
         # byte4=0x5c and the BCM let go the moment the camera dropped out; the active one is byte4=0). Cadence off the
         # live frames; fall back to the live frame only if nothing was captured.
         fsm0_src = [self.c1_tpl_fsm0] * len(CS.c1_fsm0_frames) if self.c1_tpl_fsm0 is not None else getattr(CS, "c1_fsm0_frames", [])
         sends += [create_c1_fsm0_hold(self.packer, f) for f in fsm0_src]
-        if self.c1_c2:
-          self.c1_bt_relay_until = -1
     for frame in request_frames:
       if cam_owns:
         cam_request = float(frame["ACC_AccelRequest"])
@@ -741,10 +741,13 @@ class CarController(CarControllerBase):
       sends.append(create_c1_acc_mode(self.packer, frame) if cam_frame else
                    create_c1_acc_mode(self.packer, frame, self.c1_accel, self.c1_long_mode, target_kph))
     if self.frame <= self.c1_bt_relay_until:
+      # the 0x1B0 relay keeps going through the hold so create_c1_brake_relay masks the brake module's hold from the camera;
+      # the 0x30 relay stops at the camera's standby (c2) - the fsm0_hold (above) owns 0x30 to the car from there on
       for frame in getattr(CS, "c1_brake_msg_frames", []):
         sends.append(create_c1_brake_relay(self.packer, frame))
-      for frame in getattr(CS, "c1_fsm0_frames", []):
-        sends.append(create_c1_fsm0_relay(self.packer, frame, self.c1_bt_flags))
+      if not self.c1_c2:
+        for frame in getattr(CS, "c1_fsm0_frames", []):
+          sends.append(create_c1_fsm0_relay(self.packer, frame, self.c1_bt_flags))
     if self.c1_handoff:
       # every cycle while latched (at most C1_LONG_HANDOFF_MAX_FRAMES), so the camera's relay stays within its window
       if self.c1_handoff_frame is None:
