@@ -167,6 +167,12 @@ class CarControllerParams:
   C1_OP_FULLSTOP_FLAG = "/data/volvo_c1_op_fullstop"
   C1_FULLSTOP_BIT_SPEED = 3 * CV.KPH_TO_MS
   C1_FULLSTOP_STOP_ACCEL = -0.4  # m/s^2
+  # Creep clamp (routes 00000059/5a: the automatic's torque-converter creep balanced OP's gentle -0.4/0 near 0, so the car
+  # hung at ~0.4 km/h or crept back up and the brake module never saw a clean standstill to latch). While stage 2-4 is not
+  # yet latched and the car still rolls (> C1_FULLSTOP_CLAMP_RELEASE), brake firmly here to drive it to a true 0; below that
+  # OP eases so the latch sequence (request 0, flag A off) lands. The clamp also re-stops the car if the latch later lifts.
+  C1_FULLSTOP_CLAMP_ACCEL = -2.0  # m/s^2 (within the panda's -2.24 brake-test request floor)
+  C1_FULLSTOP_CLAMP_RELEASE = 0.1 * CV.KPH_TO_MS
   C1_FULLSTOP_FLAG_A_FRAMES = 100
   C1_FULLSTOP_HOLD_WAIT_FRAMES = 80  # with FLAG_A within openpilot's 2 s controls-mismatch tolerance
   C1_FULLSTOP_CREEP = 1 * CV.KPH_TO_MS
