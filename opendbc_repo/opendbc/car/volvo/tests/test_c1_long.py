@@ -1549,6 +1549,29 @@ def test_cmd_stop_aborts_on_a_lead(cmd_stop_flag):
   assert not drive.cc.c1_cmd_stop
 
 
+def fsm0_hold_sent(drive):
+  return [d for a, d, b in drive.relays if a == FSM0_ID and b == 0]
+
+
+def test_cmd_stop_hold_replays_the_active_fsm0_not_the_standby(cmd_stop_flag):
+  # route 00000057: the hold frame built from the LIVE frame carried byte4=0x5c (standby) when the camera dropped out and
+  # the brake module let go. It must replay the captured ACTIVE 0x30 (byte4=0) instead. FSM0_ACTIVE byte4=0, FSM0_STANDBY byte4=0x20.
+  drive = Drive(param=50)
+  double_tap(drive, v_ego=10.)  # captures the clean active 0x30 on the approach
+  for _ in range(200):
+    cmd_step(drive, v_ego=6.)
+  cmd_step(drive, v_ego=0.5)
+  cmd_step(drive, v_ego=0.5, fsm0=FSM0_STANDBY, cam_active=False)  # camera drops to standby
+  held = None
+  for _ in range(5):
+    cmd_step(drive, standstill=True, fsm0=FSM0_STANDBY, cam_active=False)
+    s = fsm0_hold_sent(drive)
+    if s:
+      held = s[-1]
+  assert held is not None
+  assert held[4] == 0x00 and (held[7] & 0x04)  # the ACTIVE byte4 (not the standby 0x20), ACCStatusActive set
+
+
 # Takeover PoC: the camera held in standby the whole drive (C1_OP_TAKEOVER_FLAG, AEB off)
 FSM2_STANDBY = bytes.fromhex("9000df5454d001bd")  # the camera's 0x160 in standby (byte 0 = 0x90, the active bit clear)
 
