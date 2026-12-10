@@ -228,7 +228,7 @@ class CarControllerParams:
   C1_CMD_STOP_MAX_KPH = 45.
   C1_LKA_DOUBLETAP_FRAMES = int(1.5 / DT_CTRL)  # two LKA-switch edges within this count = a double-tap
   C1_C2_CANCEL_FRAMES = 50  # the camera-only Cancel, while the camera is still active
-  C1_C2_MAX_FRAMES = int(58. / DT_CTRL)  # before the panda's 60 s
+  C1_C2_MAX_FRAMES = int(195. / DT_CTRL)  # OP ends the hold here, before the panda's 200 s, inside the 240 s factory limit
   C1_C2_END_FRAMES = 100
   C1_OP_STOP_BRAKE_MIN_SPEED = 15 * CV.KPH_TO_MS
   # Steady stop braking (route 0000002e: stops felt late): for a stop OP brakes at least at the steady decel that stops

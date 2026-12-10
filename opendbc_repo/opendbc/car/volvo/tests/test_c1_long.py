@@ -1606,6 +1606,47 @@ def test_cmd_stop_masks_the_brake_hold_to_the_camera(cmd_stop_flag):
   assert relayed[2] & 0x40 == 0  # the hold flag masked to the camera (byte2 bit6 cleared)
 
 
+def test_hold_masked_for_30_seconds(cmd_stop_flag):
+  # the mask must hold the whole stop, not just the latch instant: relay 0x1B0 to the camera with the hold cleared for 30 s
+  drive = Drive(param=50)
+  double_tap(drive, v_ego=10.)
+  for _ in range(200):
+    cmd_step(drive, v_ego=6.)
+  brake_held = bytes([0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00])
+  cmd_step(drive, v_ego=0.5, brake_msg=brake_held)
+  cmd_step(drive, v_ego=0.5, fsm0=FSM0_STANDBY, cam_active=False, brake_msg=brake_held)
+  relayed = masked = 0
+  for _ in range(3000):  # 30 s at 100 Hz (every relayed frame is also tx-validated by the panda in step())
+    cmd_step(drive, standstill=True, fsm0=FSM0_STANDBY, cam_active=False, brake_hold=True, brake_msg=brake_held)
+    r = [d for a, d, b in drive.relays if a == BRAKE_MSGS and b == 2]
+    if r:
+      relayed += 1
+      masked += int(r[-1][2] & 0x40 == 0)
+  assert drive.cc.c1_c2 and drive.cc.c1_fs_stage == 4  # held hands-free the whole 30 s
+  assert relayed > 2900 and masked == relayed  # relay never lapsed; the hold stayed masked the whole time
+
+
+def test_hold_masked_for_190_seconds(cmd_stop_flag):
+  # a long red light: the hold + mask must survive ~190 s (OP cap 195 s, panda 200 s, inside the 240 s factory limit)
+  drive = Drive(param=50)
+  double_tap(drive, v_ego=10.)
+  for _ in range(200):
+    cmd_step(drive, v_ego=6.)
+  brake_held = bytes([0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00])
+  cmd_step(drive, v_ego=0.5, brake_msg=brake_held)
+  cmd_step(drive, v_ego=0.5, fsm0=FSM0_STANDBY, cam_active=False, brake_msg=brake_held)
+  masked = checked = 0
+  for i in range(19000):  # 190 s at 100 Hz (every frame is also panda-tx-validated in step())
+    cmd_step(drive, standstill=True, fsm0=FSM0_STANDBY, cam_active=False, brake_hold=True, brake_msg=brake_held)
+    if i % 500 == 0:
+      r = [d for a, d, b in drive.relays if a == BRAKE_MSGS and b == 2]
+      if r:
+        checked += 1
+        masked += int(r[-1][2] & 0x40 == 0)
+  assert drive.cc.c1_c2 and drive.cc.c1_fs_stage == 4  # still holding at 190 s (not ended at the old 58 s cap)
+  assert checked > 30 and masked == checked  # stayed masked throughout
+
+
 # Takeover PoC: the camera held in standby the whole drive (C1_OP_TAKEOVER_FLAG, AEB off)
 FSM2_STANDBY = bytes.fromhex("9000df5454d001bd")  # the camera's 0x160 in standby (byte 0 = 0x90, the active bit clear)
 

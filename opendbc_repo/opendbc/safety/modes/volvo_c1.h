@@ -59,7 +59,7 @@ static bool volvo_c1_acc_active = false;
 // standstill; ends for good on the gas, any movement, the collision warning, OP's frames stopping, the camera back on, or
 // VOLVO_C1_C2_MAX_US. Controls stay allowed meanwhile (openpilot stays engaged); at the end they drop.
 #define VOLVO_C1_C2_ARM_US 1500000U
-#define VOLVO_C1_C2_MAX_US 60000000U
+#define VOLVO_C1_C2_MAX_US 200000000U  // 200 s hold cap, within the V40's 240 s factory service-brake limit (no electric-PB takeover)
 static bool volvo_c1_fullstop_sent = false;
 static uint32_t volvo_c1_fullstop_ts = 0U;
 static bool volvo_c1_c2_hold = false;
@@ -822,8 +822,11 @@ static bool volvo_c1_tx_hook(const CANPacket_t *msg) {
     }
   }
   if ((msg->addr == VOLVO_C1_BRAKE_MESSAGES) && (msg->bus == VOLVO_PARTY_BUS)) {
+    // relay allowed while OP braked recently OR through the standstill hold (c2): the hold mask must cover the whole stop,
+    // not just the ~0.3 s brake-relay window, so the camera never sees the brake module's hold (byte 2 bit 6) and faults
     tx &= volvo_c1_brake_test && volvo_c1_long_allowed() &&
-          volvo_c1_recent(volvo_c1_op_braked, volvo_c1_op_brake_ts, VOLVO_C1_BRAKE_RELAY_WINDOW_US) && volvo_c1_brake_relay_ok(msg);
+          (volvo_c1_recent(volvo_c1_op_braked, volvo_c1_op_brake_ts, VOLVO_C1_BRAKE_RELAY_WINDOW_US) || volvo_c1_c2_hold) &&
+          volvo_c1_brake_relay_ok(msg);
     if (tx) {
       volvo_c1_relayed = true;
       volvo_c1_relay_ts = microsecond_timer_get();
