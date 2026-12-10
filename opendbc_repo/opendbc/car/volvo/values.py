@@ -223,6 +223,7 @@ class CarControllerParams:
   # deterministically: the 3 drives on 2026-12-10 never reached standstill (planner dropped the stop / driver intervened),
   # so the hold never armed. Driver-commanded, so no phantom braking; gas, brake, a lead or another double-tap ends it.
   C1_OP_CMD_STOP_FLAG = "/data/volvo_c1_cmd_stop"
+  C1_OP_NO_CLAMP_FLAG = "/data/volvo_c1_no_clamp"  # A/B test: disable only the creep clamp (does the firm end-braking make the camera fault?)
   C1_CMD_STOP_DECEL = -1.3  # m/s^2: the commanded decel on the approach (below C1_FULLSTOP_PLAN_SPEED the stop-point logic takes over)
   C1_CMD_STOP_MIN_KPH = 30.
   C1_CMD_STOP_MAX_KPH = 45.

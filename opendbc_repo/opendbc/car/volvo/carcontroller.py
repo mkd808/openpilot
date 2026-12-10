@@ -90,6 +90,7 @@ class CarController(CarControllerBase):
     self.c1_cam_hydraulic_frame = None  # the camera's last hydraulic braking frame (C1_CAM_RELEASE_GUARD_FRAMES)
     self.c1_cmd_stop = False  # LKA double-tap commanded brake-to-stop + hold test (C1_OP_CMD_STOP_FLAG)
     self.c1_cmd_stop_enabled = False
+    self.c1_no_clamp = False  # A/B: disable only the creep clamp (C1_OP_NO_CLAMP_FLAG)
     self.c1_lka_prev = False  # previous dash LKA switch state, for the double-tap edge detector
     self.c1_lka_edge_frame = None
 
@@ -273,6 +274,7 @@ class CarController(CarControllerBase):
       self.c1_tko_armed = os.path.exists(CCP.C1_OP_TAKEOVER_FLAG)
       self.c1_fs_hold_armed = os.path.exists(CCP.C1_OP_FULLSTOP_HOLD_FLAG)
       self.c1_cmd_stop_enabled = os.path.exists(CCP.C1_OP_CMD_STOP_FLAG)
+      self.c1_no_clamp = os.path.exists(CCP.C1_OP_NO_CLAMP_FLAG)
       self.c1_ob_check_frame = self.frame
     self.c1_ob_stop = False
     if not (CC.longActive and not CS.out.gasPressed and not CS.out.brakePressed and not cam_brakes):
@@ -695,7 +697,8 @@ class CarController(CarControllerBase):
       # gets a clean standstill to latch (the automatic's idle creep balanced the gentle -0.4/0 and the car hung/crept).
       # flag A stays on with it so the panda accepts the sub-zero request (op_brake == op_brake_b); below the release speed
       # OP eases to the normal hold sequence (request 0, flag A off).
-      clamp = s in (2, 3, 4) and not bool(getattr(CS, "c1_brake_hold", False)) and CS.out.vEgo > CCP.C1_FULLSTOP_CLAMP_RELEASE
+      clamp = (s in (2, 3, 4) and not self.c1_no_clamp and not bool(getattr(CS, "c1_brake_hold", False)) and
+               CS.out.vEgo > CCP.C1_FULLSTOP_CLAMP_RELEASE)
       accel = CCP.C1_FULLSTOP_CLAMP_ACCEL if clamp else {2: CCP.C1_FULLSTOP_STOP_ACCEL, 5: CCP.C1_FULLSTOP_FALLBACK_ACCEL}.get(s, 0.)
       flag_a = clamp or s in (2, 5) or (s == 3 and since < CCP.C1_FULLSTOP_FLAG_A_FRAMES)
       self.c1_accel, self.c1_long_mode, self.c1_bt_flags = accel, LongMode.BRAKE, True
