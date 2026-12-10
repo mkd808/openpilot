@@ -1470,6 +1470,85 @@ def test_c3_off_hands_over(fullstop_flags, monkeypatch):
   assert not ecm_sent(drive) and not drive.c2_hold
 
 
+# Commanded stop test: an LKA double-tap brakes to a stop and holds, planner-independent (C1_OP_CMD_STOP_FLAG)
+@pytest.fixture
+def cmd_stop_flag(monkeypatch):
+  import opendbc.car.volvo.carcontroller as carcontroller
+  monkeypatch.setattr(carcontroller.os.path, "exists", lambda path: path == CarControllerParams.C1_OP_CMD_STOP_FLAG)
+  assert not CarControllerParams.C1_FULLSTOP_HOLD  # no other hold path: proves the double-tap alone drives it
+
+
+def double_tap(drive, v_ego=10., **kwargs):
+  # two dash-LKA-switch edges within the window = a double-tap; prev starts False, so False,True,False gives two edges
+  for lka in (False, True, False):
+    out = drive.step(0., lka=lka, ecm=True, fsm0=FSM0_ACTIVE, v_ego=v_ego, **kwargs)
+  return out
+
+
+def cmd_step(drive, **kwargs):
+  # the planner is NOT braking (accel 0, no stop_braking): proves the commanded stop is planner-independent
+  return drive.step(0., lka=False, ecm=True, fsm0=kwargs.pop("fsm0", FSM0_ACTIVE), **kwargs)
+
+
+def test_cmd_stop_arms_on_a_double_tap_only_in_range(cmd_stop_flag):
+  drive = Drive(param=50)
+  double_tap(drive, v_ego=20.)  # 72 km/h: out of the 30-45 km/h window
+  assert not drive.cc.c1_cmd_stop
+  double_tap(drive, v_ego=10.)  # 36 km/h: arms
+  assert drive.cc.c1_cmd_stop
+
+
+def test_cmd_stop_needs_two_edges_and_the_flag(cmd_stop_flag, monkeypatch):
+  drive = Drive(param=50)
+  drive.step(0., lka=False, ecm=True, fsm0=FSM0_ACTIVE, v_ego=10.)
+  drive.step(0., lka=True, ecm=True, fsm0=FSM0_ACTIVE, v_ego=10.)  # a single toggle, one edge
+  assert not drive.cc.c1_cmd_stop
+  # and with the flag off, even a double-tap does nothing
+  import opendbc.car.volvo.carcontroller as carcontroller
+  monkeypatch.setattr(carcontroller.os.path, "exists", lambda path: False)
+  other = Drive(param=50)
+  double_tap(other, v_ego=10.)
+  assert not other.cc.c1_cmd_stop
+
+
+def test_cmd_stop_brakes_to_a_standstill_and_holds_without_the_planner(cmd_stop_flag):
+  drive = Drive(param=50)
+  double_tap(drive, v_ego=10.)
+  assert drive.cc.c1_cmd_stop
+  for _ in range(200):  # planner asks nothing, yet OP brakes down on the commanded decel
+    cmd_step(drive, v_ego=6.)
+  assert drive.cc.c1_fs_stage == 1 and not ecm_sent(drive)
+  cmd_step(drive, v_ego=0.5)
+  assert drive.cc.c1_fs_stage == 2 and dict(ecm_sent(drive))  # the C3 double-logic mask goes out
+  sent = dict(ecm_sent(drive))
+  assert sent[0x2C5][1] == 0 and sent[0x2B5][4] & 1 == 0 and sent[0x2B5][2] & 0x40 == 0
+  cmd_step(drive, v_ego=0.5, fsm0=FSM0_STANDBY, cam_active=False)
+  cmd_step(drive, standstill=True, fsm0=FSM0_STANDBY, cam_active=False)
+  assert drive.cc.c1_fs_stage == 3
+  out = None
+  for _ in range(500):
+    out = cmd_step(drive, standstill=True, fsm0=FSM0_STANDBY, cam_active=False, brake_hold=True)
+  assert drive.cc.c1_fs_stage == 4 and drive.cc.c1_cmd_stop and ecm_sent(drive) and fs_bits(out)[:3] == (True, False, True)
+
+
+def test_cmd_stop_ends_on_the_gas(cmd_stop_flag):
+  drive = Drive(param=50)
+  double_tap(drive, v_ego=10.)
+  for _ in range(50):
+    cmd_step(drive, v_ego=6.)
+  assert drive.cc.c1_fs_stage == 1 and drive.cc.c1_cmd_stop
+  cmd_step(drive, v_ego=6., gas=True)
+  assert not drive.cc.c1_cmd_stop and drive.cc.c1_fs_stage == 0
+
+
+def test_cmd_stop_aborts_on_a_lead(cmd_stop_flag):
+  drive = Drive(param=50)
+  double_tap(drive, v_ego=10.)
+  assert drive.cc.c1_cmd_stop
+  cmd_step(drive, v_ego=6., lead=True)  # a car appears ahead: hand the stop back, don't force it
+  assert not drive.cc.c1_cmd_stop
+
+
 # Takeover PoC: the camera held in standby the whole drive (C1_OP_TAKEOVER_FLAG, AEB off)
 FSM2_STANDBY = bytes.fromhex("9000df5454d001bd")  # the camera's 0x160 in standby (byte 0 = 0x90, the active bit clear)
 
