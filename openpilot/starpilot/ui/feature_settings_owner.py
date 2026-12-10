@@ -1022,6 +1022,10 @@ class FeatureSettingsOwner:
       volvo_op_fshold_capability = volvo_op_fshold.capability(self)
       if volvo_op_fshold_capability is not None:
         rows.append(volvo_op_fshold.row(self, parked, volvo_op_fshold_capability))
+      from openpilot.starpilot.car.volvo import op_cmd_stop_settings as volvo_op_cmdstop
+      volvo_op_cmdstop_capability = volvo_op_cmdstop.capability(self)
+      if volvo_op_cmdstop_capability is not None:
+        rows.append(volvo_op_cmdstop.row(self, parked, volvo_op_cmdstop_capability))
       from openpilot.starpilot.car.volvo import nvme_storage_settings as volvo_nvme
       volvo_nvme_capability = volvo_nvme.capability(self)
       if volvo_nvme_capability is not None:
@@ -1542,6 +1546,9 @@ class FeatureSettingsOwner:
       return apply(self, request)
     if key == "VolvoC1FullStopHold":
       from openpilot.starpilot.car.volvo.op_fullstop_hold_settings import apply
+      return apply(self, request)
+    if key == "VolvoC1CmdStop":
+      from openpilot.starpilot.car.volvo.op_cmd_stop_settings import apply
       return apply(self, request)
     if key == "VolvoNvmeStorage":
       from openpilot.starpilot.car.volvo.nvme_storage_settings import apply

@@ -6,6 +6,7 @@ VEHICLE_BOOL_KEYS = frozenset(("AlphaLongitudinalEnabled", "SubaruAvhStartup", "
                               "RemoteStartBootsComma", "HKGRemoteStartBootsComma", "IgnoreIgnitionLine", "TeslaWakeOnCAN",
                               "VolvoC1ResumeAssist", "VolvoC1OpBraking", "VolvoC1OpStopBraking",
                               "VolvoNvmeStorage", "VolvoC1OpDeepen", "VolvoC1OpFullStop", "VolvoC1Takeover", "VolvoC1FullStopHold",
+                              "VolvoC1CmdStop",
                               ))
 
 
@@ -75,6 +76,11 @@ def confirmation_question(request):
       return ("Turn on Volvo V40 'OP full stop HOLD' (test)? At a bare stop OP holds the car hands-free while keeping the " +
               "camera (AEB) active the whole approach - only the standstill is bridged, City Safety stays on. Press the gas to go.")
     return "Turn off 'OP full stop HOLD'? Bare stops are handed back to you at the standstill again."
+  if request.key == "VolvoC1CmdStop":
+    if request.value == "On":
+      return ("Turn on Volvo V40 'Commanded stop' (test)? Double-tapping the LKA button at 30-45 km/h with no car ahead " +
+              "makes OP brake to a stop and HOLD hands-free, independent of the planner. City Safety stays on. Foot ready.")
+    return "Turn off 'Commanded stop'? The LKA double-tap no longer commands a stop."
   if request.key == "VolvoNvmeStorage":
     if request.value == "On":
       return ("Record drives to the NVMe drive after the next reboot? If openpilot then reports loggerd not running " +
