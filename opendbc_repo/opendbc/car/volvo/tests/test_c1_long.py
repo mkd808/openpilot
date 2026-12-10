@@ -1305,6 +1305,18 @@ def test_full_stop_creep_clamp_holds_a_true_zero_until_latched(fullstop_flags):
   assert fs_bits(out)[3] == 0
 
 
+def test_no_clamp_flag_disables_the_creep_clamp(monkeypatch):
+  # A/B test flag: with /data/volvo_c1_no_clamp the stop reverts to the gentle -0.4 (request -5), no firm -2.0 clamp
+  import opendbc.car.volvo.carcontroller as carcontroller
+  flags = (CarControllerParams.C1_OP_STOP_BRAKE_FLAG, CarControllerParams.C1_OP_FULLSTOP_FLAG, CarControllerParams.C1_OP_NO_CLAMP_FLAG)
+  monkeypatch.setattr(carcontroller.os.path, "exists", lambda path: path in flags)
+  monkeypatch.setattr(CarControllerParams, "C1_FULLSTOP_HOLD", True)
+  drive = Drive(param=50)
+  stop_brake(drive, 200, v_ego=6.)
+  out = stop_brake(drive, 20, v_ego=0.5)  # rolling, not latched: clamp OFF -> gentle -0.4 (request -5), not the -25 clamp
+  assert drive.cc.c1_fs_stage == 2 and fs_bits(out)[3] == -5
+
+
 @pytest.mark.parametrize("why", ["no hold", "creeping"])
 def test_full_stop_falls_back_to_the_handoff(fullstop_flags, why):
   drive = Drive(param=50)
