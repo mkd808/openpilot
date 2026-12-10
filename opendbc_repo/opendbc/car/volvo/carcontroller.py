@@ -691,8 +691,13 @@ class CarController(CarControllerBase):
             since < CCP.C1_C2_CANCEL_FRAMES):
         # C2: the car's own button frames pressed Cancel, to the camera only, so it goes to standby
         sends += [create_c1_cancel(self.packer, f, bus=2) for f in getattr(CS, "c1_button_frames", [])]
-      accel = {2: CCP.C1_FULLSTOP_STOP_ACCEL, 5: CCP.C1_FULLSTOP_FALLBACK_ACCEL}.get(s, 0.)
-      flag_a = s in (2, 5) or (s == 3 and since < CCP.C1_FULLSTOP_FLAG_A_FRAMES)
+      # Creep clamp (routes 59/5a): while not yet latched and still rolling, brake firmly to a true 0 so the brake module
+      # gets a clean standstill to latch (the automatic's idle creep balanced the gentle -0.4/0 and the car hung/crept).
+      # flag A stays on with it so the panda accepts the sub-zero request (op_brake == op_brake_b); below the release speed
+      # OP eases to the normal hold sequence (request 0, flag A off).
+      clamp = s in (2, 3, 4) and not bool(getattr(CS, "c1_brake_hold", False)) and CS.out.vEgo > CCP.C1_FULLSTOP_CLAMP_RELEASE
+      accel = CCP.C1_FULLSTOP_CLAMP_ACCEL if clamp else {2: CCP.C1_FULLSTOP_STOP_ACCEL, 5: CCP.C1_FULLSTOP_FALLBACK_ACCEL}.get(s, 0.)
+      flag_a = clamp or s in (2, 5) or (s == 3 and since < CCP.C1_FULLSTOP_FLAG_A_FRAMES)
       self.c1_accel, self.c1_long_mode, self.c1_bt_flags = accel, LongMode.BRAKE, True
       self.c1_bt_relay_until = self.frame + CCP.C1_BRAKE_TEST_RELAY_TAIL_FRAMES
       sends += [create_c1_fullstop_request(self.packer, f, accel, flag_a, True) for f in request_frames]
