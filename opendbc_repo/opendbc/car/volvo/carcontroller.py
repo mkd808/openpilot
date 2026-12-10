@@ -86,6 +86,10 @@ class CarController(CarControllerBase):
     self.c1_want = 0.  # what OP's braking follows: the controller's accel, wind-up limited (C1_PLAN_WINDUP_MARGIN)
     self.c1_ob_lead_frame = None  # the last frame OP's lead braking had its lead (C1_OP_LEAD_HOLD_FRAMES)
     self.c1_cam_hydraulic_frame = None  # the camera's last hydraulic braking frame (C1_CAM_RELEASE_GUARD_FRAMES)
+    self.c1_cmd_stop = False  # LKA double-tap commanded brake-to-stop + hold test (C1_OP_CMD_STOP_FLAG)
+    self.c1_cmd_stop_enabled = False
+    self.c1_lka_prev = False  # previous dash LKA switch state, for the double-tap edge detector
+    self.c1_lka_edge_frame = None
 
   def update(self, CC, CS, now_nanos):
     can_sends = []
@@ -266,6 +270,7 @@ class CarController(CarControllerBase):
       self.c1_c3_armed = os.path.exists(CCP.C1_OP_C3_FLAG)
       self.c1_tko_armed = os.path.exists(CCP.C1_OP_TAKEOVER_FLAG)
       self.c1_fs_hold_armed = os.path.exists(CCP.C1_OP_FULLSTOP_HOLD_FLAG)
+      self.c1_cmd_stop_enabled = os.path.exists(CCP.C1_OP_CMD_STOP_FLAG)
       self.c1_ob_check_frame = self.frame
     self.c1_ob_stop = False
     if not (CC.longActive and not CS.out.gasPressed and not CS.out.brakePressed and not cam_brakes):
@@ -282,6 +287,9 @@ class CarController(CarControllerBase):
     stop = (self.c1_osb_armed and CC.hudControl.stopBraking and
             (CS.out.vEgo >= CCP.C1_OP_STOP_BRAKE_MIN_SPEED or keep_on))
     self.c1_ob_stop = bool(stop)
+    if self.c1_cmd_stop and not CC.hudControl.leadVisible:
+      self.c1_ob_stop = True  # commanded stop (LKA double-tap): brake as if the planner commanded a firm stop
+      return True
     return bool(lead or stop)
 
   def _c1_deepen(self, CC, CS, cam_braking: bool) -> None:
@@ -314,8 +322,40 @@ class CarController(CarControllerBase):
       self.c1_deepen_req = self.c1_cam_accel
     self.c1_deepen_req = min(max(target, self.c1_deepen_req - CCP.C1_DEEPEN_RAMP * DT_CTRL), self.c1_cam_accel)
 
+  def _c1_cmd_stop_update(self, CC, CS) -> None:
+    """LKA double-tap commands a brake-to-stop-and-hold test (C1_OP_CMD_STOP_FLAG). Two flicks of the dash LKA switch
+    within C1_LKA_DOUBLETAP_FRAMES, while OP long is active at C1_CMD_STOP_MIN_KPH..MAX with feet off and no lead, make
+    OP brake smoothly to a standstill and hold (the full-stop stages + C3 double logic), independent of the planner's
+    stop detection. Gas, brake, a lead or another double-tap ends it."""
+    CCP = CarControllerParams
+    v_kph = CS.out.vEgo * 3.6
+    lka = bool(getattr(CS, "c1_lka_on", False))
+    double_tap = False
+    if lka != self.c1_lka_prev:
+      if self.c1_lka_edge_frame is not None and self.frame - self.c1_lka_edge_frame <= CCP.C1_LKA_DOUBLETAP_FRAMES:
+        double_tap, self.c1_lka_edge_frame = True, None
+      else:
+        self.c1_lka_edge_frame = self.frame
+      self.c1_lka_prev = lka
+    if self.c1_cmd_stop and (not CC.longActive or CS.out.gasPressed or CS.out.brakePressed or CC.hudControl.leadVisible):
+      why = "gas" if CS.out.gasPressed else "brake" if CS.out.brakePressed else "lead" if CC.hudControl.leadVisible else "inactive"
+      carlog.warning(f"volvo_c1_cmdstop off ({why}) at {v_kph:.1f} km/h")
+      self.c1_cmd_stop = False
+    if double_tap and self.c1_cmd_stop_enabled:
+      if self.c1_cmd_stop:
+        self.c1_cmd_stop = False
+        carlog.warning(f"volvo_c1_cmdstop cancelled (double-tap) at {v_kph:.1f} km/h")
+      elif (CC.longActive and not CS.out.gasPressed and not CS.out.brakePressed and not CC.hudControl.leadVisible and
+            CCP.C1_CMD_STOP_MIN_KPH <= v_kph <= CCP.C1_CMD_STOP_MAX_KPH):
+        self.c1_cmd_stop = True
+        carlog.warning(f"volvo_c1_cmdstop armed (double-tap) at {v_kph:.1f} km/h: brake to a stop and hold")
+      else:
+        carlog.warning(f"volvo_c1_cmdstop double-tap ignored at {v_kph:.1f} km/h (need long active, "
+                       f"{CCP.C1_CMD_STOP_MIN_KPH:.0f}-{CCP.C1_CMD_STOP_MAX_KPH:.0f} km/h, feet off, no lead)")
+
   def _c1_hold_mode(self) -> bool:
-    return CarControllerParams.C1_FULLSTOP_HOLD or self.c1_fs_hold_armed or self.c1_c3_armed or self.c1_tko_armed
+    return (CarControllerParams.C1_FULLSTOP_HOLD or self.c1_fs_hold_armed or self.c1_c3_armed or
+            self.c1_tko_armed or self.c1_cmd_stop)
 
   def _c1_fs_go(self, stage: int, CS, why: str) -> None:
     carlog.warning(f"volvo_c1_fullstop {self.c1_fs_stage}->{stage} ({why}) at {CS.out.vEgo * 3.6:.1f} km/h")
@@ -340,6 +380,7 @@ class CarController(CarControllerBase):
       self.c1_handoff = not self.c1_c2
     if stage in (0, 5):
       self.c1_c2 = False
+      self.c1_cmd_stop = False  # a commanded stop (LKA double-tap) ends here: held out, released, or aborted
 
   def _c1_fullstop(self, CC, CS, cam_hydraulic: bool) -> None:
     """Phase C stage machine (see C1_OP_FULLSTOP_FLAG). Never drives off: it ends on the gas, the brake pedal or ACC off."""
@@ -353,13 +394,13 @@ class CarController(CarControllerBase):
       self.c1_lt_latched = self.c1_lt_latched or hold
     if self.c1_c2_end is not None and self.frame >= self.c1_c2_end:
       CS.c1_c2_hold, self.c1_c2_end = False, None
-    if not CC.longActive or CS.out.gasPressed or CS.out.brakePressed or not self.c1_fs_armed:
+    if not CC.longActive or CS.out.gasPressed or CS.out.brakePressed or not (self.c1_fs_armed or self.c1_cmd_stop):
       if s:
         self._c1_fs_go(0, CS, "gas" if CS.out.gasPressed else "brake" if CS.out.brakePressed else "released")
       return
     if s == 0:
-      if self.c1_osb_armed and self.c1_ob_active and self.c1_ob_stop and not CC.hudControl.leadVisible and not cam_hydraulic:
-        self._c1_fs_go(1, CS, "approach")
+      if (self.c1_osb_armed or self.c1_cmd_stop) and self.c1_ob_active and self.c1_ob_stop and not CC.hudControl.leadVisible and not cam_hydraulic:
+        self._c1_fs_go(1, CS, "cmd-stop approach" if self.c1_cmd_stop else "approach")
       return
     if s in (2, 3, 4) and not self.c1_c2 and self._c1_hold_mode() and not getattr(CS, "c1_cam_acc_active", True):
       self.c1_c2 = True
@@ -402,6 +443,7 @@ class CarController(CarControllerBase):
     brake mode. A stop OP would have to finish while the camera asks to drive is handed to the driver by cancelling
     stock ACC (C1_LONG_HANDOFF_SPEED); until ACC is off OP's frames keep going out, also at a standstill."""
     CCP = CarControllerParams
+    self._c1_cmd_stop_update(CC, CS)  # LKA double-tap commanded stop (arm/cancel/abort), before the braking logic below
     request_frames, mode_frames = CS.c1_stock_acc_request_frames, CS.c1_stock_acc_mode_frames
     cam_active = getattr(CS, "c1_cam_acc_active", False)
     # Capture the camera's last clean ACTIVE templates (not braking) while it is engaged, for the takeover hold replay:
@@ -416,6 +458,8 @@ class CarController(CarControllerBase):
       mode_frames = [self.c1_tpl_280] if self.c1_tpl_280 is not None else mode_frames
     plan = getattr(CC.hudControl, 'planAccel', None)
     self.c1_want = CC.actuators.accel if plan is None else max(CC.actuators.accel, float(plan) - CCP.C1_PLAN_WINDUP_MARGIN)
+    if self.c1_cmd_stop:
+      self.c1_want = min(self.c1_want, CCP.C1_CMD_STOP_DECEL)  # LKA double-tap: commanded decel to a stop (planner-independent)
     # City Safety: from the camera's collision warning its own frames reach the car untouched (volvo_c1.h refuses OP's
     # 0x160/0x280 and relays meanwhile), so OP sends none and picks up from the camera's request afterwards
     if any(int(f["FCWSomething"]) >> 1 for f in getattr(CS, "c1_fsm0_frames", [])):
@@ -634,8 +678,9 @@ class CarController(CarControllerBase):
     if self.c1_fs_stage >= 2 and CC.longActive:
       # Phase C: the camera's own stop-and-hold sequence (C1_OP_FULLSTOP_FLAG), with the 0x1B0 relay as OP's braking
       s, since = self.c1_fs_stage, self.frame - self.c1_fs_frame
-      if self.c1_c3_armed:
-        # C3: the camera sees the ECM's ACC state off from OP's stopping frames on
+      if self.c1_c3_armed or self.c1_cmd_stop:
+        # C3 (also used by the LKA double-tap commanded stop): the camera sees the ECM's ACC state off from OP's
+        # stopping frames on, so the FSM takes the stop as the driver's and doesn't fault
         sends += [create_c1_ecm_acc_off(self.packer, "ACC", f) for f in getattr(CS, "c1_ecm_acc_frames", [])]
         sends += [create_c1_ecm_acc_off(self.packer, "ECM7", f) for f in getattr(CS, "c1_ecm7_frames", [])]
       elif (s == 3 and CCP.C1_FULLSTOP_HOLD and getattr(CS, "c1_cam_acc_active", False) and

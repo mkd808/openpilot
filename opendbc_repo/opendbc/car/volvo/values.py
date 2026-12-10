@@ -211,6 +211,16 @@ class CarControllerParams:
   # stopping frames on (0x2C5 SpeedTargetACC 0, 0x2B5 byte 4 bit 0 clear; routes 00000041/42 active vs standby), as the
   # V60 port shows its camera ACC off, so it may take the stop as the driver's instead of faulting. Then the C2 hold.
   C1_OP_C3_FLAG = "/data/volvo_c1_c3"
+  # Commanded stop test (its own flag file): a double-tap of the dash LKA switch, while OP long is active at
+  # C1_CMD_STOP_MIN_KPH..C1_CMD_STOP_MAX_KPH with feet off and no lead, makes OP brake smoothly to a standstill and hold
+  # (the full-stop stages + C3 double logic), independent of the planner's stop detection. It exists to test the latch
+  # deterministically: the 3 drives on 2026-12-10 never reached standstill (planner dropped the stop / driver intervened),
+  # so the hold never armed. Driver-commanded, so no phantom braking; gas, brake, a lead or another double-tap ends it.
+  C1_OP_CMD_STOP_FLAG = "/data/volvo_c1_cmd_stop"
+  C1_CMD_STOP_DECEL = -1.3  # m/s^2: the commanded decel on the approach (below C1_FULLSTOP_PLAN_SPEED the stop-point logic takes over)
+  C1_CMD_STOP_MIN_KPH = 30.
+  C1_CMD_STOP_MAX_KPH = 45.
+  C1_LKA_DOUBLETAP_FRAMES = int(1.5 / DT_CTRL)  # two LKA-switch edges within this count = a double-tap
   C1_C2_CANCEL_FRAMES = 50  # the camera-only Cancel, while the camera is still active
   C1_C2_MAX_FRAMES = int(58. / DT_CTRL)  # before the panda's 60 s
   C1_C2_END_FRAMES = 100
