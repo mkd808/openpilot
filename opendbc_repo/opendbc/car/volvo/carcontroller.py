@@ -66,6 +66,8 @@ class CarController(CarControllerBase):
     self.c1_lt_latched = False  # v40aeb0 latch test: did BrakeHold latch during this attempt
     self.c1_tpl_160 = None  # the camera's last clean ACTIVE 0x160/0x280 (replayed in the standby hold so the brake module
     self.c1_tpl_280 = None  # latches, as it does for a real active stop; built from the standby frame it would not)
+    self.c1_tpl_fsm0 = None  # the camera's last clean ACTIVE 0x30 (route 57: the hold frame synthesized from the live frame
+    #                          carried byte4=0x5c (standby) when the camera dropped out -> the BCM let go; replay the active one
     self.c1_resync_frame = None  # eucd_p3: the frame a scoped stop drove off, within which OP re-engages the camera
     self.c1_resync_set = 0  # the Set burst to the camera, frames left
     self.c1_c2_end = None  # the frame the reported hold ends after the stage machine let go
@@ -453,6 +455,8 @@ class CarController(CarControllerBase):
       self.c1_tpl_160 = request_frames[-1]
       if mode_frames:
         self.c1_tpl_280 = mode_frames[-1]
+      if getattr(CS, "c1_fsm0_frames", None):
+        self.c1_tpl_fsm0 = CS.c1_fsm0_frames[-1]  # clean active 0x30 (byte4=0 active vs 0x5c standby) for the hold replay
     if self.c1_tko_armed and CC.longActive and not cam_active and self.c1_tpl_160 is not None:
       request_frames = [self.c1_tpl_160]  # replay the captured active templates instead of the standby frames
       mode_frames = [self.c1_tpl_280] if self.c1_tpl_280 is not None else mode_frames
@@ -699,7 +703,11 @@ class CarController(CarControllerBase):
         # hold latched then released the instant the camera went 0x8e->0x8a). Sending it now blocks the camera's 0x30 at
         # the panda so the brake module never sees ACC drop and keeps the latch. volvo_c1.h allows this at a validated
         # full-stop standstill. The brake relay is only cut once the camera is actually in standby (c2).
-        sends += [create_c1_fsm0_hold(self.packer, f) for f in getattr(CS, "c1_fsm0_frames", [])]
+        # Replay the captured clean ACTIVE 0x30 (route 00000057: the frame built from the live standby frame carried
+        # byte4=0x5c and the BCM let go the moment the camera dropped out; the active one is byte4=0). Cadence off the
+        # live frames; fall back to the live frame only if nothing was captured.
+        fsm0_src = [self.c1_tpl_fsm0] * len(CS.c1_fsm0_frames) if self.c1_tpl_fsm0 is not None else getattr(CS, "c1_fsm0_frames", [])
+        sends += [create_c1_fsm0_hold(self.packer, f) for f in fsm0_src]
         if self.c1_c2:
           self.c1_bt_relay_until = -1
     for frame in request_frames:
@@ -787,8 +795,9 @@ class CarController(CarControllerBase):
     # keep pushing the camera to standby: its copy of the car's buttons, pressed Cancel
     out += [create_c1_cancel(self.packer, f, bus=2) for f in getattr(CS, "c1_button_frames", [])]
     if cam_standby:
-      # with the camera standby OP supplies the car's ACC-active 0x30 (the panda validates it against the live frame, so
-      # it stays based on that, only ACCStatusActive set). The 0x160/0x280 command frames use the captured active
-      # templates instead (above), which is what makes the brake module latch the hold.
-      out += [create_c1_fsm0_hold(self.packer, f) for f in getattr(CS, "c1_fsm0_frames", [])]
+      # with the camera standby OP supplies the car's ACC-active 0x30 from the captured clean active frame (byte4=0, not
+      # the standby 0x5c), the same reason the 0x160/0x280 use the captured active templates: that is what makes the brake
+      # module latch the hold (route 00000057).
+      fsm0_src = [self.c1_tpl_fsm0] * len(CS.c1_fsm0_frames) if self.c1_tpl_fsm0 is not None else getattr(CS, "c1_fsm0_frames", [])
+      out += [create_c1_fsm0_hold(self.packer, f) for f in fsm0_src]
     return out

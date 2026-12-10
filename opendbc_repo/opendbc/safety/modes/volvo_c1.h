@@ -229,6 +229,11 @@ static uint32_t volvo_c1_relay_ts = 0U;
 // the car (bus 0) with only that bit set, and only while the camera reports ACC active (byte 7 bit 2). While OP
 // relays it, the camera's own FSM0 isn't forwarded to the car.
 static VolvoC1CamFrames volvo_c1_fsm0_frames;
+// The camera's last clean ACTIVE 0x30 (route 00000057: in the hold OP must replay this, not the live standby frame whose
+// byte 4 reads 0x5c and makes the brake module let go). Captured while the camera reports ACC active with no cancel/fault.
+static uint8_t volvo_c1_fsm0_active[8];
+static bool volvo_c1_fsm0_active_valid = false;
+static uint32_t volvo_c1_fsm0_active_ts = 0U;
 // C3: the ECM's ACC state for the camera, as the V60 port shows its camera ACC off for OP's stop. The car's 0x2C5 (ACC:
 // SpeedTargetACC, 0 while ACC is off) and 0x2B5 (ECM7, byte 4 bit 0 set while ACC is active), routes 00000041/42.
 #define VOLVO_C1_ECM_ACC 0x2C5U
@@ -424,17 +429,27 @@ static void volvo_c1_tko_update(void) {
 
 // OP's 0x30 for the car in the hold: the camera's standby frame with only ACCStatusActive set and its cancel reason
 // (byte 3) cleared
+static bool volvo_c1_fsm0_frame_match(const CANPacket_t *msg, const uint8_t *cam) {
+  // OP's hold frame = a camera ACTIVE 0x30 (byte 7 bit 1 on) with ACCStatusActive (bit 2) set and the cancel reason
+  // (byte 3) cleared; every other byte identical, so it carries the active byte 4 = 0, not the standby 0x5c
+  bool same = (msg->data[3] == 0U) && (msg->data[7] == (cam[7] | 0x04U)) && ((cam[7] & 0x02U) != 0U);
+  for (uint8_t byte = 0U; byte < 7U; byte++) {
+    same = same && ((byte == 3U) || (msg->data[byte] == cam[byte]));
+  }
+  return same;
+}
+
 static bool volvo_c1_fsm0_hold_ok(const CANPacket_t *msg) {
   bool ok = false;
   for (uint8_t i = 0U; i < VOLVO_C1_CAM_FRAMES; i++) {
     if (volvo_c1_cam_frame_fresh(&volvo_c1_fsm0_frames, i)) {
-      const uint8_t *cam = volvo_c1_fsm0_frames.data[i];
-      bool same = (msg->data[3] == 0U) && (msg->data[7] == (cam[7] | 0x04U)) && ((cam[7] & 0x02U) != 0U);
-      for (uint8_t byte = 0U; byte < 7U; byte++) {
-        same = same && ((byte == 3U) || (msg->data[byte] == cam[byte]));
-      }
-      ok = ok || same;
+      ok = ok || volvo_c1_fsm0_frame_match(msg, volvo_c1_fsm0_frames.data[i]);
     }
+  }
+  // also accept the captured clean ACTIVE 0x30 (route 00000057): in the hold the live frames have gone to standby, so OP
+  // replays the active one and the brake module keeps the latch. Bounded to VOLVO_C1_C2_MAX_US since the last active frame.
+  if (volvo_c1_fsm0_active_valid && volvo_c1_recent(volvo_c1_fsm0_active_valid, volvo_c1_fsm0_active_ts, VOLVO_C1_C2_MAX_US)) {
+    ok = ok || volvo_c1_fsm0_frame_match(msg, volvo_c1_fsm0_active);
   }
   return ok;
 }
@@ -560,6 +575,11 @@ static void volvo_c1_rx_hook(const CANPacket_t *msg) {
     // Signals: ACCStatusOnOff (bit 57), ACCStatusActive (bit 58)
     acc_main_on = GET_BIT(msg, 57U);
     const bool active = GET_BIT(msg, 58U);
+    if (active && acc_main_on && (msg->data[3] == 0U)) {  // capture a clean active 0x30 to replay in the hold (byte4=0)
+      for (uint8_t b = 0U; b < 8U; b++) { volvo_c1_fsm0_active[b] = msg->data[b]; }
+      volvo_c1_fsm0_active_valid = true;
+      volvo_c1_fsm0_active_ts = microsecond_timer_get();
+    }
     const bool slow = vehicle_speed.max < (VOLVO_C1_FULLSTOP_KPH * VEHICLE_SPEED_FACTOR / 3.6f);
     if (volvo_c1_acc_active && !active && volvo_c1_brake_test && controls_allowed && slow && volvo_c1_fullstop_recent()) {
       volvo_c1_c2_hold = true;  // the camera in standby right after OP's own stop: OP holds (see VOLVO_C1_C2_MAX_US)
