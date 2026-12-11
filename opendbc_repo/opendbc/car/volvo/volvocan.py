@@ -104,9 +104,12 @@ def create_c1_acc_request(packer, stock_fsm2: dict, accel: float, brake: bool | 
 def create_c1_fullstop_request(packer, stock_fsm2: dict, accel: float, flag_a: bool, flag_b: bool):
   """Phase C: 0x160 as the camera sends it at its own standstill, the stopping bit (byte 0 bit 3) set, flags A/B as given.
   Byte 2 bit 1 (the camera's ACC-not-active marker, never set while its ACC is active or holding) is cleared: in the hold
-  the camera goes to standby and sets it, and the brake module dropped the hold 70 ms after OP's copy carried it (route 5d)."""
+  the camera goes to standby and sets it, and the brake module dropped the hold 70 ms after OP's copy carried it (route 5d).
+  Byte 3 bit 7 (Byte_3_b7_3 0x10) is cleared too: another standby marker (never set in 70k active/holding frames); routes
+  5e/5f the camera set it going to standby, OP's copy carried it and the brake module dropped the hold 90-110 ms later."""
   values = {**stock_fsm2, "Byte_0": int(stock_fsm2["Byte_0"]) | 0x08,
             "Byte_2_b4_0": int(stock_fsm2["Byte_2_b4_0"]) & ~0x02,
+            "Byte_3_b7_3": int(stock_fsm2["Byte_3_b7_3"]) & ~0x10,
             "ACC_AccelRequest": min(max(accel, CarControllerParams.C1_ACCEL_REQUEST_MIN), 0.),
             "ACC_BrakeRequest": int(flag_a), "ACC_BrakeRequest_B": int(flag_b)}
   return packer.make_can_msg("FSM2", 0, values)

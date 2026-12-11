@@ -74,6 +74,7 @@ class CarController(CarControllerBase):
     self.c1_resync_set = 0  # the Set burst to the camera, frames left
     self.c1_c2_end = None  # the frame the reported hold ends after the stage machine let go
     self.c1_c2_failed = False  # stage 5 came after the camera's standby: nothing more to send
+    self.c1_c3_frame = None  # the last frame OP sent the camera C3's masked ECM frames in a stop (starts the C3 tail)
     self.c1_ob_stop = False  # this frame OP may brake for a stop
     self.c1_ob_check_frame = None
     self.c1_ob_active = False  # OP's planner brakes, or ramps back out of it
@@ -146,6 +147,7 @@ class CarController(CarControllerBase):
     self._c1_resume_buttons(CC, CS, can_sends)
     if self.CP.openpilotLongitudinalControl:
       can_sends.extend(self._c1_longitudinal(CC, CS))
+      self._c1_c3_tail(CS, can_sends)  # keep the camera's view masked a few seconds after the hold ends (routes 5e/5f)
       self._c1_resync(CC, CS, can_sends)  # re-engage the camera above 33 km/h after a scoped stop (eucd_p3)
 
     new_actuators = actuators.as_builder()
@@ -361,6 +363,30 @@ class CarController(CarControllerBase):
       else:
         carlog.warning(f"volvo_c1_cmdstop double-tap ignored at {v_kph:.1f} km/h (need long active, "
                        f"{CCP.C1_CMD_STOP_MIN_KPH:.0f}-{CCP.C1_CMD_STOP_MAX_KPH:.0f} km/h, feet off, no lead)")
+
+  def _c1_c3_mode(self) -> bool:
+    """C3 (the camera shown the ECM's ACC off) for every hold that lets the camera go to standby, not only the C3 flag and
+    the commanded stop: route 5f's planner stop held without it and the camera saw the ECM's hold flag (0xB1) unmasked."""
+    return (CarControllerParams.C1_FULLSTOP_HOLD or self.c1_fs_hold_armed or self.c1_c3_armed or self.c1_cmd_stop)
+
+  def _c1_c3_tail(self, CS, can_sends) -> None:
+    """C3 tail (C1_C3_TAIL_FRAMES): once the hold ends OP stops its stop frames, but the ECM's 0x145 hold flag (0xB1) stays
+    up ~3 s and the camera, in standby, stored a fault on it that locked ACC out for the drive (routes 5e/5f). So the
+    camera keeps getting the masked ECM frames and the 0x1B0 relay until the tail ends: the time, the camera's ACC
+    back on, the car moving off or the collision warning. A dropped hold then fails like route 5d (resumable)."""
+    CCP = CarControllerParams
+    if self.c1_c3_frame is None or self.c1_c3_frame == self.frame:
+      return
+    if (self.frame - self.c1_c3_frame > CCP.C1_C3_TAIL_FRAMES or getattr(CS, "c1_cam_acc_active", False) or
+        CS.out.vEgo > CCP.C1_C3_TAIL_MAX_SPEED or self.c1_cam_alert_frame is not None):
+      carlog.warning(f"volvo_c1_c3_tail end after {(self.frame - self.c1_c3_frame) * DT_CTRL:.1f} s at {CS.out.vEgo * 3.6:.1f} km/h")
+      self.c1_c3_frame = None
+      return
+    can_sends += [create_c1_ecm_acc_off(self.packer, "ACC", f) for f in getattr(CS, "c1_ecm_acc_frames", [])]
+    can_sends += [create_c1_ecm_acc_off(self.packer, "ECM7", f) for f in getattr(CS, "c1_ecm7_frames", [])]
+    can_sends += [create_c1_ecm_acc_off(self.packer, "ECM3", f) for f in getattr(CS, "c1_ecm3_frames", [])]
+    if not any(addr == 0x1B0 and bus == 2 for addr, _, bus in can_sends):
+      can_sends += [create_c1_brake_relay(self.packer, f) for f in getattr(CS, "c1_brake_msg_frames", [])]
 
   def _c1_hold_mode(self) -> bool:
     return (CarControllerParams.C1_FULLSTOP_HOLD or self.c1_fs_hold_armed or self.c1_c3_armed or
@@ -692,12 +718,13 @@ class CarController(CarControllerBase):
     if self.c1_fs_stage >= 2 and CC.longActive:
       # Phase C: the camera's own stop-and-hold sequence (C1_OP_FULLSTOP_FLAG), with the 0x1B0 relay as OP's braking
       s, since = self.c1_fs_stage, self.frame - self.c1_fs_frame
-      if self.c1_c3_armed or self.c1_cmd_stop:
-        # C3 (also used by the LKA double-tap commanded stop): the camera sees the ECM's ACC state off from OP's
-        # stopping frames on, so the FSM takes the stop as the driver's and doesn't fault
+      if self._c1_c3_mode():
+        # C3 (every standby hold: the C3 flag, the AEB-on hold, the LKA double-tap commanded stop): the camera sees the
+        # ECM's ACC state off from OP's stopping frames on, so the FSM takes the stop as the driver's and doesn't fault
         sends += [create_c1_ecm_acc_off(self.packer, "ACC", f) for f in getattr(CS, "c1_ecm_acc_frames", [])]
         sends += [create_c1_ecm_acc_off(self.packer, "ECM7", f) for f in getattr(CS, "c1_ecm7_frames", [])]
         sends += [create_c1_ecm_acc_off(self.packer, "ECM3", f) for f in getattr(CS, "c1_ecm3_frames", [])]
+        self.c1_c3_frame = self.frame
       elif (s == 3 and CCP.C1_FULLSTOP_HOLD and getattr(CS, "c1_cam_acc_active", False) and
             since < CCP.C1_C2_CANCEL_FRAMES):
         # C2: the car's own button frames pressed Cancel, to the camera only, so it goes to standby

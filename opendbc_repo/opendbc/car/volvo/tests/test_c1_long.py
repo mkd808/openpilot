@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from opendbc.can import CANPacker, CANParser
-from opendbc.car import Bus, structs
+from opendbc.car import DT_CTRL, Bus, structs
 from opendbc.car.volvo.carcontroller import CarController
 from opendbc.car.volvo.eucd_params import LongMode
 from opendbc.car.volvo.interface import CarInterface
@@ -146,7 +146,7 @@ class Drive:
   def step(self, accel, request=FSM2_DRIVE, mode=FSM4_DRIVE_FRAME, long_active=True, enabled=True, standstill=False, v_ego=20.,
            lka=False, lead=False, gas=False, brake_msg=None, fsm0=None, a_ego=0., lead_braking=None, stop_braking=False,
            stop_decel=0., plan_ahead=0., plan_accel=None, stopped_lead_decel=0., signal_ahead=0., brake_hold=False,
-           resume=False, brake=False, cam_active=True, button=None, ecm=False, feed_speed=False):
+           resume=False, brake=False, cam_active=True, button=None, ecm=False, feed_speed=False, ecm3=ECM3_HOLD):
     if feed_speed:
       for _ in range(3):
         lib.safety_rx_hook(packet(CANPacker(DBC).make_can_msg('VehicleSpeed1', 0, {'VehicleSpeed': (0. if standstill else v_ego) * 3.6})))
@@ -161,7 +161,7 @@ class Drive:
     if ecm:
       lib.safety_rx_hook(packet((0x2C5, ECM_ACC_ON, 0)))
       lib.safety_rx_hook(packet((0x2B5, ECM7_ON, 0)))
-      lib.safety_rx_hook(packet((0x145, ECM3_HOLD, 0)))
+      lib.safety_rx_hook(packet((0x145, ecm3, 0)))
     buttons = [structs.CarState.ButtonEvent(pressed=True, type=structs.CarState.ButtonEvent.Type.resumeCruise)] if resume else []
     out = structs.CarState.new_message(standstill=standstill, vEgo=0. if standstill else v_ego, gasPressed=gas, aEgo=a_ego,
                                        brakePressed=brake, buttonEvents=buttons).as_reader()
@@ -175,7 +175,7 @@ class Drive:
                          c1_cam_acc_active=cam_active, c1_c2_hold=self.c2_hold,
                          c1_ecm_acc_frames=[parse("ACC", 0x2C5, 17, ECM_ACC_ON)] if ecm else [],
                          c1_ecm7_frames=[parse("ECM7", 0x2B5, 25, ECM7_ON)] if ecm else [],
-                         c1_ecm3_frames=[parse("ECM3", 0x145, 50, ECM3_HOLD)] if ecm else [])
+                         c1_ecm3_frames=[parse("ECM3", 0x145, 50, ecm3)] if ecm else [])
     cc = structs.CarControl.new_message(longActive=long_active, enabled=enabled)
     cc.actuators.accel = accel
     cc.hudControl.leadVisible = lead
@@ -1391,11 +1391,10 @@ def to_c2(drive):
     c2_stop(drive, v_ego=0.5)
   c2_stop(drive, standstill=True)
   assert drive.cc.c1_fs_stage == 3 and drive.c2_hold
-  cancels = [d for a, d, b in drive.cancels if b == 2 and d[7] == 0x10]
   for _ in range(9):
     c2_stop(drive, standstill=True)
-    cancels += [d for a, d, b in drive.cancels if b == 2 and d[7] == 0x10]
-  assert cancels and not [c for c in drive.cancels if c[2] == 0]  # the camera only
+  # every standby hold runs C3 now (routes 5e/5f), so no camera-only Cancel: the camera goes to standby on its own
+  assert drive.cc._c1_c3_mode() and not drive.cancels
   out = stop_brake(drive, 1, standstill=True, fsm0=FSM0_STANDBY, cam_active=False)
   assert drive.cc.c1_c2 and lib.get_controls_allowed()
   held = [d for a, d, b in drive.relays if a == FSM0_ID]
@@ -1863,3 +1862,148 @@ def test_cmd_stop_holds_through_a_lead_at_the_standstill(cmd_stop_flag):
   for _ in range(200):
     cmd_step(drive, standstill=True, fsm0=FSM0_STANDBY, cam_active=False, brake_hold=True, lead=True)
   assert drive.cc.c1_cmd_stop and drive.cc.c1_fs_stage == 4 and drive.cc.c1_c2
+
+
+# The hold on a REAL clock (10 ms a frame): the frozen test clock hid route 5d's byte-4 race, as every captured frame stayed
+# "fresh" forever. Route 5d's own frames, the camera in standby the whole hold, every OP frame panda-validated in step().
+FSM4_STANDBY_5D = bytes.fromhex("4000000000fcdc00")  # the camera's 0x280 in standby: SpeedTarget 252
+BRAKE_HOLD_5D = bytes.fromhex("fcb1e1000076c000")  # 0x1B0 holding: status 1, hold bit (byte 2 bit 6), pressure 0xb1
+FSM0_STANDBY_20 = bytes.fromhex("b1906f102000639a")
+
+
+@pytest.mark.parametrize("seconds", [12, 60, 190])
+def test_hold_stays_at_0_on_a_real_clock(cmd_stop_flag, seconds):
+  drive = Drive(param=50)
+  t = [1_000_000]
+
+  def tick(**kwargs):
+    t[0] += 10_000
+    lib.set_timer(t[0])
+    return cmd_step(drive, **kwargs)
+
+  double_tap(drive, v_ego=10.)
+  for i in range(200):
+    tick(v_ego=6., request=FSM2_STOP_5D, fsm0=(FSM0_ACTIVE_00, FSM0_ACTIVE_5C)[i % 2])
+  tick(v_ego=0.5, request=FSM2_STOP_5D, fsm0=FSM0_ACTIVE_5C)
+  lib.safety_rx_hook(packet((FSM0_ID, FSM0_ACTIVE_00, 2)))  # route 5d's race: the panda's last active frame is the other one
+  tick(standstill=True, request=FSM2_STOP_5D, fsm0=FSM0_ACTIVE_00, brake_msg=BRAKE_HOLD_5D, brake_hold=True)
+  assert drive.cc.c1_fs_stage == 3
+
+  car_0x30, flipped = [], []
+  for i in range(int(seconds / DT_CTRL)):
+    out = tick(standstill=True, request=FSM2_STANDBY_5D, mode=FSM4_STANDBY_5D, fsm0=(FSM0_STANDBY_5D, FSM0_STANDBY_20)[i % 2],
+               cam_active=False, brake_msg=BRAKE_HOLD_5D, brake_hold=True)
+    sent = fsm0_hold_sent(drive)
+    car_0x30 += sent
+    # what the brake module sees: OP's frames only, all ACC active, none of the camera's standby ones forwarded
+    ok = (lib.get_controls_allowed() and drive.c2_hold and drive.cc.c1_c2 and sent and all(d[7] == 0x9e and d[3] == 0 for d in sent)
+          and out[FSM2][2] & 0x02 == 0 and lib.safety_fwd_hook(2, FSM0_ID) == -1 and lib.safety_fwd_hook(2, FSM2) == -1
+          and lib.safety_fwd_hook(2, FSM4) == -1 and (i < 150 or drive.cc.c1_fs_stage == 4))
+    if not ok:
+      flipped.append(i * DT_CTRL)
+  assert not flipped, f"hold flipped at {flipped[:5]} s"
+  assert drive.cc.c1_fs_stage == 4 and fs_bits(out) == (True, False, True, 0)  # stopping bit, flag A off, B on, request 0
+  assert {d[4] for d in car_0x30} == {0x00, 0x5c}  # the active byte-4 toggle, as the camera sends it
+  relayed = [d for a, d, b in drive.relays if a == BRAKE_MSGS and b == 2]
+  assert relayed and relayed[-1][2] & 0x40 == 0  # the camera never sees the brake module holding
+
+
+# Routes 5e/5f (64ec10babc): the hold latched for 1.3-1.5 s, then the camera's standby leaked again and the camera locked ACC out.
+FSM2_STOP_5F = bytes.fromhex("9000df5427d001bf")  # the camera's 0x160 at the stop, active (byte 3 bit 7 clear)
+FSM2_STANDBY_5F = bytes.fromhex("9000dfd427d001bf")  # ... going to standby: byte 3 bit 7 set
+ECM3_RELEASE_5F = bytes.fromhex("b11068fc86e0f1fe")  # 0x145 as the hold drops: byte0 bit 4 (0xB1), up ~3 s
+BRAKE_STOPPED_5F = bytes.fromhex("fc8fa100005fc000")  # 0x1B0 after the hold dropped: status 1, no hold bit
+
+
+def test_hold_request_hides_the_camera_standby_bit_byte3(cmd_stop_flag):
+  # 0x160 byte 3 bit 7: the camera set it going to standby, OP's copy carried it and the brake module let go 90-110 ms later
+  drive = Drive(param=50)
+  double_tap(drive, v_ego=10.)
+  for _ in range(200):
+    cmd_step(drive, v_ego=6., request=FSM2_STOP_5F)
+  cmd_step(drive, v_ego=0.5, request=FSM2_STOP_5F)
+  out = cmd_step(drive, standstill=True, request=FSM2_STOP_5F)
+  assert drive.cc.c1_fs_stage == 3 and out[FSM2][3] & 0x80 == 0
+  bad = bytearray(out[FSM2])
+  bad[3] |= 0x80
+  assert not lib.safety_tx_hook(packet((FSM2, bytes(bad), 0)))  # OP can't invent the camera's standby marker
+  for _ in range(300):
+    out = cmd_step(drive, standstill=True, request=FSM2_STANDBY_5F, fsm0=FSM0_STANDBY_5D, cam_active=False, brake_hold=True)
+    assert out[FSM2][3] & 0x80 == 0 and out[FSM2][2] & 0x02 == 0  # panda-accepted in step()
+  assert drive.cc.c1_fs_stage == 4
+
+
+def test_planner_hold_runs_c3(monkeypatch):
+  # route 5f: a planner stop with the AEB-on hold toggle held without C3, so the ECM's 0xB1 reached the camera unmasked
+  import opendbc.car.volvo.carcontroller as carcontroller
+  flags = (CarControllerParams.C1_OP_STOP_BRAKE_FLAG, CarControllerParams.C1_OP_FULLSTOP_FLAG,
+           CarControllerParams.C1_OP_FULLSTOP_HOLD_FLAG)
+  monkeypatch.setattr(carcontroller.os.path, "exists", lambda path: path in flags)
+  assert not CarControllerParams.C1_FULLSTOP_HOLD
+  drive = Drive(param=50)
+  for _ in range(200):
+    c3_step(drive, v_ego=6.)
+  assert not ecm_sent(drive)
+  c3_step(drive, v_ego=0.5)
+  c3_step(drive, v_ego=0.5)
+  assert drive.cc.c1_fs_stage == 2 and dict(ecm_sent(drive)) and ecm3_sent(drive)[-1][0] & 0x18 == 0
+
+
+def test_c3_tail_masks_the_ecm_hold_flag_after_the_hold_drops(cmd_stop_flag):
+  # routes 5e/5f: the hold dropped, OP stopped C3 and the camera (standby) saw the ECM's 0xB1 for ~3 s -> it stored
+  # 0x30 byte3 = 0x08 and refused ACC for the drive. OP keeps masking it, and the panda allows that without controls.
+  drive = Drive(param=50)
+  t = [1_000_000]
+
+  def tick(**kwargs):
+    t[0] += 10_000
+    lib.set_timer(t[0])
+    return cmd_step(drive, **kwargs)
+
+  double_tap(drive, v_ego=10.)
+  for _ in range(200):
+    tick(v_ego=6.)
+  tick(v_ego=0.5)
+  tick(v_ego=0.5, fsm0=FSM0_STANDBY, cam_active=False)
+  for _ in range(200):
+    tick(standstill=True, fsm0=FSM0_STANDBY, cam_active=False, brake_hold=True)
+  assert drive.cc.c1_fs_stage == 4 and ecm3_sent(drive)
+
+  # the hold drops; openpilot disengages (controlsMismatch) and the panda drops the controls
+  tick(standstill=True, fsm0=FSM0_STANDBY, cam_active=False, ecm3=ECM3_RELEASE_5F, brake_msg=BRAKE_STOPPED_5F)
+  assert drive.cc.c1_fs_stage == 5
+  masked, relayed = [], 0
+  for i in range(int(4.5 / DT_CTRL)):
+    tick(standstill=True, fsm0=FSM0_STANDBY, cam_active=False, ecm3=ECM3_RELEASE_5F, brake_msg=BRAKE_STOPPED_5F,
+         long_active=False, enabled=i < 50)
+    masked += ecm3_sent(drive)  # every one tx-validated by the panda in step()
+    relayed += any(a == BRAKE_MSGS and b == 2 for a, _, b in drive.relays)
+  assert not lib.get_controls_allowed() and not drive.c2_hold
+  assert len(masked) >= 440 and all(d[0] == 0xA1 and d[6:] == ECM3_RELEASE_5F[6:] for d in masked)
+  assert relayed >= 440 and lib.safety_fwd_hook(0, 0x145) == -1  # the car's own 0xB1 stays off the camera
+
+  # the tail ends: OP stops after C1_C3_TAIL_FRAMES, and the panda refuses it once VOLVO_C1_C3_TAIL_US is over
+  for _ in range(200):
+    tick(standstill=True, fsm0=FSM0_STANDBY, cam_active=False, ecm3=ECM3_RELEASE_5F, long_active=False, enabled=False)
+  assert not ecm3_sent(drive) and drive.cc.c1_c3_frame is None
+  masked_frame = bytes([ECM3_RELEASE_5F[0] & 0xE7]) + ECM3_RELEASE_5F[1:]
+  assert not lib.safety_tx_hook(packet((0x145, masked_frame, 2)))
+
+
+def test_c3_tail_ends_when_the_camera_comes_back(cmd_stop_flag):
+  drive = Drive(param=50)
+  double_tap(drive, v_ego=10.)
+  for _ in range(200):
+    cmd_step(drive, v_ego=6.)
+  cmd_step(drive, v_ego=0.5)
+  cmd_step(drive, v_ego=0.5, fsm0=FSM0_STANDBY, cam_active=False)
+  for _ in range(200):
+    cmd_step(drive, standstill=True, fsm0=FSM0_STANDBY, cam_active=False, brake_hold=True)
+  cmd_step(drive, standstill=True, fsm0=FSM0_STANDBY, cam_active=False, ecm3=ECM3_RELEASE_5F)
+  assert drive.cc.c1_fs_stage == 5
+  cmd_step(drive, standstill=True, fsm0=FSM0_STANDBY, cam_active=False, ecm3=ECM3_RELEASE_5F, long_active=False)
+  assert ecm3_sent(drive)
+  cmd_step(drive, standstill=True, fsm0=FSM0_ACTIVE, ecm3=ECM3_RELEASE_5F, long_active=False)  # the camera's ACC is back
+  assert not ecm3_sent(drive) and drive.cc.c1_c3_frame is None
+  masked_frame = bytes([ECM3_RELEASE_5F[0] & 0xE7]) + ECM3_RELEASE_5F[1:]
+  assert not lib.safety_tx_hook(packet((0x145, masked_frame, 2)))

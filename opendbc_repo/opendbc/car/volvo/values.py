@@ -217,6 +217,12 @@ class CarControllerParams:
   # stopping frames on (0x2C5 SpeedTargetACC 0, 0x2B5 byte 4 bit 0 clear; routes 00000041/42 active vs standby), as the
   # V60 port shows its camera ACC off, so it may take the stop as the driver's instead of faulting. Then the C2 hold.
   C1_OP_C3_FLAG = "/data/volvo_c1_c3"
+  # C3 tail: after the hold ends (stage 5/0, controls dropped) OP keeps masking the ECM's ACC state (0x2C5/0x2B5/0x145) and
+  # relaying 0x1B0 to the camera for this long. Routes 5e/5f: the ECM raised 0x145 byte0 bit 4 (0xB1) as the hold dropped and
+  # kept it ~3 s; unmasked, the camera stored 0x30 byte3 = 0x08 and refused ACC for the rest of the drive (route 5d, which
+  # only saw 0xA9, stayed resumable). volvo_c1.h allows it VOLVO_C1_C3_TAIL_US after OP's last C3 frame in the hold.
+  C1_C3_TAIL_FRAMES = int(5. / DT_CTRL)
+  C1_C3_TAIL_MAX_SPEED = 4 * CV.KPH_TO_MS  # under the panda's VOLVO_C1_FULLSTOP_KPH (5 km/h)
   # Commanded stop test (its own flag file): a double-tap of the dash LKA switch, while OP long is active at
   # C1_CMD_STOP_MIN_KPH..C1_CMD_STOP_MAX_KPH with feet off and no lead, makes OP brake smoothly to a standstill and hold
   # (the full-stop stages + C3 double logic), independent of the planner's stop detection. It exists to test the latch
