@@ -1048,6 +1048,147 @@ class TestVolvoC1Fsm3Mask(unittest.TestCase):
     self.assertNotEqual(-1, lib.safety_fwd_hook(2, FSM3))
 
 
+FSM5 = 0x355
+FSM5_ACTIVE = bytes.fromhex("cb2f000808aa2000")  # route 65 at the standstill, camera active: byte 0 0xCB, byte 2 speed 0
+FSM5_STANDBY = bytes.fromhex("cf2f000808552000")  # 105.768: ACC on but not engaged (byte 0 bit 2), byte 5 alternates 0x55/0xAA
+FSM5_REPLAY_A = bytes.fromhex("cb2f000808552000")  # OP's copy of the standby frame: byte 0 the active 0xCB
+FSM5_REPLAY_B = bytes.fromhex("cb2f000808aa2000")
+
+
+class TestVolvoC1Fsm5Replay(unittest.TestCase):
+  _cam = TestVolvoC1Hold._cam
+  _speed = TestVolvoC1Hold._speed
+  _tx = TestVolvoC1Hold._tx
+  _stop = TestVolvoC1Hold._stop
+  _hold = TestVolvoC1Hold._hold
+  _keep_sending = TestVolvoC1Hold._keep_sending
+  _ecm = TestVolvoC1EcmExit._ecm
+  _standby_frames = TestVolvoC1EcmExit._standby_frames
+  _gas = TestVolvoC1EcmExit._gas
+  _gas_exit = TestVolvoC1EcmExit._gas_exit
+
+  def setUp(self):
+    TestVolvoC1Hold.setUp(self)
+    self._fsm5(FSM5_ACTIVE)  # captured while the camera's ACC is active
+    self._ecm()  # the ECM has ACC engaged
+
+  def _fsm5(self, dat=FSM5_STANDBY):
+    lib.safety_rx_hook(packet((FSM5, dat, 2)))
+
+  def test_replayed_in_the_hold(self):
+    self._hold()
+    self._fsm5()
+    self.assertTrue(self._tx(FSM5, FSM5_REPLAY_A))
+    self.assertEqual(-1, lib.safety_fwd_hook(2, FSM5))  # the camera's "not engaged" stays off the ECM
+    self._fsm5(FSM5_STANDBY[:5] + bytes([0xAA]) + FSM5_STANDBY[6:])
+    self.assertTrue(self._tx(FSM5, FSM5_REPLAY_B))
+
+  def test_replayed_in_the_stop(self):
+    self._stop()  # OP's stopping frame opens the window before the hold
+    self._fsm5()
+    self.assertTrue(self._tx(FSM5, FSM5_REPLAY_A))
+
+  def test_byte5_alternates(self):
+    self._hold()
+    self._fsm5()
+    self.assertTrue(self._tx(FSM5, FSM5_REPLAY_A))
+    self.assertFalse(self._tx(FSM5, FSM5_REPLAY_A))  # the same parity twice
+    self.assertFalse(self._tx(FSM5, FSM5_REPLAY_A[:5] + bytes([0x00]) + FSM5_REPLAY_A[6:]))  # only 0x55/0xAA
+    self.assertTrue(self._tx(FSM5, FSM5_REPLAY_B))
+    self.assertTrue(self._tx(FSM5, FSM5_REPLAY_A))
+    lib.set_timer(1_000_000 + 300_000)  # past OP's last copy: either value starts it again
+    self._ecm()
+    self._keep_sending()
+    self._fsm5()
+    self.assertTrue(self._tx(FSM5, FSM5_REPLAY_A))
+
+  def test_only_the_active_byte0(self):
+    self._hold()
+    self._fsm5()
+    self.assertFalse(self._tx(FSM5, FSM5_STANDBY[:5] + bytes([0xAA]) + FSM5_STANDBY[6:]))  # never the standby 0xCF
+    self.assertFalse(self._tx(FSM5, bytes([0xC0]) + FSM5_REPLAY_A[1:]))
+    self.assertFalse(self._tx(FSM5, FSM5_REPLAY_A[:2] + bytes([0x05]) + FSM5_REPLAY_A[3:]))  # the camera's speed unchanged
+    self.assertFalse(self._tx(FSM5, FSM5_REPLAY_A[:4] + bytes([0x0A]) + FSM5_REPLAY_A[5:]))  # and its road sign
+    self.assertTrue(self._tx(FSM5, FSM5_REPLAY_A))
+
+  def test_needs_a_captured_active_frame(self):
+    TestVolvoC1Hold.setUp(self)  # a fresh drive: no 0x355 seen while the camera was active
+    self._ecm()
+    self._hold()
+    self._fsm5()
+    self.assertFalse(self._tx(FSM5, FSM5_REPLAY_A))
+    self.assertNotEqual(-1, lib.safety_fwd_hook(2, FSM5))
+
+  def test_not_captured_from_a_standby_camera(self):
+    self._hold()  # the camera in standby
+    other = bytes([0xC3]) + FSM5_STANDBY[1:]  # byte 0 bit 2 clear, but the camera's ACC isn't active: not captured
+    self._fsm5(other)
+    self.assertFalse(self._tx(FSM5, other))
+    self.assertTrue(self._tx(FSM5, FSM5_REPLAY_A))  # still the active 0xCB from before the standby
+
+  def test_needs_a_fresh_camera_frame(self):
+    self._hold()
+    lib.set_timer(1_000_000 + 150_000)
+    self._keep_sending()
+    self._ecm()
+    self.assertFalse(self._tx(FSM5, FSM5_REPLAY_A))  # no camera frame in the last 100 ms
+    self._fsm5()
+    self.assertTrue(self._tx(FSM5, FSM5_REPLAY_A))
+
+  def test_not_once_the_ecm_dropped(self):
+    self._hold()
+    self._fsm5()
+    self.assertTrue(self._tx(FSM5, FSM5_REPLAY_A))
+    self._ecm(ECM3_DROPPED)  # route 66: the ECM dropped ACC first, the camera's 0x355 follows as in stock
+    self._fsm5()
+    self.assertFalse(self._tx(FSM5, FSM5_REPLAY_B))
+    self.assertNotEqual(-1, lib.safety_fwd_hook(2, FSM5))
+
+  def test_not_outside_the_stop(self):
+    self._fsm5()
+    self.assertFalse(self._tx(FSM5, FSM5_REPLAY_A))  # controls, but no stop of OP's
+    self.assertNotEqual(-1, lib.safety_fwd_hook(2, FSM5))
+
+  def test_not_without_the_brake_test(self):
+    self.assertEqual(0, lib.set_safety_hooks(VOLVO, C1_BRAKE_TEST & ~32))
+    lib.init_tests()
+    lib.set_controls_allowed(True)
+    self._cam(FSM0_ACTIVE)
+    self._fsm5(FSM5_ACTIVE)
+    self._fsm5()
+    self.assertFalse(self._tx(FSM5, FSM5_REPLAY_A))
+    self.assertNotEqual(-1, lib.safety_fwd_hook(2, FSM5))
+
+  def test_replayed_in_the_ecm_exit(self):
+    self._gas_exit()
+    self._fsm5()
+    self.assertTrue(self._tx(FSM5, FSM5_REPLAY_A))  # no controls: the exit window
+    self.assertEqual(-1, lib.safety_fwd_hook(2, FSM5))
+    self._ecm(ECM3_DROPPED)
+    self._fsm5()
+    self.assertFalse(self._tx(FSM5, FSM5_REPLAY_B))
+    self.assertNotEqual(-1, lib.safety_fwd_hook(2, FSM5))
+
+  def test_forwarded_when_op_stops_sending(self):
+    self._hold()
+    self._fsm5()
+    self.assertTrue(self._tx(FSM5, FSM5_REPLAY_A))
+    self.assertEqual(-1, lib.safety_fwd_hook(2, FSM5))
+    lib.set_timer(1_000_000 + 300_000)  # 0.3 s without OP's copy, still in the hold
+    self._ecm()
+    self._keep_sending()
+    self.assertNotEqual(-1, lib.safety_fwd_hook(2, FSM5))  # fail open: the camera's own frame gets through
+
+  def test_collision_warning_forwards(self):
+    self._hold()
+    self._fsm5()
+    self.assertTrue(self._tx(FSM5, FSM5_REPLAY_A))
+    self._cam(warning(FSM0_ACTIVE))
+    self._fsm5()
+    self.assertFalse(self._tx(FSM5, FSM5_REPLAY_B))
+    self.assertNotEqual(-1, lib.safety_fwd_hook(2, FSM5))
+
+
 C1_TAKEOVER = C1_BRAKE_TEST | 64
 
 
