@@ -1802,3 +1802,64 @@ def test_takeover_replays_captured_active_template(takeover_flags):
   assert out[FSM2][0] & 0x20  # active bit set, from the active template (not the standby 0x90 + flip)
   # the active template's byte 0 is the camera's active value, carried through
   assert out[FSM2][0] == FSM2_DRIVE[0] | 0x08 or out[FSM2][0] == FSM2_DRIVE[0]  # 0xb0 (+ stopping bit at the stop)
+
+
+# Route 0000005d (ff2cb9f349): the hold latched, then let go ~0.2 s later. Two leaks of the camera's standby to the car:
+FSM0_ACTIVE_00 = bytes.fromhex("b1906f000000639e")  # the camera's active 0x30 toggles byte 4 0x00/0x5c frame to frame
+FSM0_ACTIVE_5C = bytes.fromhex("b1906f005c00639e")
+FSM0_STANDBY_5D = bytes.fromhex("b1906f107c00639a")
+FSM2_STOP_5D = bytes.fromhex("9000dd534ad001bf")  # the camera's 0x160 at the stop, active (byte 2 bit 1 clear)
+FSM2_STANDBY_5D = bytes.fromhex("9000df5395d001bf")  # ... going to standby: byte 2 bit 1 set (ACC not active)
+
+
+def test_hold_fsm0_survives_the_byte4_toggle(cmd_stop_flag):
+  # OP's single captured active 0x30 had byte 4 0x5c, the panda's (one frame later) 0x00: once the live active frames
+  # aged out the panda refused OP's hold frame and the camera's standby 0x30 reached the brake module, which let go.
+  # Every 0x30 OP sends is panda-validated in step(); both byte 4 variants go out, as the camera sends them.
+  drive = Drive(param=50)
+  double_tap(drive, v_ego=10.)
+  for i in range(200):
+    cmd_step(drive, v_ego=6., fsm0=(FSM0_ACTIVE_00, FSM0_ACTIVE_5C)[i % 2])
+  cmd_step(drive, v_ego=0.5, fsm0=FSM0_ACTIVE_5C)  # OP's last active frame: byte 4 0x5c
+  lib.safety_rx_hook(packet((FSM0_ID, FSM0_ACTIVE_00, 2)))  # the panda's last one: byte 4 0x00
+  cmd_step(drive, v_ego=0.5, fsm0=FSM0_STANDBY_5D, cam_active=False)
+  held = []
+  for _ in range(300):  # the live active frames are long gone from the panda's store
+    cmd_step(drive, standstill=True, fsm0=FSM0_STANDBY_5D, cam_active=False, brake_hold=True)
+    held += fsm0_hold_sent(drive)
+  assert drive.cc.c1_fs_stage == 4 and len(held) >= 299
+  assert {d[4] for d in held} == {0x00, 0x5c} and all(d[7] == 0x9e and d[3] == 0 for d in held)
+
+
+def test_hold_request_hides_the_camera_standby_bit(cmd_stop_flag):
+  # the camera set 0x160 byte 2 bit 1 going to standby in the hold; OP's copy carried it to the car and the brake module
+  # dropped the hold 70 ms later. OP clears it (the panda allows clearing it in the full stop, never setting it).
+  drive = Drive(param=50)
+  double_tap(drive, v_ego=10.)
+  for _ in range(200):
+    cmd_step(drive, v_ego=6., request=FSM2_STOP_5D)
+  cmd_step(drive, v_ego=0.5, request=FSM2_STOP_5D)
+  out = cmd_step(drive, standstill=True, request=FSM2_STOP_5D)
+  assert drive.cc.c1_fs_stage == 3 and out[FSM2][2] & 0x02 == 0
+  bad = bytearray(out[FSM2])
+  bad[2] |= 0x02
+  assert not lib.safety_tx_hook(packet((FSM2, bytes(bad), 0)))  # OP can't invent the camera's standby marker
+  for _ in range(300):
+    out = cmd_step(drive, standstill=True, request=FSM2_STANDBY_5D, fsm0=FSM0_STANDBY_5D, cam_active=False, brake_hold=True)
+    assert out[FSM2][2] & 0x02 == 0  # panda-accepted in step()
+  assert drive.cc.c1_fs_stage == 4 and fs_bits(out)[:3] == (True, False, True)
+
+
+def test_cmd_stop_holds_through_a_lead_at_the_standstill(cmd_stop_flag):
+  # route 5d: a stationary radar return 16 m ahead showed up 90 ms into the hold and ended the commanded stop
+  drive = Drive(param=50)
+  double_tap(drive, v_ego=10.)
+  for _ in range(200):
+    cmd_step(drive, v_ego=6.)
+  cmd_step(drive, v_ego=0.5)
+  cmd_step(drive, v_ego=0.5, fsm0=FSM0_STANDBY, cam_active=False)
+  cmd_step(drive, standstill=True, fsm0=FSM0_STANDBY, cam_active=False)
+  assert drive.cc.c1_fs_stage == 3
+  for _ in range(200):
+    cmd_step(drive, standstill=True, fsm0=FSM0_STANDBY, cam_active=False, brake_hold=True, lead=True)
+  assert drive.cc.c1_cmd_stop and drive.cc.c1_fs_stage == 4 and drive.cc.c1_c2
