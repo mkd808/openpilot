@@ -123,6 +123,14 @@ def create_c1_ecm_exit_request(packer, stock_fsm2: dict):
   return packer.make_can_msg("FSM2", 0, values)
 
 
+def create_c1_fsm3_clean(packer, stock: dict):
+  """FSM3 cancel mask: the camera's 0x270 for the car (bus 0) with byte 6 bit 0, its own ACC cancel marker, cleared. Never set
+  in stock; forwarded to an ECM that still had ACC engaged it came before every ACC lockout (routes 5e/5f/60). No counter or
+  checksum, so only that bit changes (volvo_c1.h volvo_c1_fsm3_tx_ok)."""
+  values = {**stock, "Byte_6": int(stock["Byte_6"]) & ~0x01}
+  return packer.make_can_msg("FSM3", 0, values)
+
+
 def create_c1_fsm0_hold(packer, stock: dict):
   """Phase C2: the camera's standby 0x30 for the car with ACCStatusActive set and its cancel reason cleared (volvo_c1.h)."""
   values = {**stock, "ACCStatusActive": 1, "Byte_3_b7_2": 0, "FCWSomething": 0}

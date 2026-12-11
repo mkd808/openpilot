@@ -9,7 +9,7 @@ from opendbc.car.lateral import apply_std_steer_angle_limits
 from opendbc.car.volvo.eucd_params import LongMode
 from opendbc.car.volvo.volvocan import (c1_next_long_mode, create_c1_acc_mode, create_c1_acc_request, create_c1_brake_relay, create_c1_cancel,
                                         create_c1_ecm_acc_off, create_c1_fsm0_hold, create_c1_set,
-                                        create_c1_fullstop_request, create_c1_ecm_exit_request,
+                                        create_c1_fullstop_request, create_c1_ecm_exit_request, create_c1_fsm3_clean,
                                         create_c1_fsm0_relay,
                                         create_c1_pscm_message, create_c1_resume, create_c1_steering_control)
 from opendbc.car.volvo.values import CarControllerParams, VolvoSafetyFlags
@@ -409,6 +409,7 @@ class CarController(CarControllerBase):
     sends = [create_c1_ecm_exit_request(self.packer, f) for f in request_frames]
     sends += [create_c1_acc_mode(self.packer, f, 0., LongMode.BRAKE, 0.) for f in mode_frames]
     sends += [create_c1_fsm0_hold(self.packer, f) for f in self._c1_fsm0_hold_src(CS)]
+    sends += [create_c1_fsm3_clean(self.packer, f) for f in getattr(CS, "c1_fsm3_frames", [])]
     self._c1_cancel(CS, sends)
     return sends
 
@@ -780,6 +781,9 @@ class CarController(CarControllerBase):
       self.c1_bt_relay_until = self.frame + CCP.C1_BRAKE_TEST_RELAY_TAIL_FRAMES
       sends += [create_c1_fullstop_request(self.packer, f, accel, flag_a, True) for f in request_frames]
       sends += [create_c1_acc_mode(self.packer, f, accel, LongMode.BRAKE, 0.) for f in mode_frames]
+      # FSM3 cancel mask (routes 5e/5f/60): the camera's own cancel marker (0x270 byte 6 bit 0) never reaches the ECM in the
+      # stop or hold; after the stopping frames above, which open the panda's window
+      sends += [create_c1_fsm3_clean(self.packer, f) for f in getattr(CS, "c1_fsm3_frames", [])]
       request_frames = mode_frames = []
       if self.c1_c2 or s in (3, 4):
         # Assert ACC active from the standstill on, BEFORE the camera faults ~90 ms after the stop (route 00000051: the
