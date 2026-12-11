@@ -125,6 +125,11 @@ def create_c1_ecm_acc_off(packer, name: str, stock: dict):
   if name == "ACC":  # 0x2C5: SpeedTargetACC zeroed (byte0 bit0 + byte1) = ACC off. NB byte1 is the speed target and VARIES
     values["Byte_0"] &= 0xFE  # (0x45/0x52/0x5e... across drives) - do NOT hardcode a standby value; the active/standby
     values["Byte_1"] = 0      # signal lives in 0x2B5, so 0x2C5 just shows "no speed target" (off)
+  elif name == "ECM3":  # 0x145: hide the ECM's standstill-hold flag (byte0 0xA1 normal -> 0xA9/0xB9 bits 3/4 set ~at the
+    values["Byte_0"] &= 0xE7  # standby transition). It precedes EVERY observed FSM fault by 20-40 ms (routes 57/5b/5c) while
+    #                           C3 tells the same camera "ACC off" - the contradiction the FSM faults on. byte6 is the frame
+    #                           checksum and does NOT depend on byte0 (identical for 0xA1/0xA9 at matched counter), so clearing
+    #                           bits 3/4 keeps the frame valid; byte5 (counter), byte6 (checksum), byte7 (status) are replayed.
   else:  # 0x2B5 ECM7: clear BOTH ACC-active markers - byte 4 bit 0 AND byte 2 bit 6 (THIS was the real fix; the old C3
     values["Byte_4"] &= 0xFE  # cleared only byte4, leaving byte2 bit6 active -> half-standby/half-active -> fault)
     values["Byte_2"] &= 0xBF
