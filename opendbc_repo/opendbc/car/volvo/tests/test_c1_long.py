@@ -125,6 +125,7 @@ lib = libsafety_py.libsafety
 FSM2_DRIVE = bytes.fromhex("b000dd54cfd001c5")
 ECM_ACC_ON = bytes.fromhex("7047e6f11a72a71c")  # route 00000041: 0x2C5 with ACC active (SpeedTargetACC 35.5 km/h)
 ECM7_ON = bytes.fromhex("5036b293633fd74b")  # 0x2B5, byte 4 bit 0 set while ACC is active  # FSM2_ENGAGE's bytes 0-6, request raw 69 (+0.4)
+ECM3_HOLD = bytes.fromhex("a91068fc86e2d1fe")  # 0x145 route 5b: byte0 0xA9 = standstill-hold flag set (0xA1 normal); byte6 D1 checksum, byte7 FE status
 FSM4_DRIVE_FRAME = FSM4_DRIVE[0]
 
 
@@ -160,6 +161,7 @@ class Drive:
     if ecm:
       lib.safety_rx_hook(packet((0x2C5, ECM_ACC_ON, 0)))
       lib.safety_rx_hook(packet((0x2B5, ECM7_ON, 0)))
+      lib.safety_rx_hook(packet((0x145, ECM3_HOLD, 0)))
     buttons = [structs.CarState.ButtonEvent(pressed=True, type=structs.CarState.ButtonEvent.Type.resumeCruise)] if resume else []
     out = structs.CarState.new_message(standstill=standstill, vEgo=0. if standstill else v_ego, gasPressed=gas, aEgo=a_ego,
                                        brakePressed=brake, buttonEvents=buttons).as_reader()
@@ -172,7 +174,8 @@ class Drive:
                          c1_button_frames=[] if button is None else [parse("CCButtons", BUTTONS, 50, button)],
                          c1_cam_acc_active=cam_active, c1_c2_hold=self.c2_hold,
                          c1_ecm_acc_frames=[parse("ACC", 0x2C5, 17, ECM_ACC_ON)] if ecm else [],
-                         c1_ecm7_frames=[parse("ECM7", 0x2B5, 25, ECM7_ON)] if ecm else [])
+                         c1_ecm7_frames=[parse("ECM7", 0x2B5, 25, ECM7_ON)] if ecm else [],
+                         c1_ecm3_frames=[parse("ECM3", 0x145, 50, ECM3_HOLD)] if ecm else [])
     cc = structs.CarControl.new_message(longActive=long_active, enabled=enabled)
     cc.actuators.accel = accel
     cc.hudControl.leadVisible = lead
@@ -191,7 +194,7 @@ class Drive:
     self.cancels = [(a, d, b) for a, d, b in sends if a == BUTTONS]
     for msg in self.cancels:
       assert lib.safety_tx_hook(packet(msg)), msg
-    self.relays = [(a, d, b) for a, d, b in sends if a in (BRAKE_MSGS, FSM0_ID, 0x2C5, 0x2B5)]
+    self.relays = [(a, d, b) for a, d, b in sends if a in (BRAKE_MSGS, FSM0_ID, 0x2C5, 0x2B5, 0x145)]
     for msg in self.relays:
       assert lib.safety_tx_hook(packet(msg)), msg
     return {a: d for a, d, _ in long_sends}
@@ -1462,6 +1465,10 @@ def ecm_sent(drive):
   return [(a, d) for a, d, b in drive.relays if a in (0x2C5, 0x2B5) and b == 2]
 
 
+def ecm3_sent(drive):
+  return [d for a, d, b in drive.relays if a == 0x145 and b == 2]
+
+
 def test_c3_shows_acc_off_while_op_stops_and_holds(c3_flags):
   drive = Drive(param=50)
   for _ in range(200):
@@ -1636,6 +1643,30 @@ def test_hold_masked_for_30_seconds(cmd_stop_flag):
       masked += int(r[-1][2] & 0x40 == 0)
   assert drive.cc.c1_c2 and drive.cc.c1_fs_stage == 4  # held hands-free the whole 30 s
   assert relayed > 2900 and masked == relayed  # relay never lapsed; the hold stayed masked the whole time
+
+
+def test_ecm3_hold_flag_masked_for_30_seconds(cmd_stop_flag):
+  # The ECM standstill-hold flag (0x145 byte0 0xA9) precedes EVERY observed FSM fault by 20-40 ms (routes 57/5b/5c) while C3
+  # tells the same camera "ACC off". C3 must hold it at 0xA1 (bits 3/4 cleared) to the camera for the whole stop - and replay
+  # the counter/checksum/status intact or the camera rejects the frame. Every relayed frame is also panda-tx-validated in step().
+  drive = Drive(param=50)
+  double_tap(drive, v_ego=10.)
+  for _ in range(200):
+    cmd_step(drive, v_ego=6.)
+  brake_held = bytes([0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00])
+  cmd_step(drive, v_ego=0.5, brake_msg=brake_held)
+  cmd_step(drive, v_ego=0.5, fsm0=FSM0_STANDBY, cam_active=False, brake_msg=brake_held)
+  sent = masked = 0
+  for _ in range(3000):  # 30 s at 100 Hz
+    cmd_step(drive, standstill=True, fsm0=FSM0_STANDBY, cam_active=False, brake_hold=True, brake_msg=brake_held)
+    r = ecm3_sent(drive)
+    if r:
+      sent += 1
+      masked += int(r[-1][0] & 0x18 == 0)  # byte0 bits 3/4 (the hold-flag) cleared -> camera sees the normal state
+  assert drive.cc.c1_c2 and drive.cc.c1_fs_stage == 4  # held hands-free the whole 30 s
+  assert sent > 2900 and masked == sent  # the hold-flag stayed hidden the entire hold, never lapsed
+  last = ecm3_sent(drive)[-1]
+  assert last[0] == (ECM3_HOLD[0] & 0xE7) and last[6] == ECM3_HOLD[6] and last[7] == ECM3_HOLD[7]  # only byte0 changed
 
 
 def test_hold_masked_for_190_seconds(cmd_stop_flag):
