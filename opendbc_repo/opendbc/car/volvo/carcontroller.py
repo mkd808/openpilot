@@ -689,6 +689,7 @@ class CarController(CarControllerBase):
         # stopping frames on, so the FSM takes the stop as the driver's and doesn't fault
         sends += [create_c1_ecm_acc_off(self.packer, "ACC", f) for f in getattr(CS, "c1_ecm_acc_frames", [])]
         sends += [create_c1_ecm_acc_off(self.packer, "ECM7", f) for f in getattr(CS, "c1_ecm7_frames", [])]
+        sends += [create_c1_ecm_acc_off(self.packer, "ECM3", f) for f in getattr(CS, "c1_ecm3_frames", [])]
       elif (s == 3 and CCP.C1_FULLSTOP_HOLD and getattr(CS, "c1_cam_acc_active", False) and
             since < CCP.C1_C2_CANCEL_FRAMES):
         # C2: the car's own button frames pressed Cancel, to the camera only, so it goes to standby
