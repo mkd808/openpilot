@@ -68,6 +68,8 @@ class CarController(CarControllerBase):
     self.c1_tpl_280 = None  # latches, as it does for a real active stop; built from the standby frame it would not)
     self.c1_tpl_fsm0 = None  # the camera's last clean ACTIVE 0x30 (route 57: the hold frame synthesized from the live frame
     #                          carried byte4=0x5c (standby) when the camera dropped out -> the BCM let go; replay the active one
+    self.c1_tpl_fsm0s = {}  # one per byte 4 variant (it toggles 0x00/0x5c while active), replayed alternately as the camera
+    self.c1_fsm0_flip = 0  # does; volvo_c1.h keeps one of each (route 5d: OP's one frame wasn't the panda's -> refused)
     self.c1_resync_frame = None  # eucd_p3: the frame a scoped stop drove off, within which OP re-engages the camera
     self.c1_resync_set = 0  # the Set burst to the camera, frames left
     self.c1_c2_end = None  # the frame the reported hold ends after the stage machine let go
@@ -341,8 +343,11 @@ class CarController(CarControllerBase):
       else:
         self.c1_lka_edge_frame = self.frame
       self.c1_lka_prev = lka
-    if self.c1_cmd_stop and (not CC.longActive or CS.out.gasPressed or CS.out.brakePressed or CC.hudControl.leadVisible):
-      why = "gas" if CS.out.gasPressed else "brake" if CS.out.brakePressed else "lead" if CC.hudControl.leadVisible else "inactive"
+    # a lead ends it only on the way down: at the standstill (stage 3+) a target that shows up (route 5d: a stationary radar
+    # return 16 m ahead, 90 ms into the hold) is no reason to let the car go
+    lead = CC.hudControl.leadVisible and self.c1_fs_stage < 3
+    if self.c1_cmd_stop and (not CC.longActive or CS.out.gasPressed or CS.out.brakePressed or lead):
+      why = "gas" if CS.out.gasPressed else "brake" if CS.out.brakePressed else "lead" if lead else "inactive"
       carlog.warning(f"volvo_c1_cmdstop off ({why}) at {v_kph:.1f} km/h")
       self.c1_cmd_stop = False
     if double_tap and self.c1_cmd_stop_enabled:
@@ -459,6 +464,9 @@ class CarController(CarControllerBase):
         self.c1_tpl_280 = mode_frames[-1]
       if getattr(CS, "c1_fsm0_frames", None):
         self.c1_tpl_fsm0 = CS.c1_fsm0_frames[-1]  # clean active 0x30 (byte4=0 active vs 0x5c standby) for the hold replay
+        for f in CS.c1_fsm0_frames:
+          if int(f["ACCStatusActive"]) and not int(f["Byte_3_b7_2"]) and not int(f["FCWSomething"]):
+            self.c1_tpl_fsm0s[int(f["Byte_4_b6_0"]) != 0] = f
     if self.c1_tko_armed and CC.longActive and not cam_active and self.c1_tpl_160 is not None:
       request_frames = [self.c1_tpl_160]  # replay the captured active templates instead of the standby frames
       mode_frames = [self.c1_tpl_280] if self.c1_tpl_280 is not None else mode_frames
@@ -717,8 +725,7 @@ class CarController(CarControllerBase):
         # Replay the captured clean ACTIVE 0x30 (route 00000057: the frame built from the live standby frame carried
         # byte4=0x5c and the BCM let go the moment the camera dropped out; the active one is byte4=0). Cadence off the
         # live frames; fall back to the live frame only if nothing was captured.
-        fsm0_src = [self.c1_tpl_fsm0] * len(CS.c1_fsm0_frames) if self.c1_tpl_fsm0 is not None else getattr(CS, "c1_fsm0_frames", [])
-        sends += [create_c1_fsm0_hold(self.packer, f) for f in fsm0_src]
+        sends += [create_c1_fsm0_hold(self.packer, f) for f in self._c1_fsm0_hold_src(CS)]
     for frame in request_frames:
       if cam_owns:
         cam_request = float(frame["ACC_AccelRequest"])
@@ -791,6 +798,19 @@ class CarController(CarControllerBase):
       self.c1_resync_set -= 1
       can_sends += [create_c1_set(self.packer, f, bus=2) for f in CS.c1_button_frames]
 
+  def _c1_fsm0_hold_src(self, CS) -> list:
+    """The captured clean active 0x30s for the hold, one per live frame (the camera's cadence), alternating the byte 4
+    variants as the camera does; the live frames only if nothing was captured."""
+    live = getattr(CS, "c1_fsm0_frames", [])
+    tpls = [self.c1_tpl_fsm0s[k] for k in sorted(self.c1_tpl_fsm0s)]
+    if not tpls:
+      return [self.c1_tpl_fsm0] * len(live) if self.c1_tpl_fsm0 is not None else live
+    out = []
+    for _ in live:
+      self.c1_fsm0_flip = (self.c1_fsm0_flip + 1) % len(tpls)
+      out.append(tpls[self.c1_fsm0_flip])
+    return out
+
   def _c1_takeover(self, CC, CS, sends):
     """Takeover PoC (C1_OP_TAKEOVER_FLAG, AEB off): keep the camera in standby the whole drive so it never faults on a
     stop it didn't command, while OP owns ACC. Keeps OP engaged (CarState keeps cruiseState.enabled), cancels the camera
@@ -810,6 +830,5 @@ class CarController(CarControllerBase):
       # with the camera standby OP supplies the car's ACC-active 0x30 from the captured clean active frame (byte4=0, not
       # the standby 0x5c), the same reason the 0x160/0x280 use the captured active templates: that is what makes the brake
       # module latch the hold (route 00000057).
-      fsm0_src = [self.c1_tpl_fsm0] * len(CS.c1_fsm0_frames) if self.c1_tpl_fsm0 is not None else getattr(CS, "c1_fsm0_frames", [])
-      out += [create_c1_fsm0_hold(self.packer, f) for f in fsm0_src]
+      out += [create_c1_fsm0_hold(self.packer, f) for f in self._c1_fsm0_hold_src(CS)]
     return out

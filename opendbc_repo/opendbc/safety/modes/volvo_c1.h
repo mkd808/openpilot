@@ -231,9 +231,12 @@ static uint32_t volvo_c1_relay_ts = 0U;
 static VolvoC1CamFrames volvo_c1_fsm0_frames;
 // The camera's last clean ACTIVE 0x30 (route 00000057: in the hold OP must replay this, not the live standby frame whose
 // byte 4 reads 0x5c and makes the brake module let go). Captured while the camera reports ACC active with no cancel/fault.
-static uint8_t volvo_c1_fsm0_active[8];
-static bool volvo_c1_fsm0_active_valid = false;
-static uint32_t volvo_c1_fsm0_active_ts = 0U;
+// Byte 4 toggles 0x00/0x5c frame to frame even while active, so one frame of each (slot 0: byte 4 zero, slot 1: not):
+// route 0000005d kept only the last, OP's copy was the other one and its hold frames were refused once the live active
+// frames aged out -> the camera's standby 0x30 reached the car and the brake module let go.
+static uint8_t volvo_c1_fsm0_active[2][8];
+static bool volvo_c1_fsm0_active_valid[2] = {false, false};
+static uint32_t volvo_c1_fsm0_active_ts[2] = {0U, 0U};
 // C3: the ECM's ACC state for the camera, as the V60 port shows its camera ACC off for OP's stop. The car's 0x2C5 (ACC:
 // SpeedTargetACC, 0 while ACC is off) and 0x2B5 (ECM7, byte 4 bit 0 set while ACC is active), routes 00000041/42.
 #define VOLVO_C1_ECM_ACC 0x2C5U
@@ -302,6 +305,12 @@ static bool volvo_c1_acc_request_tx_ok(const CANPacket_t *msg) {
         unsigned int keep = ((byte == 2U) || (byte == 5U)) ? flag_keep : 0xFFU;
         if ((byte == 0U) && fullstop_ok && ((cam[0] & 0x08U) == 0U)) {
           keep = 0xF7U;  // the stopping bit, set by OP only (above)
+        }
+        if ((byte == 2U) && fullstop_ok && ((msg->data[2] & 0x02U) == 0U)) {
+          // byte 2 bit 1 is the camera's ACC-not-active marker (never set in 29.5k active/holding frames over 6 drives):
+          // in the full stop OP may clear it, never set it (route 0000005d: the camera set it going to standby in the hold,
+          // OP's copy carried it to the car and the brake module dropped the hold 70 ms later)
+          keep &= 0xFDU;
         }
         same = same && (msg->data[byte] == cam[byte]);
         same_but_flags = same_but_flags && ((msg->data[byte] & keep) == (cam[byte] & keep));
@@ -450,8 +459,10 @@ static bool volvo_c1_fsm0_hold_ok(const CANPacket_t *msg) {
   }
   // also accept the captured clean ACTIVE 0x30 (route 00000057): in the hold the live frames have gone to standby, so OP
   // replays the active one and the brake module keeps the latch. Bounded to VOLVO_C1_C2_MAX_US since the last active frame.
-  if (volvo_c1_fsm0_active_valid && volvo_c1_recent(volvo_c1_fsm0_active_valid, volvo_c1_fsm0_active_ts, VOLVO_C1_C2_MAX_US)) {
-    ok = ok || volvo_c1_fsm0_frame_match(msg, volvo_c1_fsm0_active);
+  for (uint8_t i = 0U; i < 2U; i++) {
+    if (volvo_c1_recent(volvo_c1_fsm0_active_valid[i], volvo_c1_fsm0_active_ts[i], VOLVO_C1_C2_MAX_US)) {
+      ok = ok || volvo_c1_fsm0_frame_match(msg, volvo_c1_fsm0_active[i]);
+    }
   }
   return ok;
 }
@@ -585,9 +596,10 @@ static void volvo_c1_rx_hook(const CANPacket_t *msg) {
     acc_main_on = GET_BIT(msg, 57U);
     const bool active = GET_BIT(msg, 58U);
     if (active && acc_main_on && (msg->data[3] == 0U)) {  // capture a clean active 0x30 to replay in the hold (byte4=0)
-      for (uint8_t b = 0U; b < 8U; b++) { volvo_c1_fsm0_active[b] = msg->data[b]; }
-      volvo_c1_fsm0_active_valid = true;
-      volvo_c1_fsm0_active_ts = microsecond_timer_get();
+      const uint8_t slot = (msg->data[4] != 0U) ? 1U : 0U;
+      for (uint8_t b = 0U; b < 8U; b++) { volvo_c1_fsm0_active[slot][b] = msg->data[b]; }
+      volvo_c1_fsm0_active_valid[slot] = true;
+      volvo_c1_fsm0_active_ts[slot] = microsecond_timer_get();
     }
     const bool slow = vehicle_speed.max < (VOLVO_C1_FULLSTOP_KPH * VEHICLE_SPEED_FACTOR / 3.6f);
     if (volvo_c1_acc_active && !active && volvo_c1_brake_test && controls_allowed && slow && volvo_c1_fullstop_recent()) {
@@ -904,6 +916,8 @@ static safety_config volvo_c1_init(uint16_t param) {
   volvo_c1_cam_frames_clear(&volvo_c1_cam_mode);
   volvo_c1_cam_frames_clear(&volvo_c1_brake_frames);
   volvo_c1_cam_frames_clear(&volvo_c1_fsm0_frames);
+  volvo_c1_fsm0_active_valid[0] = false;
+  volvo_c1_fsm0_active_valid[1] = false;
   volvo_c1_fsm0_relayed = false;
   volvo_c1_fullstop_sent = false;
   volvo_c1_c2_hold = false;
