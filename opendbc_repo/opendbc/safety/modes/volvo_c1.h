@@ -12,6 +12,7 @@
 #define VOLVO_C1_ACC_REQUEST 0x160U  // camera ACC accel request and hydraulic brake flags
 #define VOLVO_C1_ACC_MODE 0x280U  // camera ACC mode and traction
 #define VOLVO_C1_FSM_3 0x270U  // camera FSM3: byte 6 bit 0 = the camera's own ACC cancel (see volvo_c1_fsm3_mask_on)
+#define VOLVO_C1_FSM_5 0x355U  // camera FSM5: byte 0 bit 2 = ACC on but not engaged (see volvo_c1_fsm5_mask_on)
 #define VOLVO_C1_PARAM_LONG 16U  // experimental OP longitudinal, drive and coast only
 #define VOLVO_C1_PARAM_BRAKE_TEST 32U  // test branch only, with LONG: OP's own light braking for the button-triggered brake test
 #define VOLVO_C1_PARAM_TAKEOVER 64U  // PoC, with BRAKE_TEST: the camera held in standby the whole drive (AEB OFF), OP owns ACC
@@ -283,6 +284,22 @@ static VolvoC1CamFrames volvo_c1_cam_mode;
 static VolvoC1CamFrames volvo_c1_fsm3_frames;
 static bool volvo_c1_fsm3_sent = false;
 static uint32_t volvo_c1_fsm3_ts = 0U;
+// FSM5 active replay (routes 5e/5f/60/65): 0x355 (10 Hz) byte 0 goes 0xCB -> 0xCF (bit 2) when the camera's ACC is on but not
+// engaged; byte 2 is the vehicle speed, byte 5 alternates 0x55/0xAA frame to frame. In stock the ECM always drops ACC first
+// and 0x355 follows 60-120 ms later. In all 4 lockouts the camera's 0xCF reached the ECM while it still had ACC engaged (65:
+// with the FSM3 mask working); in the 3 holds where Set worked (5d, 64, 66) the ECM had dropped first. So in the stop, the
+// hold and the ECM-led exit, and only while the ECM is engaged, OP may send the camera's own 0x355 with byte 0 = the camera's
+// last ACTIVE byte 0 and byte 5 alternating; the camera's frame is held back only while OP's copy flows (fails open).
+#define VOLVO_C1_FSM5_PARITY_A 0x55U
+#define VOLVO_C1_FSM5_PARITY_B 0xAAU
+#define VOLVO_C1_FSM5_MAX_GAP_US 250000U  // 0x355 is 10 Hz: OP's copy may lag the camera's frame by up to ~2 periods
+static VolvoC1CamFrames volvo_c1_fsm5_frames;
+static uint8_t volvo_c1_fsm5_active_b0 = 0U;
+static bool volvo_c1_fsm5_active_valid = false;
+static uint32_t volvo_c1_fsm5_active_ts = 0U;
+static bool volvo_c1_fsm5_sent = false;
+static uint32_t volvo_c1_fsm5_ts = 0U;
+static uint8_t volvo_c1_fsm5_parity = 0U;  // byte 5 of OP's last copy
 
 static void volvo_c1_cam_frames_clear(VolvoC1CamFrames *frames) {
   frames->index = 0U;
@@ -596,6 +613,34 @@ static bool volvo_c1_fsm3_tx_ok(const CANPacket_t *msg) {
   return ok;
 }
 
+// the FSM5 active replay's window (see volvo_c1_fsm5_frames): the FSM3 mask's window, and only while the ECM has ACC engaged,
+// so the camera's own 0x355 follows the ECM's drop as in stock
+static bool volvo_c1_fsm5_mask_on(void) {
+  return volvo_c1_fsm3_mask_on() && volvo_c1_ecm_engaged();
+}
+
+// the FSM5 active replay's 0x355: one of the camera's recent frames with byte 0 = its last active byte 0 (bit 2 clear) and
+// byte 5 = 0x55/0xAA, the other one than OP's previous copy; every other byte the camera's
+static bool volvo_c1_fsm5_tx_ok(const CANPacket_t *msg) {
+  const bool active_b0 = volvo_c1_recent(volvo_c1_fsm5_active_valid, volvo_c1_fsm5_active_ts, VOLVO_C1_C2_MAX_US) &&
+                         (msg->data[0] == volvo_c1_fsm5_active_b0);
+  const bool parity = ((msg->data[5] == VOLVO_C1_FSM5_PARITY_A) || (msg->data[5] == VOLVO_C1_FSM5_PARITY_B)) &&
+                      (!volvo_c1_recent(volvo_c1_fsm5_sent, volvo_c1_fsm5_ts, VOLVO_C1_FSM5_MAX_GAP_US) ||
+                       (msg->data[5] != volvo_c1_fsm5_parity));
+  bool ok = false;
+  for (uint8_t i = 0U; volvo_c1_fsm5_mask_on() && active_b0 && parity && (i < VOLVO_C1_CAM_FRAMES); i++) {
+    if (volvo_c1_cam_frame_fresh(&volvo_c1_fsm5_frames, i)) {
+      const uint8_t *cam = volvo_c1_fsm5_frames.data[i];
+      bool same = true;
+      for (uint8_t byte = 1U; byte < 8U; byte++) {
+        same = same && ((byte == 5U) || (msg->data[byte] == cam[byte]));
+      }
+      ok = ok || same;
+    }
+  }
+  return ok;
+}
+
 // C3: the car's ECM frame for the camera with only its ACC-active state cleared (0x2C5 SpeedTargetACC, byte 0 bit 0 and
 // byte 1; 0x2B5 byte 4 bit 0; 0x145 byte0 bits 3/4), in the stop or hold, or in the tail after it
 static bool volvo_c1_c3_tx_ok(const CANPacket_t *msg) {
@@ -762,6 +807,14 @@ static void volvo_c1_optional_rx(const CANPacket_t *msg) {
     }
     if (volvo_c1_brake_test && (msg->addr == VOLVO_C1_FSM_3)) {
       volvo_c1_cam_frames_store(&volvo_c1_fsm3_frames, msg);
+    }
+    if (volvo_c1_brake_test && (msg->addr == VOLVO_C1_FSM_5)) {
+      volvo_c1_cam_frames_store(&volvo_c1_fsm5_frames, msg);
+      if (volvo_c1_acc_active && ((msg->data[0] & 0x04U) == 0U)) {  // the camera's last ACTIVE byte 0 (0xCB)
+        volvo_c1_fsm5_active_b0 = msg->data[0];
+        volvo_c1_fsm5_active_valid = true;
+        volvo_c1_fsm5_active_ts = microsecond_timer_get();
+      }
     }
   }
 
@@ -1027,6 +1080,15 @@ static bool volvo_c1_tx_hook(const CANPacket_t *msg) {
       volvo_c1_fsm3_ts = microsecond_timer_get();
     }
   }
+  if ((msg->addr == VOLVO_C1_FSM_5) && (msg->bus == VOLVO_MAIN_BUS)) {
+    // the FSM5 active replay, without controls in the ECM-led exit (like the FSM3 mask)
+    tx &= volvo_c1_brake_test && volvo_c1_fsm5_tx_ok(msg);
+    if (tx) {
+      volvo_c1_fsm5_sent = true;
+      volvo_c1_fsm5_ts = microsecond_timer_get();
+      volvo_c1_fsm5_parity = msg->data[5];
+    }
+  }
   if (msg->addr == VOLVO_C1_ACC_MODE) {
     const bool op_ok = volvo_c1_long_allowed() && volvo_c1_acc_mode_tx_ok(msg) &&
                        (volvo_c1_tko_active || !volvo_c1_c2_hold || (((unsigned int)msg->data[6] & 0x3U) == 0U));  // brake mode only in the c2 hold
@@ -1061,12 +1123,16 @@ static bool volvo_c1_fwd_hook(int bus_num, int addr) {
   const bool fsm3_masked = ((unsigned int)bus_num == VOLVO_PARTY_BUS) && ((unsigned int)addr == VOLVO_C1_FSM_3) &&
                            volvo_c1_brake_test && volvo_c1_fsm3_mask_on() &&
                            volvo_c1_recent(volvo_c1_fsm3_sent, volvo_c1_fsm3_ts, VOLVO_C1_OP_FRAME_MAX_GAP_US * 2U);
+  // the FSM5 active replay: the camera's 0x355 held back only while OP sends its copy inside the window (the ECM engaged)
+  const bool fsm5_masked = ((unsigned int)bus_num == VOLVO_PARTY_BUS) && ((unsigned int)addr == VOLVO_C1_FSM_5) &&
+                           volvo_c1_brake_test && volvo_c1_fsm5_mask_on() &&
+                           volvo_c1_recent(volvo_c1_fsm5_sent, volvo_c1_fsm5_ts, VOLVO_C1_FSM5_MAX_GAP_US);
   if (volvo_c1_cam_alert_active() && ((op_sends && ((unsigned int)bus_num == VOLVO_PARTY_BUS)) || relayed_brake || relayed_fsm0)) {
     return false;  // the collision warning lockout: the camera's frames and the car's 0x1B0 always get through
   }
   // in the ECM-led exit OP's 0x160/0x280 keep the camera's standby frames off the car without controls
   return (((unsigned int)bus_num == VOLVO_PARTY_BUS) && op_sends && (volvo_c1_long_allowed() || volvo_c1_ecm_exit_on())) ||
-         relayed_brake || relayed_fsm0 || relayed_buttons || c3_ecm || fsm3_masked;
+         relayed_brake || relayed_fsm0 || relayed_buttons || c3_ecm || fsm3_masked || fsm5_masked;
 }
 static safety_config volvo_c1_init(uint16_t param) {
   volvo_c1_long = GET_FLAG(param, VOLVO_C1_PARAM_LONG);
@@ -1089,6 +1155,9 @@ static safety_config volvo_c1_init(uint16_t param) {
   volvo_c1_ecm_exit = false;
   volvo_c1_cam_frames_clear(&volvo_c1_fsm3_frames);
   volvo_c1_fsm3_sent = false;
+  volvo_c1_cam_frames_clear(&volvo_c1_fsm5_frames);
+  volvo_c1_fsm5_active_valid = false;
+  volvo_c1_fsm5_sent = false;
   volvo_c1_cam_frames_clear(&volvo_c1_ecm_acc_frames);
   volvo_c1_cam_frames_clear(&volvo_c1_ecm7_frames);
   volvo_c1_cam_frames_clear(&volvo_c1_ecm3_frames);
@@ -1145,6 +1214,7 @@ static safety_config volvo_c1_init(uint16_t param) {
     {VOLVO_C1_ECM7, VOLVO_PARTY_BUS, 8, .check_relay = false},
     {VOLVO_C1_ECM3, VOLVO_PARTY_BUS, 8, .check_relay = false},
     {VOLVO_C1_FSM_3, VOLVO_MAIN_BUS, 8, .check_relay = false},
+    {VOLVO_C1_FSM_5, VOLVO_MAIN_BUS, 8, .check_relay = false},
   };
   static RxCheck volvo_c1_rx_checks[] = {
     {.msg = {{VOLVO_C1_PSCM_1, VOLVO_MAIN_BUS, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},

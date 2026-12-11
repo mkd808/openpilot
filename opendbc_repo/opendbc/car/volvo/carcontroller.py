@@ -9,7 +9,7 @@ from opendbc.car.lateral import apply_std_steer_angle_limits
 from opendbc.car.volvo.eucd_params import LongMode
 from opendbc.car.volvo.volvocan import (c1_next_long_mode, create_c1_acc_mode, create_c1_acc_request, create_c1_brake_relay, create_c1_cancel,
                                         create_c1_ecm_acc_off, create_c1_fsm0_hold, create_c1_set,
-                                        create_c1_fullstop_request, create_c1_ecm_exit_request, create_c1_fsm3_clean,
+                                        create_c1_fullstop_request, create_c1_ecm_exit_request, create_c1_fsm3_clean, create_c1_fsm5_active,
                                         create_c1_fsm0_relay,
                                         create_c1_pscm_message, create_c1_resume, create_c1_steering_control)
 from opendbc.car.volvo.values import CarControllerParams, VolvoSafetyFlags
@@ -78,6 +78,9 @@ class CarController(CarControllerBase):
     self.c1_ecm_engaged = False  # the ECM's own ACC state, 0x145 byte 7 bits 1-0 = 0b11 (C1_ECM_EXIT_FRAMES)
     self.c1_ecm3_frame = None  # the frame its last 0x145 came in
     self.c1_ecm_exit_frame = None  # the ECM-led exit after the standby hold, the frame it began
+    self.c1_tpl_fsm5_b0 = None  # the camera's last ACTIVE 0x355 byte 0 (0xCB), for the FSM5 active replay
+    self.c1_fsm5_parity = None  # byte 5 of OP's last 0x355 (0x55/0xAA)
+    self.c1_fsm5_frame = None  # the frame OP last sent one
     self.c1_ob_stop = False  # this frame OP may brake for a stop
     self.c1_ob_check_frame = None
     self.c1_ob_active = False  # OP's planner brakes, or ramps back out of it
@@ -410,6 +413,7 @@ class CarController(CarControllerBase):
     sends += [create_c1_acc_mode(self.packer, f, 0., LongMode.BRAKE, 0.) for f in mode_frames]
     sends += [create_c1_fsm0_hold(self.packer, f) for f in self._c1_fsm0_hold_src(CS)]
     sends += [create_c1_fsm3_clean(self.packer, f) for f in getattr(CS, "c1_fsm3_frames", [])]
+    sends += self._c1_fsm5_active(CS)
     self._c1_cancel(CS, sends)
     return sends
 
@@ -528,6 +532,9 @@ class CarController(CarControllerBase):
         for f in CS.c1_fsm0_frames:
           if int(f["ACCStatusActive"]) and not int(f["Byte_3_b7_2"]) and not int(f["FCWSomething"]):
             self.c1_tpl_fsm0s[int(f["Byte_4_b6_0"]) != 0] = f
+    for f in getattr(CS, "c1_fsm5_frames", []):
+      if cam_active and not int(f["NEW_SIGNAL_1"]) & 0x04:
+        self.c1_tpl_fsm5_b0 = int(f["NEW_SIGNAL_1"])  # the camera's active 0x355 byte 0 (0xCB) for the FSM5 active replay
     if self.c1_tko_armed and CC.longActive and not cam_active and self.c1_tpl_160 is not None:
       request_frames = [self.c1_tpl_160]  # replay the captured active templates instead of the standby frames
       mode_frames = [self.c1_tpl_280] if self.c1_tpl_280 is not None else mode_frames
@@ -784,6 +791,8 @@ class CarController(CarControllerBase):
       # FSM3 cancel mask (routes 5e/5f/60): the camera's own cancel marker (0x270 byte 6 bit 0) never reaches the ECM in the
       # stop or hold; after the stopping frames above, which open the panda's window
       sends += [create_c1_fsm3_clean(self.packer, f) for f in getattr(CS, "c1_fsm3_frames", [])]
+      # FSM5 active replay (routes 5e/5f/60/65): nor does the camera's "ACC on, not engaged" 0x355 while the ECM is engaged
+      sends += self._c1_fsm5_active(CS)
       request_frames = mode_frames = []
       if self.c1_c2 or s in (3, 4):
         # Assert ACC active from the standstill on, BEFORE the camera faults ~90 ms after the stop (route 00000051: the
@@ -867,6 +876,21 @@ class CarController(CarControllerBase):
     if self.c1_resync_set > 0 and getattr(CS, "c1_button_frames", None):
       self.c1_resync_set -= 1
       can_sends += [create_c1_set(self.packer, f, bus=2) for f in CS.c1_button_frames]
+
+  def _c1_fsm5_active(self, CS) -> list:
+    """FSM5 active replay: one 0x355 per camera frame (its 10 Hz cadence) with the captured active byte 0 and byte 5
+    alternating 0x55/0xAA, only while the ECM has ACC engaged; once it drops, the camera's own 0x355 follows as in stock."""
+    if not self.c1_ecm_engaged or self.c1_tpl_fsm5_b0 is None:
+      return []
+    out = []
+    for f in getattr(CS, "c1_fsm5_frames", []):
+      recent = self.c1_fsm5_frame is not None and self.frame - self.c1_fsm5_frame <= CarControllerParams.C1_FSM5_PARITY_FRAMES
+      # continue OP's own alternation; at the start, the other value than the camera's frame the car last saw
+      last = self.c1_fsm5_parity if recent else int(f["NEW_SIGNAL_5"])
+      self.c1_fsm5_parity = 0xAA if last == 0x55 else 0x55
+      self.c1_fsm5_frame = self.frame
+      out.append(create_c1_fsm5_active(self.packer, f, self.c1_tpl_fsm5_b0, self.c1_fsm5_parity))
+    return out
 
   def _c1_fsm0_hold_src(self, CS) -> list:
     """The captured clean active 0x30s for the hold, one per live frame (the camera's cadence), alternating the byte 4

@@ -232,6 +232,9 @@ class CarControllerParams:
   C1_ECM_EXIT_FRAMES = int(0.8 / DT_CTRL)
   C1_ECM_EXIT_MAX_SPEED = 12 * CV.KPH_TO_MS
   C1_ECM3_MAX_AGE_FRAMES = 10  # 0x145 is 50 Hz: older than this, the ECM's state is unknown (not engaged)
+  # FSM5 active replay: OP keeps its own 0x355 byte 5 alternation (0x55/0xAA) for this long after its last copy, longer than the
+  # panda's VOLVO_C1_FSM5_MAX_GAP_US (0.25 s), so a copy the panda checks against OP's previous one always alternates
+  C1_FSM5_PARITY_FRAMES = 100
   # Commanded stop test (its own flag file): a double-tap of the dash LKA switch, while OP long is active at
   # C1_CMD_STOP_MIN_KPH..C1_CMD_STOP_MAX_KPH with feet off and no lead, makes OP brake smoothly to a standstill and hold
   # (the full-stop stages + C3 double logic), independent of the planner's stop detection. It exists to test the latch

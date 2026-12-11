@@ -131,6 +131,15 @@ def create_c1_fsm3_clean(packer, stock: dict):
   return packer.make_can_msg("FSM3", 0, values)
 
 
+def create_c1_fsm5_active(packer, stock: dict, active_b0: int, parity: int):
+  """FSM5 active replay: the camera's 0x355 for the car (bus 0) with byte 0 = its last ACTIVE byte 0 (0xCB; 0xCF = ACC on
+  but not engaged) and byte 5 = parity (0x55/0xAA, alternating frame to frame as the camera does). Byte 2 (vehicle speed) and
+  the rest stay live. In 4 of 4 lockouts the camera's 0xCF reached the ECM while it still had ACC engaged (5e/5f/60/65)
+  (volvo_c1.h volvo_c1_fsm5_tx_ok)."""
+  values = {**stock, "NEW_SIGNAL_1": active_b0, "NEW_SIGNAL_5": parity}
+  return packer.make_can_msg("FSM5", 0, values)
+
+
 def create_c1_fsm0_hold(packer, stock: dict):
   """Phase C2: the camera's standby 0x30 for the car with ACCStatusActive set and its cancel reason cleared (volvo_c1.h)."""
   values = {**stock, "ACCStatusActive": 1, "Byte_3_b7_2": 0, "FCWSomething": 0}

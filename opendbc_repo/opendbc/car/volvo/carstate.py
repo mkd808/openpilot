@@ -36,6 +36,7 @@ class CarState(CarStateBase):
     self.c1_ecm7_frames = []
     self.c1_ecm3_frames = []  # the ECM's ECM3 (0x145) frames since the last update (C3: hides the standstill-hold flag)
     self.c1_fsm3_frames = []  # every camera FSM3 (0x270) since the last update (the FSM3 cancel mask)
+    self.c1_fsm5_frames = []  # every camera FSM5 (0x355) since the last update (the FSM5 active replay)
     self.c1_acc_brake_age = C1_ACC_BRAKE_GRACE_FRAMES + 1  # frames since ACC last owned the brake
     self.c1_brake_pressure = 0  # 0x1B0 BrakePress0
     # The FSM's road-sign speed limit (RSI), the Speed Limit Controller's "Dashboard" source
@@ -162,6 +163,7 @@ class CarState(CarStateBase):
       self.c1_ecm7_frames = eucd_all_frames(cp, "ECM7")
       self.c1_ecm3_frames = eucd_all_frames(cp, "ECM3")
       self.c1_fsm3_frames = eucd_all_frames(cp_cam, "FSM3")
+      self.c1_fsm5_frames = eucd_all_frames(cp_cam, "FSM5")
 
     self.c1_msg_pscm = cp.vl["PSCM1"]
     self.c1_lka_torque = int(cp.vl["PSCM1"]["LKATorque"])
