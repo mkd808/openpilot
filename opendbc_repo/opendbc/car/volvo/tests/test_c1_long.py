@@ -134,6 +134,11 @@ def long_params():
   return CarInterface._get_params(cp, CAR.VOLVO_V40, {0: {}, 1: {}, 2: {}}, [], True, False, False)
 
 
+FSM3_ID = 0x270
+FSM3_CLEAN_60 = bytes.fromhex("0000ffff87000000")  # the camera's 0x270 (route 60), no counter or checksum
+FSM3_CANCEL_60 = bytes.fromhex("0000ffff87000100")  # with its own ACC cancel (byte 6 bit 0), 69.06-74.09 in route 60's hold
+
+
 class Drive:
   def __init__(self, param=18):
     self.cc = CarController(DBCS[CAR.VOLVO_V40], long_params())
@@ -146,7 +151,7 @@ class Drive:
   def step(self, accel, request=FSM2_DRIVE, mode=FSM4_DRIVE_FRAME, long_active=True, enabled=True, standstill=False, v_ego=20.,
            lka=False, lead=False, gas=False, brake_msg=None, fsm0=None, a_ego=0., lead_braking=None, stop_braking=False,
            stop_decel=0., plan_ahead=0., plan_accel=None, stopped_lead_decel=0., signal_ahead=0., brake_hold=False,
-           resume=False, brake=False, cam_active=True, button=None, ecm=False, feed_speed=False, ecm3=ECM3_HOLD):
+           resume=False, brake=False, cam_active=True, button=None, ecm=False, feed_speed=False, ecm3=ECM3_HOLD, fsm3=None):
     if feed_speed:
       for _ in range(3):
         lib.safety_rx_hook(packet(CANPacker(DBC).make_can_msg('VehicleSpeed1', 0, {'VehicleSpeed': (0. if standstill else v_ego) * 3.6})))
@@ -154,6 +159,8 @@ class Drive:
       lib.safety_rx_hook(packet((addr, dat, 2)))
     if brake_msg is not None:
       lib.safety_rx_hook(packet((BRAKE_MSGS, brake_msg, 0)))
+    if fsm3 is not None:
+      lib.safety_rx_hook(packet((FSM3_ID, fsm3, 2)))
     if fsm0 is not None:
       lib.safety_rx_hook(packet((FSM0_ID, fsm0, 2)))
     if button is not None:
@@ -175,7 +182,8 @@ class Drive:
                          c1_cam_acc_active=cam_active, c1_c2_hold=self.c2_hold,
                          c1_ecm_acc_frames=[parse("ACC", 0x2C5, 17, ECM_ACC_ON)] if ecm else [],
                          c1_ecm7_frames=[parse("ECM7", 0x2B5, 25, ECM7_ON)] if ecm else [],
-                         c1_ecm3_frames=[parse("ECM3", 0x145, 50, ecm3)] if ecm else [])
+                         c1_ecm3_frames=[parse("ECM3", 0x145, 50, ecm3)] if ecm else [],
+                         c1_fsm3_frames=[] if fsm3 is None else [parse("FSM3", FSM3_ID, 36, fsm3)])
     cc = structs.CarControl.new_message(longActive=long_active, enabled=enabled)
     cc.actuators.accel = accel
     cc.hudControl.leadVisible = lead
@@ -194,7 +202,7 @@ class Drive:
     self.cancels = [(a, d, b) for a, d, b in sends if a == BUTTONS]
     for msg in self.cancels:
       assert lib.safety_tx_hook(packet(msg)), msg
-    self.relays = [(a, d, b) for a, d, b in sends if a in (BRAKE_MSGS, FSM0_ID, 0x2C5, 0x2B5, 0x145)]
+    self.relays = [(a, d, b) for a, d, b in sends if a in (BRAKE_MSGS, FSM0_ID, 0x2C5, 0x2B5, 0x145, FSM3_ID)]
     for msg in self.relays:
       assert lib.safety_tx_hook(packet(msg)), msg
     return {a: d for a, d, _ in long_sends}
@@ -2106,3 +2114,47 @@ def test_ecm_exit_after_a_lost_hold(cmd_stop_flag):
   assert car_0x30(drive) and out[FSM2][0] & 0x08 == 0 and out[FSM2][5] & 0x20 == 0  # no hold request: the exit frames
   tick(standstill=True, fsm0=FSM0_STANDBY, cam_active=False, request=FSM2_STANDBY_60, ecm3=ECM3_DROPPED_60)
   assert drive.cc.c1_ecm_exit_frame is None
+
+
+def fsm3_sent(drive):
+  return [d for a, d, b in drive.relays if a == FSM3_ID and b == 0]
+
+
+def test_fsm3_cancel_masked_through_the_stop_and_hold(cmd_stop_flag):
+  # routes 5e/5f/60: the camera's own cancel (0x270 byte 6 bit 0) reached the ECM while it had ACC engaged and the ECM refused
+  # the next Set for the drive. OP sends the camera's 0x270 with that bit cleared from its stopping frames on, through the hold
+  drive = Drive(param=50)
+  tick = clock(drive)
+  double_tap(drive, v_ego=10., ecm3=ECM3_ENGAGED_60, fsm3=FSM3_CLEAN_60)
+  assert not fsm3_sent(drive)  # not before OP's stop
+  for _ in range(200):
+    tick(v_ego=6., ecm3=ECM3_ENGAGED_60, fsm3=FSM3_CLEAN_60)
+  tick(v_ego=0.5, ecm3=ECM3_ENGAGED_60, fsm3=FSM3_CANCEL_60)
+  assert drive.cc.c1_fs_stage >= 2 and fsm3_sent(drive) == [FSM3_CLEAN_60]
+  tick(v_ego=0.5, fsm0=FSM0_STANDBY, cam_active=False, ecm3=ECM3_ENGAGED_60, fsm3=FSM3_CANCEL_60)
+  sent = []
+  for _ in range(500):  # 5 s, the length of route 60's cancel
+    tick(standstill=True, fsm0=FSM0_STANDBY, cam_active=False, brake_hold=True, request=FSM2_STANDBY_60,
+         ecm3=ECM3_ENGAGED_60, fsm3=FSM3_CANCEL_60)
+    sent += fsm3_sent(drive)  # every one tx-validated by the panda in step()
+    assert lib.safety_fwd_hook(2, FSM3_ID) == -1  # the camera's own 0x270 stays off the car
+  assert drive.cc.c1_fs_stage == 4 and drive.cc.c1_c2
+  assert len(sent) == 500 and all(d == FSM3_CLEAN_60 for d in sent)
+
+
+def test_fsm3_cancel_masked_in_the_ecm_exit(cmd_stop_flag):
+  drive = Drive(param=50)
+  tick = clock(drive)
+  held_with_the_ecm_engaged(drive, tick)
+  gas_on()
+  standby = dict(standstill=True, fsm0=FSM0_STANDBY, cam_active=False, request=FSM2_STANDBY_60, fsm3=FSM3_CANCEL_60)
+  for _ in range(5):
+    tick(gas=True, long_active=False, ecm3=ECM3_ENGAGED_60, **standby)
+    assert not lib.get_controls_allowed() and drive.cc.c1_ecm_exit_frame is not None
+    assert fsm3_sent(drive) == [FSM3_CLEAN_60]  # without controls, tx-validated in step()
+    assert lib.safety_fwd_hook(2, FSM3_ID) == -1
+  # the ECM dropped ACC first: the camera's own 0x270 may follow, as in stock (route 5d)
+  tick(gas=True, long_active=False, enabled=False, ecm3=ECM3_DROPPED_60, **standby)
+  assert drive.cc.c1_ecm_exit_frame is None and not fsm3_sent(drive)
+  assert lib.safety_fwd_hook(2, FSM3_ID) != -1
+  assert not lib.safety_tx_hook(packet((FSM3_ID, FSM3_CLEAN_60, 0)))
