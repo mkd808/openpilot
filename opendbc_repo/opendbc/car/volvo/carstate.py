@@ -35,6 +35,7 @@ class CarState(CarStateBase):
     self.c1_ecm_acc_frames = []  # the ECM's ACC and ECM7 frames since the last update (C3)
     self.c1_ecm7_frames = []
     self.c1_ecm3_frames = []  # the ECM's ECM3 (0x145) frames since the last update (C3: hides the standstill-hold flag)
+    self.c1_fsm3_frames = []  # every camera FSM3 (0x270) since the last update (the FSM3 cancel mask)
     self.c1_acc_brake_age = C1_ACC_BRAKE_GRACE_FRAMES + 1  # frames since ACC last owned the brake
     self.c1_brake_pressure = 0  # 0x1B0 BrakePress0
     # The FSM's road-sign speed limit (RSI), the Speed Limit Controller's "Dashboard" source
@@ -160,6 +161,7 @@ class CarState(CarStateBase):
       self.c1_ecm_acc_frames = eucd_all_frames(cp, "ACC")  # C3 (CarControllerParams.C1_OP_C3_FLAG)
       self.c1_ecm7_frames = eucd_all_frames(cp, "ECM7")
       self.c1_ecm3_frames = eucd_all_frames(cp, "ECM3")
+      self.c1_fsm3_frames = eucd_all_frames(cp_cam, "FSM3")
 
     self.c1_msg_pscm = cp.vl["PSCM1"]
     self.c1_lka_torque = int(cp.vl["PSCM1"]["LKATorque"])
@@ -199,7 +201,7 @@ class CarState(CarStateBase):
           ("FSM0", 100),
           ("FSM1", 50),
           ("FSM5", 10),
-        ] + ([("FSM2", 50), ("FSM4", 40)] if CP.openpilotLongitudinalControl else []),
+        ] + ([("FSM2", 50), ("FSM4", 40), ("FSM3", float("nan"))] if CP.openpilotLongitudinalControl else []),
         2,
       ),
     }

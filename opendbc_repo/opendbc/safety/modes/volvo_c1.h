@@ -11,6 +11,7 @@
 #define VOLVO_C1_CEM_0 0x210U  // CEM0, dash LKA switch
 #define VOLVO_C1_ACC_REQUEST 0x160U  // camera ACC accel request and hydraulic brake flags
 #define VOLVO_C1_ACC_MODE 0x280U  // camera ACC mode and traction
+#define VOLVO_C1_FSM_3 0x270U  // camera FSM3: byte 6 bit 0 = the camera's own ACC cancel (see volvo_c1_fsm3_mask_on)
 #define VOLVO_C1_PARAM_LONG 16U  // experimental OP longitudinal, drive and coast only
 #define VOLVO_C1_PARAM_BRAKE_TEST 32U  // test branch only, with LONG: OP's own light braking for the button-triggered brake test
 #define VOLVO_C1_PARAM_TAKEOVER 64U  // PoC, with BRAKE_TEST: the camera held in standby the whole drive (AEB OFF), OP owns ACC
@@ -275,6 +276,13 @@ static bool volvo_c1_fsm0_relayed = false;
 static uint32_t volvo_c1_fsm0_relay_ts = 0U;
 static VolvoC1CamFrames volvo_c1_cam_request;
 static VolvoC1CamFrames volvo_c1_cam_mode;
+// FSM3 cancel mask: 0x270 byte 6 bit 0 is never set in 6 stock drives; the camera sets it only with its own cancel (0x30
+// byte 3 = 0x10) going to standby. Forwarded raw to an ECM that still had ACC engaged it came before every ACC lockout (5e,
+// 5f, 60), and never in the drives where Set worked (5d: the ECM had dropped ACC first; 64: never set). 0x270 has no counter
+// or checksum. So in the stop, the hold and the ECM-led exit OP may send the camera's own 0x270 with only that bit cleared.
+static VolvoC1CamFrames volvo_c1_fsm3_frames;
+static bool volvo_c1_fsm3_sent = false;
+static uint32_t volvo_c1_fsm3_ts = 0U;
 
 static void volvo_c1_cam_frames_clear(VolvoC1CamFrames *frames) {
   frames->index = 0U;
@@ -565,6 +573,29 @@ static bool volvo_c1_c3_tail(void) {
   return volvo_c1_brake_test && volvo_c1_recent(volvo_c1_c3_live, volvo_c1_c3_live_ts, VOLVO_C1_C3_TAIL_US);
 }
 
+// the FSM3 cancel mask's window (see volvo_c1_fsm3_frames): OP's stop or hold, or the ECM-led exit; never in the collision
+// warning, when the camera's frames always reach the car
+static bool volvo_c1_fsm3_mask_on(void) {
+  return (volvo_c1_c3_in_stop() || volvo_c1_ecm_exit_on()) && !volvo_c1_cam_alert_active();
+}
+
+// the FSM3 cancel mask's 0x270: one of the camera's recent frames with at most byte 6 bit 0 cleared, never set
+static bool volvo_c1_fsm3_tx_ok(const CANPacket_t *msg) {
+  bool ok = false;
+  for (uint8_t i = 0U; volvo_c1_fsm3_mask_on() && (i < VOLVO_C1_CAM_FRAMES); i++) {
+    if (volvo_c1_cam_frame_fresh(&volvo_c1_fsm3_frames, i)) {
+      const uint8_t *cam = volvo_c1_fsm3_frames.data[i];
+      bool same = ((msg->data[6] & 0x01U) == 0U);
+      for (uint8_t byte = 0U; byte < 8U; byte++) {
+        const uint8_t keep = (byte == 6U) ? 0xFEU : 0xFFU;
+        same = same && ((msg->data[byte] & keep) == (cam[byte] & keep));
+      }
+      ok = ok || same;
+    }
+  }
+  return ok;
+}
+
 // C3: the car's ECM frame for the camera with only its ACC-active state cleared (0x2C5 SpeedTargetACC, byte 0 bit 0 and
 // byte 1; 0x2B5 byte 4 bit 0; 0x145 byte0 bits 3/4), in the stop or hold, or in the tail after it
 static bool volvo_c1_c3_tx_ok(const CANPacket_t *msg) {
@@ -728,6 +759,9 @@ static void volvo_c1_optional_rx(const CANPacket_t *msg) {
     }
     if (msg->addr == VOLVO_C1_ACC_MODE) {
       volvo_c1_cam_frames_store(&volvo_c1_cam_mode, msg);
+    }
+    if (volvo_c1_brake_test && (msg->addr == VOLVO_C1_FSM_3)) {
+      volvo_c1_cam_frames_store(&volvo_c1_fsm3_frames, msg);
     }
   }
 
@@ -985,6 +1019,14 @@ static bool volvo_c1_tx_hook(const CANPacket_t *msg) {
       volvo_c1_c3_live_ts = microsecond_timer_get();
     }
   }
+  if ((msg->addr == VOLVO_C1_FSM_3) && (msg->bus == VOLVO_MAIN_BUS)) {
+    // the FSM3 cancel mask, without controls in the ECM-led exit (like its 0x30/0x160/0x280)
+    tx &= volvo_c1_brake_test && volvo_c1_fsm3_tx_ok(msg);
+    if (tx) {
+      volvo_c1_fsm3_sent = true;
+      volvo_c1_fsm3_ts = microsecond_timer_get();
+    }
+  }
   if (msg->addr == VOLVO_C1_ACC_MODE) {
     const bool op_ok = volvo_c1_long_allowed() && volvo_c1_acc_mode_tx_ok(msg) &&
                        (volvo_c1_tko_active || !volvo_c1_c2_hold || (((unsigned int)msg->data[6] & 0x3U) == 0U));  // brake mode only in the c2 hold
@@ -1014,12 +1056,17 @@ static bool volvo_c1_fwd_hook(int bus_num, int addr) {
                       (((unsigned int)addr == VOLVO_C1_ECM_ACC) || ((unsigned int)addr == VOLVO_C1_ECM7) ||
                        ((unsigned int)addr == VOLVO_C1_ECM3)) &&
                       volvo_c1_recent(volvo_c1_c3_sent, volvo_c1_c3_ts, VOLVO_C1_OP_FRAME_MAX_GAP_US * 2U);
+  // the FSM3 cancel mask: the camera's 0x270 held back only while OP sends its masked copy inside the window, so it gets
+  // through again as soon as the window ends or OP's frames stop
+  const bool fsm3_masked = ((unsigned int)bus_num == VOLVO_PARTY_BUS) && ((unsigned int)addr == VOLVO_C1_FSM_3) &&
+                           volvo_c1_brake_test && volvo_c1_fsm3_mask_on() &&
+                           volvo_c1_recent(volvo_c1_fsm3_sent, volvo_c1_fsm3_ts, VOLVO_C1_OP_FRAME_MAX_GAP_US * 2U);
   if (volvo_c1_cam_alert_active() && ((op_sends && ((unsigned int)bus_num == VOLVO_PARTY_BUS)) || relayed_brake || relayed_fsm0)) {
     return false;  // the collision warning lockout: the camera's frames and the car's 0x1B0 always get through
   }
   // in the ECM-led exit OP's 0x160/0x280 keep the camera's standby frames off the car without controls
   return (((unsigned int)bus_num == VOLVO_PARTY_BUS) && op_sends && (volvo_c1_long_allowed() || volvo_c1_ecm_exit_on())) ||
-         relayed_brake || relayed_fsm0 || relayed_buttons || c3_ecm;
+         relayed_brake || relayed_fsm0 || relayed_buttons || c3_ecm || fsm3_masked;
 }
 static safety_config volvo_c1_init(uint16_t param) {
   volvo_c1_long = GET_FLAG(param, VOLVO_C1_PARAM_LONG);
@@ -1040,6 +1087,8 @@ static safety_config volvo_c1_init(uint16_t param) {
   volvo_c1_c3_live = false;
   volvo_c1_ecm_engaged_raw = false;
   volvo_c1_ecm_exit = false;
+  volvo_c1_cam_frames_clear(&volvo_c1_fsm3_frames);
+  volvo_c1_fsm3_sent = false;
   volvo_c1_cam_frames_clear(&volvo_c1_ecm_acc_frames);
   volvo_c1_cam_frames_clear(&volvo_c1_ecm7_frames);
   volvo_c1_cam_frames_clear(&volvo_c1_ecm3_frames);
@@ -1095,6 +1144,7 @@ static safety_config volvo_c1_init(uint16_t param) {
     {VOLVO_C1_ECM_ACC, VOLVO_PARTY_BUS, 8, .check_relay = false},
     {VOLVO_C1_ECM7, VOLVO_PARTY_BUS, 8, .check_relay = false},
     {VOLVO_C1_ECM3, VOLVO_PARTY_BUS, 8, .check_relay = false},
+    {VOLVO_C1_FSM_3, VOLVO_MAIN_BUS, 8, .check_relay = false},
   };
   static RxCheck volvo_c1_rx_checks[] = {
     {.msg = {{VOLVO_C1_PSCM_1, VOLVO_MAIN_BUS, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},

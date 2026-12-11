@@ -952,6 +952,102 @@ class TestVolvoC1EcmExit(unittest.TestCase):
     self.assertFalse(self._tx(ACC_REQUEST, REQUEST_EXIT))
 
 
+FSM3 = 0x270
+FSM3_CLEAN = bytes.fromhex("0000ffff87000000")  # the camera's 0x270 (route 60): no counter or checksum
+FSM3_CANCEL = bytes.fromhex("0000ffff87000100")  # with its own ACC cancel (byte 6 bit 0), 69.06-74.09 in route 60's hold
+
+
+class TestVolvoC1Fsm3Mask(unittest.TestCase):
+  setUp = TestVolvoC1Hold.setUp
+  _cam = TestVolvoC1Hold._cam
+  _speed = TestVolvoC1Hold._speed
+  _tx = TestVolvoC1Hold._tx
+  _stop = TestVolvoC1Hold._stop
+  _hold = TestVolvoC1Hold._hold
+  _keep_sending = TestVolvoC1Hold._keep_sending
+  _ecm = TestVolvoC1EcmExit._ecm
+  _standby_frames = TestVolvoC1EcmExit._standby_frames
+  _gas = TestVolvoC1EcmExit._gas
+  _gas_exit = TestVolvoC1EcmExit._gas_exit
+
+  def _fsm3(self, dat=FSM3_CANCEL):
+    lib.safety_rx_hook(packet((FSM3, dat, 2)))
+
+  def test_cancel_masked_in_the_hold(self):
+    self._hold()
+    self._fsm3()
+    self.assertTrue(self._tx(FSM3, FSM3_CLEAN))
+    self.assertEqual(-1, lib.safety_fwd_hook(2, FSM3))  # the camera's cancel stays off the ECM
+
+  def test_masked_in_the_stop(self):
+    self._stop()  # OP's stopping frame opens the window before the hold
+    self._fsm3()
+    self.assertTrue(self._tx(FSM3, FSM3_CLEAN))
+
+  def test_only_the_cancel_bit_is_cleared(self):
+    self._hold()
+    self._fsm3(FSM3_CLEAN)
+    self.assertFalse(self._tx(FSM3, FSM3_CANCEL))  # never set
+    self.assertFalse(self._tx(FSM3, FSM3_CLEAN[:2] + bytes([0x10]) + FSM3_CLEAN[3:]))  # the camera's lead bytes unchanged
+    self.assertFalse(self._tx(FSM3, FSM3_CLEAN[:6] + bytes([0x02, 0x00])))
+    self.assertTrue(self._tx(FSM3, FSM3_CLEAN))
+
+  def test_needs_a_fresh_camera_frame(self):
+    self._hold()
+    self.assertFalse(self._tx(FSM3, FSM3_CLEAN))  # none seen yet
+    self._fsm3()
+    lib.set_timer(1_000_000 + 150_000)
+    self._keep_sending()
+    self.assertFalse(self._tx(FSM3, FSM3_CLEAN))
+
+  def test_not_outside_the_stop(self):
+    self._fsm3()
+    self.assertFalse(self._tx(FSM3, FSM3_CLEAN))  # controls, but no stop of OP's
+    self.assertNotEqual(-1, lib.safety_fwd_hook(2, FSM3))
+
+  def test_not_without_the_brake_test(self):
+    self.assertEqual(0, lib.set_safety_hooks(VOLVO, C1_BRAKE_TEST & ~32))
+    lib.init_tests()
+    lib.set_controls_allowed(True)
+    self._fsm3()
+    self.assertFalse(self._tx(FSM3, FSM3_CLEAN))
+    self.assertNotEqual(-1, lib.safety_fwd_hook(2, FSM3))
+
+  def test_masked_in_the_ecm_exit(self):
+    self._gas_exit()
+    self._fsm3()
+    self.assertTrue(self._tx(FSM3, FSM3_CLEAN))  # no controls: the exit window
+    self.assertEqual(-1, lib.safety_fwd_hook(2, FSM3))
+    self._ecm(ECM3_DROPPED)  # the ECM dropped ACC first: the camera's own 0x270 may follow, as in stock (route 5d)
+    self.assertFalse(self._tx(FSM3, FSM3_CLEAN))
+    self.assertNotEqual(-1, lib.safety_fwd_hook(2, FSM3))
+
+  def test_not_after_the_hold_without_an_exit(self):
+    self._ecm(ECM3_DROPPED)
+    self._hold()
+    self._standby_frames()
+    self._gas()
+    self._fsm3()
+    self.assertFalse(self._tx(FSM3, FSM3_CLEAN))
+    self.assertNotEqual(-1, lib.safety_fwd_hook(2, FSM3))
+
+  def test_forwarded_when_op_stops_sending(self):
+    self._hold()
+    self._fsm3()
+    self.assertTrue(self._tx(FSM3, FSM3_CLEAN))
+    lib.set_timer(1_000_000 + 150_000)
+    self._keep_sending()  # still in the hold
+    self.assertNotEqual(-1, lib.safety_fwd_hook(2, FSM3))  # fail safe: OP's copy gone, the camera's gets through
+
+  def test_collision_warning_forwards(self):
+    self._hold()
+    self._fsm3()
+    self.assertTrue(self._tx(FSM3, FSM3_CLEAN))
+    self._cam(warning(FSM0_ACTIVE))
+    self.assertFalse(self._tx(FSM3, FSM3_CLEAN))
+    self.assertNotEqual(-1, lib.safety_fwd_hook(2, FSM3))
+
+
 C1_TAKEOVER = C1_BRAKE_TEST | 64
 
 
