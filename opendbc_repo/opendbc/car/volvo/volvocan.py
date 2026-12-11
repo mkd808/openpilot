@@ -115,6 +115,14 @@ def create_c1_fullstop_request(packer, stock_fsm2: dict, accel: float, flag_a: b
   return packer.make_can_msg("FSM2", 0, values)
 
 
+def create_c1_ecm_exit_request(packer, stock_fsm2: dict):
+  """ECM-led exit (route 00000060): the camera's own 0x160 (its request, no hydraulic flags in standby) with only its two
+  standby markers cleared (byte 2 bit 1, byte 3 bit 7), so the ECM keeps seeing an active camera until it drops ACC itself."""
+  values = {**stock_fsm2, "Byte_2_b4_0": int(stock_fsm2["Byte_2_b4_0"]) & ~0x02,
+            "Byte_3_b7_3": int(stock_fsm2["Byte_3_b7_3"]) & ~0x10}
+  return packer.make_can_msg("FSM2", 0, values)
+
+
 def create_c1_fsm0_hold(packer, stock: dict):
   """Phase C2: the camera's standby 0x30 for the car with ACCStatusActive set and its cancel reason cleared (volvo_c1.h)."""
   values = {**stock, "ACCStatusActive": 1, "Byte_3_b7_2": 0, "FCWSomething": 0}

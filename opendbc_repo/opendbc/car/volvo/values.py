@@ -223,6 +223,15 @@ class CarControllerParams:
   # only saw 0xA9, stayed resumable). volvo_c1.h allows it VOLVO_C1_C3_TAIL_US after OP's last C3 frame in the hold.
   C1_C3_TAIL_FRAMES = int(5. / DT_CTRL)
   C1_C3_TAIL_MAX_SPEED = 4 * CV.KPH_TO_MS  # under the panda's VOLVO_C1_FULLSTOP_KPH (5 km/h)
+  # ECM-led exit (route 00000060): 0x145 byte 7 bits 1-0 are the ECM's own ACC state (0b11 engaged). The ECM is the ACC master
+  # and in stock always drops ACC ~40 ms before the camera's 0x30 follows. The hold held 12.8 s, then the gas ended it and the
+  # camera's standby reached the ECM while it was still engaged -> it refused the next Set for the drive ("ACC unavailable").
+  # So when OP's standby hold ends with the ECM engaged, OP keeps the car's view of an active camera (the captured active 0x30,
+  # the camera's 0x160 with its standby markers cleared, the hold's brake-mode 0x280) and presses Cancel until the ECM drops
+  # ACC, at most this long or this fast. volvo_c1.h allows it VOLVO_C1_ECM_EXIT_US (1 s) / VOLVO_C1_ECM_EXIT_MAX_KPH (15 km/h).
+  C1_ECM_EXIT_FRAMES = int(0.8 / DT_CTRL)
+  C1_ECM_EXIT_MAX_SPEED = 12 * CV.KPH_TO_MS
+  C1_ECM3_MAX_AGE_FRAMES = 10  # 0x145 is 50 Hz: older than this, the ECM's state is unknown (not engaged)
   # Commanded stop test (its own flag file): a double-tap of the dash LKA switch, while OP long is active at
   # C1_CMD_STOP_MIN_KPH..C1_CMD_STOP_MAX_KPH with feet off and no lead, makes OP brake smoothly to a standstill and hold
   # (the full-stop stages + C3 double logic), independent of the planner's stop detection. It exists to test the latch

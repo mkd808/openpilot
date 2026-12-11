@@ -823,6 +823,135 @@ class TestVolvoC1C3(TestVolvoC1Hold):
     self._ends()
 
 
+# ECM-led exit (route 00000060): 0x145 byte 7 bits 1-0 = the ECM's ACC state; the hold ended on the gas with the ECM engaged
+ECM3_ENGAGED = bytes.fromhex("b91068fc8dee11ff")  # holding: byte0 0xB9, byte7 0xFF (engaged)
+ECM3_DROPPED = bytes.fromhex("a11068fc8dea51fe")  # 40 ms after the camera's standby reached it: byte7 0xFE (main on, not engaged)
+REQUEST_STANDBY = bytes.fromhex("9000dfd404d001bf")  # the camera's 0x160 in standby: byte 2 bit 1 and byte 3 bit 7 set
+REQUEST_EXIT = bytes.fromhex("9000dd5404d001bf")  # ... with both standby markers cleared
+REQUEST_STANDBY_MASKED = bytes.fromhex("00000a940400013f")
+REQUEST_EXIT_MASKED = bytes.fromhex("000008140400013f")
+FSM0_REPLAY = FSM0_ACTIVE  # OP's 0x30 in the exit: the captured clean active frame (the live ones are standby)
+MODE_STANDBY = bytes.fromhex("4000000000fcdc00")  # the camera's 0x280 in standby (brake mode, target 0xfc)
+MODE_EXIT = bytes.fromhex("400000000000dc00")  # the hold's brake mode, target 0, no traction (OP's in route 60)
+
+
+class TestVolvoC1EcmExit(unittest.TestCase):
+  setUp = TestVolvoC1Hold.setUp
+  _cam = TestVolvoC1Hold._cam
+  _speed = TestVolvoC1Hold._speed
+  _tx = TestVolvoC1Hold._tx
+  _stop = TestVolvoC1Hold._stop
+  _hold = TestVolvoC1Hold._hold
+
+  def _ecm(self, dat=ECM3_ENGAGED):
+    lib.safety_rx_hook(packet((0x145, dat, 0)))
+
+  def _standby_frames(self):
+    lib.safety_rx_hook(packet((ACC_REQUEST, REQUEST_STANDBY, 2)))
+    lib.safety_rx_hook(packet((ACC_REQUEST, REQUEST_STANDBY_MASKED, 2)))
+    lib.safety_rx_hook(packet((ACC_MODE, MODE_STANDBY, 2)))
+    self._cam(FSM0_STANDBY)
+
+  def _gas(self):
+    lib.safety_rx_hook(packet(packer.make_can_msg('PedalandBrake', 0, {'AccPedal': 30})))
+
+  def _gas_exit(self):
+    self._ecm()
+    self._hold()
+    self._standby_frames()
+    self._gas()
+    self.assertFalse(lib.get_controls_allowed())
+
+  def _exit_frames_ok(self):
+    return (self._tx(FSM0, FSM0_REPLAY) and self._tx(ACC_REQUEST, REQUEST_EXIT) and
+            self._tx(ACC_REQUEST, REQUEST_EXIT_MASKED) and self._tx(ACC_MODE, MODE_EXIT))
+
+  def test_gas_exit_keeps_the_active_view_until_the_ecm_drops(self):
+    self._gas_exit()
+    self.assertTrue(self._exit_frames_ok())  # no controls: the exit window
+    self.assertEqual(-1, lib.safety_fwd_hook(2, ACC_REQUEST))  # the camera's standby 0x160 stays off the car
+    self.assertEqual(-1, lib.safety_fwd_hook(2, ACC_MODE))
+    self.assertEqual(-1, lib.safety_fwd_hook(2, FSM0))
+    self._ecm(ECM3_DROPPED)  # OP's Cancel: the ECM drops ACC first, as in stock
+    self.assertFalse(self._tx(FSM0, FSM0_REPLAY))
+    self.assertFalse(self._tx(ACC_REQUEST, REQUEST_EXIT))
+    self.assertFalse(self._tx(ACC_MODE, MODE_EXIT))
+    self.assertNotEqual(-1, lib.safety_fwd_hook(2, ACC_REQUEST))  # now the camera's own frames reach the car
+    self._ecm()
+    self.assertFalse(self._tx(FSM0, FSM0_REPLAY))  # ended for good
+
+  def test_only_the_exit_frames_in_the_exit(self):
+    self._gas_exit()
+    lib.set_timer(1_000_000 + 150_000)  # setUp's active camera frames age out
+    self._ecm()
+    self._standby_frames()
+    self.assertFalse(self._tx(ACC_REQUEST, stopping(REQUEST_STANDBY, 0, 1, 0)))  # no hold flags: the driver drives off
+    self.assertFalse(self._tx(ACC_REQUEST, with_flags(REQUEST_EXIT, 1, 1)))
+    self.assertFalse(self._tx(ACC_REQUEST, with_request(REQUEST_EXIT, 10)))  # the camera's request only
+    self.assertFalse(self._tx(ACC_REQUEST, REQUEST))  # the active template isn't a fresh camera frame
+    self.assertFalse(self._tx(ACC_MODE, MODE_DRIVE))
+    self.assertFalse(self._tx(ACC_MODE, with_mode(MODE_EXIT, 0, 20)))  # no traction
+    self.assertFalse(self._tx(FSM0, FSM0_STANDBY[:7] + bytes([0x8f])))
+    self.assertTrue(self._tx(ACC_REQUEST, REQUEST_STANDBY))  # unchanged is fine, the markers are only ever cleared
+
+  def test_the_markers_are_never_set(self):
+    self._gas_exit()
+    lib.set_timer(1_000_000 + 150_000)  # the standby frames age out, only a clean one is fresh
+    self._ecm()
+    lib.safety_rx_hook(packet((ACC_REQUEST, REQUEST_EXIT, 2)))
+    self.assertTrue(self._tx(ACC_REQUEST, REQUEST_EXIT))
+    self.assertFalse(self._tx(ACC_REQUEST, REQUEST_STANDBY))
+
+  def test_no_exit_when_the_ecm_is_not_engaged(self):
+    self._ecm(ECM3_DROPPED)
+    self._hold()
+    self._standby_frames()
+    self._gas()
+    self.assertFalse(self._tx(FSM0, FSM0_REPLAY))
+    self.assertFalse(self._tx(ACC_REQUEST, REQUEST_EXIT))
+
+  def test_exit_times_out(self):
+    self._gas_exit()
+    t = 1_000_000
+    for _ in range(9):
+      t += 100_000
+      lib.set_timer(t)
+      self._ecm()
+      self._standby_frames()
+      self.assertTrue(self._exit_frames_ok())
+    lib.set_timer(t + 150_000)
+    self._ecm()
+    self._standby_frames()
+    self.assertFalse(self._tx(FSM0, FSM0_REPLAY))
+
+  def test_exit_ends_when_the_ecm_goes_quiet(self):
+    self._gas_exit()
+    lib.set_timer(1_000_000 + 150_000)
+    self._standby_frames()
+    self.assertFalse(self._tx(ACC_REQUEST, REQUEST_EXIT))
+
+  def test_exit_ends_when_the_camera_comes_back(self):
+    self._gas_exit()
+    self._cam(FSM0_ACTIVE)
+    self.assertFalse(self._tx(FSM0, FSM0_REPLAY))
+
+  def test_exit_ends_above_15_kph(self):
+    self._gas_exit()
+    self._speed(10)
+    self.assertTrue(self._exit_frames_ok())
+    self._speed(16)
+    self.assertFalse(self._tx(FSM0, FSM0_REPLAY))
+
+  def test_exit_frame_in_the_hold_only_with_the_ecm_engaged(self):
+    # OP may switch to the exit frames a frame before the panda sees the gas (or on its own hold end)
+    self._ecm()
+    self._hold()
+    self._standby_frames()
+    self.assertTrue(self._tx(ACC_REQUEST, REQUEST_EXIT))
+    self._ecm(ECM3_DROPPED)
+    self.assertFalse(self._tx(ACC_REQUEST, REQUEST_EXIT))
+
+
 C1_TAKEOVER = C1_BRAKE_TEST | 64
 
 

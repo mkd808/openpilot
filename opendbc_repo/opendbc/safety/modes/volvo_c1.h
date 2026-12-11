@@ -255,6 +255,22 @@ static uint32_t volvo_c1_c3_ts = 0U;
 #define VOLVO_C1_C3_TAIL_US 5500000U
 static bool volvo_c1_c3_live = false;  // OP sent C3 inside the stop or hold (the tail's start)
 static uint32_t volvo_c1_c3_live_ts = 0U;
+// ECM-led exit (route 00000060): the ECM is the ACC master. 0x145 byte 7 bits 1-0 are its own ACC state (0b11 engaged: ff/fb;
+// fe/fa main on, not engaged; fd main off; f9 just switched off from engaged), and in stock it always drops ACC first, the
+// camera's 0x30 following ~40 ms later. When the camera's standby reached the ECM while the ECM was still engaged (the
+// gas ended the hold, 82.99 s: the panda dropped the controls and forwarded the camera's 0x160/0x30 at once), the ECM
+// refused the next Set (fa -> f9, "ACC unavailable") until an ignition cycle. So when the standby hold ends with the ECM
+// engaged, OP may keep the car's view of an active camera without controls until the ECM drops ACC (OP's Cancel makes it):
+// the captured active 0x30, the camera's own 0x160 with only its two standby markers cleared (no hydraulic flags) and the
+// hold's brake mode 0x280 (no traction). Ends for good on the ECM's drop, VOLVO_C1_ECM_EXIT_US, the camera's ACC back on,
+// the collision warning, VOLVO_C1_ECM_EXIT_MAX_KPH, or the ECM's 0x145 going quiet.
+#define VOLVO_C1_ECM_EXIT_US 1000000U
+#define VOLVO_C1_ECM_EXIT_MAX_KPH 15.0f
+#define VOLVO_C1_ECM3_MAX_AGE_US 100000U  // 0x145 is 50 Hz
+static bool volvo_c1_ecm_engaged_raw = false;
+static uint32_t volvo_c1_ecm3_ts = 0U;
+static bool volvo_c1_ecm_exit = false;
+static uint32_t volvo_c1_ecm_exit_ts = 0U;
 static bool volvo_c1_fsm0_relayed = false;
 static uint32_t volvo_c1_fsm0_relay_ts = 0U;
 static VolvoC1CamFrames volvo_c1_cam_request;
@@ -420,6 +436,28 @@ static uint32_t volvo_c1_op_request_ts = 0U;
 static bool volvo_c1_op_mode_sent = false;
 static uint32_t volvo_c1_op_mode_ts = 0U;
 
+// the ECM reports its ACC engaged (0x145 byte 7 bits 1-0 = 0b11) in a recent frame
+static bool volvo_c1_ecm_engaged(void) {
+  return volvo_c1_recent(volvo_c1_ecm_engaged_raw, volvo_c1_ecm3_ts, VOLVO_C1_ECM3_MAX_AGE_US);
+}
+
+// Ends the ECM-led exit for good (see VOLVO_C1_ECM_EXIT_US)
+static void volvo_c1_ecm_exit_update(void) {
+  if (volvo_c1_ecm_exit) {
+    const bool timed_out = safety_get_ts_elapsed(microsecond_timer_get(), volvo_c1_ecm_exit_ts) > VOLVO_C1_ECM_EXIT_US;
+    const bool too_fast = vehicle_speed.max >= (VOLVO_C1_ECM_EXIT_MAX_KPH * VEHICLE_SPEED_FACTOR / 3.6f);
+    if (!volvo_c1_ecm_engaged() || timed_out || too_fast || volvo_c1_acc_active || volvo_c1_cam_alert_active()) {
+      volvo_c1_ecm_exit = false;
+    }
+  }
+}
+
+// the ECM-led exit window, its end conditions checked now (TX and forwarding also run between RX frames)
+static bool volvo_c1_ecm_exit_on(void) {
+  volvo_c1_ecm_exit_update();
+  return volvo_c1_ecm_exit;
+}
+
 // Ends the hold for good (and the controls with it, the camera being in standby) once a condition fails
 static void volvo_c1_c2_update(void) {
   if (volvo_c1_c2_hold) {
@@ -433,8 +471,15 @@ static void volvo_c1_c2_update(void) {
       volvo_c1_c2_hold = false;
       volvo_c1_fullstop_sent = false;
       controls_allowed = false;
+      // the camera is still in standby: if the ECM still has ACC engaged, it must drop it before it sees the camera's
+      // standby (route 00000060), so the exit window opens (a camera back on or the collision warning need none)
+      if (volvo_c1_ecm_engaged() && !volvo_c1_acc_active && !volvo_c1_cam_alert_active()) {
+        volvo_c1_ecm_exit = true;
+        volvo_c1_ecm_exit_ts = microsecond_timer_get();
+      }
     }
   }
+  volvo_c1_ecm_exit_update();
 }
 
 // Takeover PoC: ends the whole-drive standby (and the controls with it) on the pedals, the camera waking, the collision
@@ -478,6 +523,31 @@ static bool volvo_c1_fsm0_hold_ok(const CANPacket_t *msg) {
     }
   }
   return ok;
+}
+
+// The ECM-led exit's 0x160: one of the camera's recent frames with at most its standby markers (byte 2 bit 1, byte 3 bit 7)
+// cleared, never set, and nothing else changed: the camera's own request, no hydraulic flags
+static bool volvo_c1_ecm_exit_request_ok(const CANPacket_t *msg) {
+  const bool no_flags = ((msg->data[2] & 0x20U) == 0U) && ((msg->data[5] & 0x20U) == 0U);
+  bool ok = false;
+  for (uint8_t i = 0U; i < VOLVO_C1_CAM_FRAMES; i++) {
+    if (volvo_c1_cam_frame_fresh(&volvo_c1_cam_request, i)) {
+      const uint8_t *cam = volvo_c1_cam_request.data[i];
+      bool same = (((msg->data[2] & 0x02U) == 0U) || ((cam[2] & 0x02U) != 0U)) &&
+                  (((msg->data[3] & 0x80U) == 0U) || ((cam[3] & 0x80U) != 0U));
+      for (uint8_t byte = 0U; byte < 8U; byte++) {
+        const uint8_t keep = (byte == 2U) ? 0xFDU : ((byte == 3U) ? 0x7FU : 0xFFU);
+        same = same && ((msg->data[byte] & keep) == (cam[byte] & keep));
+      }
+      ok = ok || same;
+    }
+  }
+  return no_flags && ok;
+}
+
+// The ECM-led exit's 0x280: the hold's brake mode with no traction (volvo_c1_acc_mode_tx_ok checks the rest)
+static bool volvo_c1_ecm_exit_mode_ok(const CANPacket_t *msg) {
+  return ((msg->data[6] & 0x3U) == 0U) && (msg->data[7] == 0U) && volvo_c1_acc_mode_tx_ok(msg);
 }
 
 // C3 inside the stop: while OP stops (VOLVO_C1_FULLSTOP_KPH, its stopping frames) or holds
@@ -672,6 +742,9 @@ static void volvo_c1_optional_rx(const CANPacket_t *msg) {
       }
       if (msg->addr == VOLVO_C1_ECM3) {
         volvo_c1_cam_frames_store(&volvo_c1_ecm3_frames, msg);
+        volvo_c1_ecm_engaged_raw = (msg->data[7] & 0x03U) == 0x03U;  // the ECM's ACC state (see VOLVO_C1_ECM_EXIT_US)
+        volvo_c1_ecm3_ts = microsecond_timer_get();
+        volvo_c1_ecm_exit_update();
       }
     }
     if ((msg->addr == VOLVO_C1_BUTTONS) && (GET_LEN(msg) == 8U)) {
@@ -851,11 +924,14 @@ static bool volvo_c1_tx_hook(const CANPacket_t *msg) {
   }
 
   if (msg->addr == VOLVO_C1_ACC_REQUEST) {
-    tx &= volvo_c1_long_allowed() && volvo_c1_acc_request_tx_ok(msg);
+    bool op_ok = volvo_c1_long_allowed() && volvo_c1_acc_request_tx_ok(msg);
     if (volvo_c1_c2_hold && !volvo_c1_tko_active) {
       // in the hold only the hold: the stopping bit, flag B, no positive request
-      tx &= ((msg->data[0] & 0x08U) != 0U) && ((msg->data[5] & 0x20U) != 0U) && (((int)(msg->data[7] & 0x7FU) - 64) <= 0);
+      op_ok = op_ok && ((msg->data[0] & 0x08U) != 0U) && ((msg->data[5] & 0x20U) != 0U) && (((int)(msg->data[7] & 0x7FU) - 64) <= 0);
     }
+    // the ECM-led exit (no controls needed), or its first frames while the hold is still on and the ECM engaged
+    const bool exit_ok = (volvo_c1_ecm_exit_on() || (volvo_c1_c2_hold && volvo_c1_ecm_engaged())) && volvo_c1_ecm_exit_request_ok(msg);
+    tx &= op_ok || exit_ok;
     if (tx && ((msg->data[0] & 0x08U) != 0U)) {
       volvo_c1_fullstop_sent = true;
       volvo_c1_fullstop_ts = microsecond_timer_get();
@@ -888,7 +964,9 @@ static bool volvo_c1_tx_hook(const CANPacket_t *msg) {
     // controls allowed, recently full-stopping, stopped; the hold frame still passes volvo_c1_fsm0_hold_ok.
     const bool fs_standstill_hold = volvo_c1_brake_test && volvo_c1_fullstop_recent() && !vehicle_moving;
     const bool c2_status = (volvo_c1_c2_hold || volvo_c1_tko_active || fs_standstill_hold) && volvo_c1_long_allowed() && volvo_c1_fsm0_hold_ok(msg);
-    tx &= c2_status || (volvo_c1_brake_test && volvo_c1_long_allowed() && !volvo_c1_c2_hold &&
+    // the ECM-led exit: the same active replay after the hold, without controls, until the ECM drops ACC
+    const bool exit_status = volvo_c1_ecm_exit_on() && volvo_c1_fsm0_hold_ok(msg);
+    tx &= c2_status || exit_status || (volvo_c1_brake_test && volvo_c1_long_allowed() && !volvo_c1_c2_hold &&
           volvo_c1_recent(volvo_c1_op_braked, volvo_c1_op_brake_ts, VOLVO_C1_BRAKE_RELAY_WINDOW_US) && volvo_c1_fsm0_relay_ok(msg));
     if (tx) {
       volvo_c1_fsm0_relayed = true;
@@ -908,8 +986,9 @@ static bool volvo_c1_tx_hook(const CANPacket_t *msg) {
     }
   }
   if (msg->addr == VOLVO_C1_ACC_MODE) {
-    tx &= volvo_c1_long_allowed() && volvo_c1_acc_mode_tx_ok(msg);
-    tx &= volvo_c1_tko_active || !volvo_c1_c2_hold || (((unsigned int)msg->data[6] & 0x3U) == 0U);  // brake mode only in the c2 hold
+    const bool op_ok = volvo_c1_long_allowed() && volvo_c1_acc_mode_tx_ok(msg) &&
+                       (volvo_c1_tko_active || !volvo_c1_c2_hold || (((unsigned int)msg->data[6] & 0x3U) == 0U));  // brake mode only in the c2 hold
+    tx &= op_ok || (volvo_c1_ecm_exit_on() && volvo_c1_ecm_exit_mode_ok(msg));
     if (tx) {
       volvo_c1_op_mode_sent = true;
       volvo_c1_op_mode_ts = microsecond_timer_get();
@@ -938,8 +1017,9 @@ static bool volvo_c1_fwd_hook(int bus_num, int addr) {
   if (volvo_c1_cam_alert_active() && ((op_sends && ((unsigned int)bus_num == VOLVO_PARTY_BUS)) || relayed_brake || relayed_fsm0)) {
     return false;  // the collision warning lockout: the camera's frames and the car's 0x1B0 always get through
   }
-  return (((unsigned int)bus_num == VOLVO_PARTY_BUS) && op_sends && volvo_c1_long_allowed()) || relayed_brake || relayed_fsm0 ||
-         relayed_buttons || c3_ecm;
+  // in the ECM-led exit OP's 0x160/0x280 keep the camera's standby frames off the car without controls
+  return (((unsigned int)bus_num == VOLVO_PARTY_BUS) && op_sends && (volvo_c1_long_allowed() || volvo_c1_ecm_exit_on())) ||
+         relayed_brake || relayed_fsm0 || relayed_buttons || c3_ecm;
 }
 static safety_config volvo_c1_init(uint16_t param) {
   volvo_c1_long = GET_FLAG(param, VOLVO_C1_PARAM_LONG);
@@ -958,6 +1038,8 @@ static safety_config volvo_c1_init(uint16_t param) {
   volvo_c1_tko_active = false;
   volvo_c1_c3_sent = false;
   volvo_c1_c3_live = false;
+  volvo_c1_ecm_engaged_raw = false;
+  volvo_c1_ecm_exit = false;
   volvo_c1_cam_frames_clear(&volvo_c1_ecm_acc_frames);
   volvo_c1_cam_frames_clear(&volvo_c1_ecm7_frames);
   volvo_c1_cam_frames_clear(&volvo_c1_ecm3_frames);

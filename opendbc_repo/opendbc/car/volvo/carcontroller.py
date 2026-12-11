@@ -9,7 +9,7 @@ from opendbc.car.lateral import apply_std_steer_angle_limits
 from opendbc.car.volvo.eucd_params import LongMode
 from opendbc.car.volvo.volvocan import (c1_next_long_mode, create_c1_acc_mode, create_c1_acc_request, create_c1_brake_relay, create_c1_cancel,
                                         create_c1_ecm_acc_off, create_c1_fsm0_hold, create_c1_set,
-                                        create_c1_fullstop_request,
+                                        create_c1_fullstop_request, create_c1_ecm_exit_request,
                                         create_c1_fsm0_relay,
                                         create_c1_pscm_message, create_c1_resume, create_c1_steering_control)
 from opendbc.car.volvo.values import CarControllerParams, VolvoSafetyFlags
@@ -75,6 +75,9 @@ class CarController(CarControllerBase):
     self.c1_c2_end = None  # the frame the reported hold ends after the stage machine let go
     self.c1_c2_failed = False  # stage 5 came after the camera's standby: nothing more to send
     self.c1_c3_frame = None  # the last frame OP sent the camera C3's masked ECM frames in a stop (starts the C3 tail)
+    self.c1_ecm_engaged = False  # the ECM's own ACC state, 0x145 byte 7 bits 1-0 = 0b11 (C1_ECM_EXIT_FRAMES)
+    self.c1_ecm3_frame = None  # the frame its last 0x145 came in
+    self.c1_ecm_exit_frame = None  # the ECM-led exit after the standby hold, the frame it began
     self.c1_ob_stop = False  # this frame OP may brake for a stop
     self.c1_ob_check_frame = None
     self.c1_ob_active = False  # OP's planner brakes, or ramps back out of it
@@ -388,6 +391,27 @@ class CarController(CarControllerBase):
     if not any(addr == 0x1B0 and bus == 2 for addr, _, bus in can_sends):
       can_sends += [create_c1_brake_relay(self.packer, f) for f in getattr(CS, "c1_brake_msg_frames", [])]
 
+  def _c1_ecm_exit(self, CS, request_frames, mode_frames) -> list | None:
+    """ECM-led exit (C1_ECM_EXIT_FRAMES, route 00000060): after the standby hold, until the ECM drops ACC (0x145 byte 7), the
+    car keeps seeing an active camera: the captured active 0x30, the camera's 0x160 with its standby markers cleared and the
+    hold's brake-mode 0x280 (no traction, no hydraulic flags: the driver's gas or the car's own brake does the rest), and
+    Cancel, so the ECM drops ACC first as in stock. None once it ends (the camera's frames reach the car again)."""
+    CCP = CarControllerParams
+    since = self.frame - self.c1_ecm_exit_frame
+    why = ("the ECM dropped ACC" if not self.c1_ecm_engaged else
+           "timeout: the ECM kept ACC" if since > CCP.C1_ECM_EXIT_FRAMES else
+           "the camera's ACC is back" if getattr(CS, "c1_cam_acc_active", False) else
+           "too fast" if CS.out.vEgo > CCP.C1_ECM_EXIT_MAX_SPEED else None)
+    if why is not None:
+      carlog.warning(f"volvo_c1_ecm_exit end ({why}) after {since * DT_CTRL:.2f} s at {CS.out.vEgo * 3.6:.1f} km/h")
+      self.c1_ecm_exit_frame = None
+      return None
+    sends = [create_c1_ecm_exit_request(self.packer, f) for f in request_frames]
+    sends += [create_c1_acc_mode(self.packer, f, 0., LongMode.BRAKE, 0.) for f in mode_frames]
+    sends += [create_c1_fsm0_hold(self.packer, f) for f in self._c1_fsm0_hold_src(CS)]
+    self._c1_cancel(CS, sends)
+    return sends
+
   def _c1_hold_mode(self) -> bool:
     return (CarControllerParams.C1_FULLSTOP_HOLD or self.c1_fs_hold_armed or self.c1_c3_armed or
             self.c1_tko_armed or self.c1_cmd_stop)
@@ -413,6 +437,11 @@ class CarController(CarControllerBase):
       # it OP just lets go (the camera is already off) and the alert shows
       self.c1_c2_failed = self.c1_c2
       self.c1_handoff = not self.c1_c2
+    if stage in (0, 5) and self.c1_c2 and self.c1_ecm_engaged and self.c1_ecm_exit_frame is None:
+      # the camera is in standby but the ECM still has ACC engaged: it must drop ACC before it sees the camera's standby
+      # (route 00000060), so OP keeps the active view and presses Cancel until it does (_c1_ecm_exit)
+      carlog.warning(f"volvo_c1_ecm_exit start ({why}) at {CS.out.vEgo * 3.6:.1f} km/h: the ECM still has ACC engaged")
+      self.c1_ecm_exit_frame = self.frame
     if stage in (0, 5):
       self.c1_c2 = False
       self.c1_cmd_stop = False  # a commanded stop (LKA double-tap) ends here: held out, released, or aborted
@@ -479,6 +508,11 @@ class CarController(CarControllerBase):
     stock ACC (C1_LONG_HANDOFF_SPEED); until ACC is off OP's frames keep going out, also at a standstill."""
     CCP = CarControllerParams
     self._c1_cmd_stop_update(CC, CS)  # LKA double-tap commanded stop (arm/cancel/abort), before the braking logic below
+    ecm3 = getattr(CS, "c1_ecm3_frames", [])
+    if ecm3:
+      self.c1_ecm_engaged, self.c1_ecm3_frame = (int(ecm3[-1]["Byte_7"]) & 0x3) == 0x3, self.frame
+    elif self.c1_ecm3_frame is None or self.frame - self.c1_ecm3_frame > CCP.C1_ECM3_MAX_AGE_FRAMES:
+      self.c1_ecm_engaged = False
     request_frames, mode_frames = CS.c1_stock_acc_request_frames, CS.c1_stock_acc_mode_frames
     cam_active = getattr(CS, "c1_cam_acc_active", False)
     # Capture the camera's last clean ACTIVE templates (not braking) while it is engaged, for the takeover hold replay:
@@ -512,6 +546,7 @@ class CarController(CarControllerBase):
         if self.c1_fs_stage:
           self._c1_fs_go(0, CS, "the camera's collision warning")
           CS.c1_c2_hold, self.c1_c2_end = False, None
+        self.c1_ecm_exit_frame = None
         return []
       self.c1_cam_alert_frame = None
     if request_frames:
@@ -568,6 +603,10 @@ class CarController(CarControllerBase):
       cam_owns = False  # takeover: the camera is standby, its frames aren't commands; OP owns the drive
     self._c1_deepen(CC, CS, cam_hydraulic and cam_owns and cam_mode_known and not CS.out.standstill)
     self._c1_fullstop(CC, CS, cam_hydraulic and not tko_standby)  # the standby camera isn't really braking
+    if self.c1_ecm_exit_frame is not None:
+      exit_sends = self._c1_ecm_exit(CS, request_frames, mode_frames)
+      if exit_sends is not None:
+        return exit_sends
     if self.c1_fs_stage >= 2:
       cam_owns = False  # OP's stop and hold (also at the standstill, which otherwise is the camera's)
     brake_test = self._c1_brake_test(CC, CS, cam_brakes)
