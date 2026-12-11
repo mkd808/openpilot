@@ -247,6 +247,14 @@ static VolvoC1CamFrames volvo_c1_ecm7_frames;
 static VolvoC1CamFrames volvo_c1_ecm3_frames;
 static bool volvo_c1_c3_sent = false;
 static uint32_t volvo_c1_c3_ts = 0U;
+// C3 tail: after the hold ends (c2 hold over, controls dropped) the ECM keeps its standstill-hold flag (0x145 byte0 bit 4,
+// 0xB1) up ~3 s. Unmasked, the camera in standby stored 0x30 byte3 = 0x08 and refused ACC for the rest of the drive (routes
+// 5e/5f). So for VOLVO_C1_C3_TAIL_US after OP's last C3 frame of the stop, OP may still send the camera the masked ECM
+// frames and the 0x1B0 relay, without controls; it ends on the camera's ACC back on, the collision warning or moving off.
+// Only the camera's view changes: the car side gets nothing from OP in the tail.
+#define VOLVO_C1_C3_TAIL_US 5500000U
+static bool volvo_c1_c3_live = false;  // OP sent C3 inside the stop or hold (the tail's start)
+static uint32_t volvo_c1_c3_live_ts = 0U;
 static bool volvo_c1_fsm0_relayed = false;
 static uint32_t volvo_c1_fsm0_relay_ts = 0U;
 static VolvoC1CamFrames volvo_c1_cam_request;
@@ -311,6 +319,11 @@ static bool volvo_c1_acc_request_tx_ok(const CANPacket_t *msg) {
           // in the full stop OP may clear it, never set it (route 0000005d: the camera set it going to standby in the hold,
           // OP's copy carried it to the car and the brake module dropped the hold 70 ms later)
           keep &= 0xFDU;
+        }
+        if ((byte == 3U) && fullstop_ok && ((msg->data[3] & 0x80U) == 0U)) {
+          // byte 3 bit 7: another camera standby marker (never set in 70k active/holding frames); the same rule as byte 2
+          // bit 1 (routes 5e/5f: OP's copy carried it into the hold and the brake module let go 90-110 ms later)
+          keep &= 0x7FU;
         }
         same = same && (msg->data[byte] == cam[byte]);
         same_but_flags = same_but_flags && ((msg->data[byte] & keep) == (cam[byte] & keep));
@@ -467,11 +480,25 @@ static bool volvo_c1_fsm0_hold_ok(const CANPacket_t *msg) {
   return ok;
 }
 
+// C3 inside the stop: while OP stops (VOLVO_C1_FULLSTOP_KPH, its stopping frames) or holds
+static bool volvo_c1_c3_in_stop(void) {
+  return volvo_c1_brake_test && (volvo_c1_c2_hold || (controls_allowed && volvo_c1_fullstop_recent() &&
+         (vehicle_speed.max < (VOLVO_C1_FULLSTOP_KPH * VEHICLE_SPEED_FACTOR / 3.6f))));
+}
+
+// the C3 tail (VOLVO_C1_C3_TAIL_US): ended for good by the camera's ACC back on, the collision warning or moving off
+static bool volvo_c1_c3_tail(void) {
+  const bool slow = vehicle_speed.max < (VOLVO_C1_FULLSTOP_KPH * VEHICLE_SPEED_FACTOR / 3.6f);
+  if (volvo_c1_acc_active || volvo_c1_cam_alert_active() || !slow) {
+    volvo_c1_c3_live = false;
+  }
+  return volvo_c1_brake_test && volvo_c1_recent(volvo_c1_c3_live, volvo_c1_c3_live_ts, VOLVO_C1_C3_TAIL_US);
+}
+
 // C3: the car's ECM frame for the camera with only its ACC-active state cleared (0x2C5 SpeedTargetACC, byte 0 bit 0 and
-// byte 1; 0x2B5 byte 4 bit 0), while OP stops (VOLVO_C1_FULLSTOP_KPH, its stopping frames) or holds
+// byte 1; 0x2B5 byte 4 bit 0; 0x145 byte0 bits 3/4), in the stop or hold, or in the tail after it
 static bool volvo_c1_c3_tx_ok(const CANPacket_t *msg) {
-  const bool when = volvo_c1_brake_test && (volvo_c1_c2_hold || (controls_allowed && volvo_c1_fullstop_recent() &&
-                    (vehicle_speed.max < (VOLVO_C1_FULLSTOP_KPH * VEHICLE_SPEED_FACTOR / 3.6f))));
+  const bool when = volvo_c1_c3_in_stop() || volvo_c1_c3_tail();
   const VolvoC1CamFrames *frames = (msg->addr == VOLVO_C1_ECM_ACC) ? &volvo_c1_ecm_acc_frames :
                                    ((msg->addr == VOLVO_C1_ECM3) ? &volvo_c1_ecm3_frames : &volvo_c1_ecm7_frames);
   bool ok = false;
@@ -845,9 +872,10 @@ static bool volvo_c1_tx_hook(const CANPacket_t *msg) {
   if ((msg->addr == VOLVO_C1_BRAKE_MESSAGES) && (msg->bus == VOLVO_PARTY_BUS)) {
     // relay allowed while OP braked recently OR through the standstill hold (c2): the hold mask must cover the whole stop,
     // not just the ~0.3 s brake-relay window, so the camera never sees the brake module's hold (byte 2 bit 6) and faults
-    tx &= volvo_c1_brake_test && volvo_c1_long_allowed() &&
-          (volvo_c1_recent(volvo_c1_op_braked, volvo_c1_op_brake_ts, VOLVO_C1_BRAKE_RELAY_WINDOW_US) || volvo_c1_c2_hold) &&
-          volvo_c1_brake_relay_ok(msg);
+    // and in the C3 tail without controls (the camera keeps a consistent view while the ECM's hold flag clears)
+    const bool relay_stop = volvo_c1_long_allowed() &&
+                            (volvo_c1_recent(volvo_c1_op_braked, volvo_c1_op_brake_ts, VOLVO_C1_BRAKE_RELAY_WINDOW_US) || volvo_c1_c2_hold);
+    tx &= volvo_c1_brake_test && (relay_stop || volvo_c1_c3_tail()) && volvo_c1_brake_relay_ok(msg);
     if (tx) {
       volvo_c1_relayed = true;
       volvo_c1_relay_ts = microsecond_timer_get();
@@ -868,10 +896,15 @@ static bool volvo_c1_tx_hook(const CANPacket_t *msg) {
     }
   }
   if (((msg->addr == VOLVO_C1_ECM_ACC) || (msg->addr == VOLVO_C1_ECM7) || (msg->addr == VOLVO_C1_ECM3)) && (msg->bus == VOLVO_PARTY_BUS)) {
+    const bool in_stop = volvo_c1_c3_in_stop();
     tx &= volvo_c1_c3_tx_ok(msg) && !volvo_c1_cam_alert_active();
     if (tx) {
       volvo_c1_c3_sent = true;
       volvo_c1_c3_ts = microsecond_timer_get();
+    }
+    if (tx && in_stop) {
+      volvo_c1_c3_live = true;  // (re)starts the tail window
+      volvo_c1_c3_live_ts = microsecond_timer_get();
     }
   }
   if (msg->addr == VOLVO_C1_ACC_MODE) {
@@ -924,6 +957,7 @@ static safety_config volvo_c1_init(uint16_t param) {
   volvo_c1_c2_stopped = false;
   volvo_c1_tko_active = false;
   volvo_c1_c3_sent = false;
+  volvo_c1_c3_live = false;
   volvo_c1_cam_frames_clear(&volvo_c1_ecm_acc_frames);
   volvo_c1_cam_frames_clear(&volvo_c1_ecm7_frames);
   volvo_c1_cam_frames_clear(&volvo_c1_ecm3_frames);
