@@ -137,6 +137,7 @@ def long_params():
 FSM3_ID = 0x270
 FSM3_CLEAN_60 = bytes.fromhex("0000ffff87000000")  # the camera's 0x270 (route 60), no counter or checksum
 FSM3_CANCEL_60 = bytes.fromhex("0000ffff87000100")  # with its own ACC cancel (byte 6 bit 0), 69.06-74.09 in route 60's hold
+FSM5_ID = 0x355
 
 
 class Drive:
@@ -151,7 +152,7 @@ class Drive:
   def step(self, accel, request=FSM2_DRIVE, mode=FSM4_DRIVE_FRAME, long_active=True, enabled=True, standstill=False, v_ego=20.,
            lka=False, lead=False, gas=False, brake_msg=None, fsm0=None, a_ego=0., lead_braking=None, stop_braking=False,
            stop_decel=0., plan_ahead=0., plan_accel=None, stopped_lead_decel=0., signal_ahead=0., brake_hold=False,
-           resume=False, brake=False, cam_active=True, button=None, ecm=False, feed_speed=False, ecm3=ECM3_HOLD, fsm3=None):
+           resume=False, brake=False, cam_active=True, button=None, ecm=False, feed_speed=False, ecm3=ECM3_HOLD, fsm3=None, fsm5=None):
     if feed_speed:
       for _ in range(3):
         lib.safety_rx_hook(packet(CANPacker(DBC).make_can_msg('VehicleSpeed1', 0, {'VehicleSpeed': (0. if standstill else v_ego) * 3.6})))
@@ -161,6 +162,8 @@ class Drive:
       lib.safety_rx_hook(packet((BRAKE_MSGS, brake_msg, 0)))
     if fsm3 is not None:
       lib.safety_rx_hook(packet((FSM3_ID, fsm3, 2)))
+    if fsm5 is not None:
+      lib.safety_rx_hook(packet((FSM5_ID, fsm5, 2)))
     if fsm0 is not None:
       lib.safety_rx_hook(packet((FSM0_ID, fsm0, 2)))
     if button is not None:
@@ -183,7 +186,8 @@ class Drive:
                          c1_ecm_acc_frames=[parse("ACC", 0x2C5, 17, ECM_ACC_ON)] if ecm else [],
                          c1_ecm7_frames=[parse("ECM7", 0x2B5, 25, ECM7_ON)] if ecm else [],
                          c1_ecm3_frames=[parse("ECM3", 0x145, 50, ecm3)] if ecm else [],
-                         c1_fsm3_frames=[] if fsm3 is None else [parse("FSM3", FSM3_ID, 36, fsm3)])
+                         c1_fsm3_frames=[] if fsm3 is None else [parse("FSM3", FSM3_ID, 36, fsm3)],
+                         c1_fsm5_frames=[] if fsm5 is None else [parse("FSM5", FSM5_ID, 10, fsm5)])
     cc = structs.CarControl.new_message(longActive=long_active, enabled=enabled)
     cc.actuators.accel = accel
     cc.hudControl.leadVisible = lead
@@ -202,7 +206,7 @@ class Drive:
     self.cancels = [(a, d, b) for a, d, b in sends if a == BUTTONS]
     for msg in self.cancels:
       assert lib.safety_tx_hook(packet(msg)), msg
-    self.relays = [(a, d, b) for a, d, b in sends if a in (BRAKE_MSGS, FSM0_ID, 0x2C5, 0x2B5, 0x145, FSM3_ID)]
+    self.relays = [(a, d, b) for a, d, b in sends if a in (BRAKE_MSGS, FSM0_ID, 0x2C5, 0x2B5, 0x145, FSM3_ID, FSM5_ID)]
     for msg in self.relays:
       assert lib.safety_tx_hook(packet(msg)), msg
     return {a: d for a, d, _ in long_sends}
@@ -2158,3 +2162,113 @@ def test_fsm3_cancel_masked_in_the_ecm_exit(cmd_stop_flag):
   assert drive.cc.c1_ecm_exit_frame is None and not fsm3_sent(drive)
   assert lib.safety_fwd_hook(2, FSM3_ID) != -1
   assert not lib.safety_tx_hook(packet((FSM3_ID, FSM3_CLEAN_60, 0)))
+
+
+# 0x355 (FSM5, 10 Hz) on route 65: byte 0 0xCB with the camera's ACC active, 0xCF on but not engaged; byte 2 the vehicle speed;
+# byte 5 alternates 0x55/0xAA. At 105.768 the camera's 0xCF reached the ECM while it still had ACC engaged -> lockout.
+FSM5_MOVING_65 = (bytes.fromhex("cb2f050808552000"), bytes.fromhex("cb2f050808aa2000"))  # 103.069, active at 5 km/h
+FSM5_ACTIVE_65 = (bytes.fromhex("cb2f000808552000"), bytes.fromhex("cb2f000808aa2000"))  # active at the standstill
+FSM5_STANDBY_65 = (bytes.fromhex("cf2f000808552000"), bytes.fromhex("cf2f000808aa2000"))  # 105.768 on
+
+
+def fsm5_sent(drive):
+  return [d for a, d, b in drive.relays if a == FSM5_ID and b == 0]
+
+
+def fsm5_clock(tick):
+  """the camera's 0x355 every 10th tick (10 Hz), its byte 5 alternating as on the car"""
+  n = [0]
+
+  def tick5(frames, **kwargs):
+    fsm5 = frames[(n[0] // 10) % 2] if n[0] % 10 == 0 else None
+    n[0] += 1
+    return tick(fsm5=fsm5, **kwargs)
+  return tick5
+
+
+def test_fsm5_active_frame_round_trips():
+  # the parsed camera frame repacked with byte 0 and byte 5 replaced: every other byte (speed, road sign, ...) unchanged
+  from opendbc.car.volvo.volvocan import create_c1_fsm5_active
+  packer = CANPacker(DBC)
+  for live in FSM5_STANDBY_65 + FSM5_MOVING_65 + (bytes.fromhex("cf2f2e0a08552000"),):
+    for parity in (0x55, 0xAA):
+      addr, dat, bus = create_c1_fsm5_active(packer, parse("FSM5", FSM5_ID, 10, live), 0xCB, parity)
+      assert (addr, bus) == (FSM5_ID, 0)
+      assert bytes(dat) == bytes([0xCB]) + live[1:5] + bytes([parity]) + live[6:]
+
+
+def held_with_fsm5(drive, tick, tick5, ecm3=ECM3_ENGAGED_60, seconds=5):
+  """OP's commanded stop from 10 km/h to a standby hold with the ECM engaged, the camera's 0x355 at 10 Hz; OP's 0x355 sent"""
+  sent = []
+  double_tap(drive, v_ego=10., ecm3=ecm3, fsm5=FSM5_MOVING_65[0])  # captures the active byte 0
+  for _ in range(200):
+    tick5(FSM5_MOVING_65, v_ego=6., ecm3=ecm3)
+  assert not fsm5_sent(drive)  # not above the full-stop speed
+  tick(v_ego=0.5, ecm3=ecm3, fsm5=FSM5_ACTIVE_65[0])
+  sent += fsm5_sent(drive)
+  assert drive.cc.c1_fs_stage >= 2 and sent == [FSM5_ACTIVE_65[1]]  # from OP's stopping frames on, the other byte 5
+  tick5(FSM5_STANDBY_65, v_ego=0.5, fsm0=FSM0_STANDBY, cam_active=False, ecm3=ecm3)
+  sent += fsm5_sent(drive)
+  for _ in range(seconds * 100):
+    tick5(FSM5_STANDBY_65, standstill=True, fsm0=FSM0_STANDBY, cam_active=False, brake_hold=True, request=FSM2_STANDBY_60,
+          ecm3=ecm3)
+    sent += fsm5_sent(drive)  # every one tx-validated by the panda in step()
+    assert lib.safety_fwd_hook(2, FSM5_ID) == -1  # the camera's "not engaged" 0x355 stays off the car
+  assert drive.cc.c1_fs_stage == 4 and drive.cc.c1_c2
+  return sent
+
+
+def test_fsm5_active_replay_through_the_stop_and_hold(cmd_stop_flag):
+  # route 65: the camera's 0xCF reached the ECM in the hold while it had ACC engaged -> Set refused for the drive. OP sends the
+  # car the camera's 0x355 with the active byte 0 and its own alternating byte 5, one per camera frame
+  drive = Drive(param=50)
+  tick = clock(drive)
+  sent = held_with_fsm5(drive, tick, fsm5_clock(tick))
+  assert len(sent) >= 50  # 10 Hz over 5 s, the camera's cadence
+  assert all(d[0] == 0xCB and d[1:5] == bytes.fromhex("2f000808") and d[6:] == bytes.fromhex("2000") for d in sent)
+  assert all(d[5] in (0x55, 0xAA) for d in sent)
+  assert all(a[5] != b[5] for a, b in zip(sent, sent[1:], strict=False))  # strictly alternating
+
+
+def test_fsm5_hands_back_when_the_ecm_drops(cmd_stop_flag):
+  # route 66: the ECM dropped ACC by itself in the hold (ff -> fe); the camera's own 0x355 must follow it, as in stock
+  drive = Drive(param=50)
+  tick = clock(drive)
+  tick5 = fsm5_clock(tick)
+  held_with_fsm5(drive, tick, tick5, seconds=3)
+  for _ in range(20):
+    tick5(FSM5_STANDBY_65, standstill=True, fsm0=FSM0_STANDBY, cam_active=False, brake_hold=True, request=FSM2_STANDBY_60,
+          ecm3=ECM3_DROPPED_60)
+    assert not fsm5_sent(drive)
+  assert lib.safety_fwd_hook(2, FSM5_ID) != -1
+  assert not lib.safety_tx_hook(packet((FSM5_ID, bytes.fromhex("cb2f000808552000"), 0)))
+  assert not lib.safety_tx_hook(packet((FSM5_ID, bytes.fromhex("cb2f000808aa2000"), 0)))
+
+
+def test_fsm5_replayed_in_the_ecm_exit(cmd_stop_flag):
+  drive = Drive(param=50)
+  tick = clock(drive)
+  tick5 = fsm5_clock(tick)
+  held_with_fsm5(drive, tick, tick5, seconds=3)
+  gas_on()
+  standby = dict(standstill=True, fsm0=FSM0_STANDBY, cam_active=False, request=FSM2_STANDBY_60)
+  sent = []
+  for _ in range(30):
+    tick5(FSM5_STANDBY_65, gas=True, long_active=False, ecm3=ECM3_ENGAGED_60, **standby)
+    assert not lib.get_controls_allowed() and drive.cc.c1_ecm_exit_frame is not None
+    sent += fsm5_sent(drive)  # without controls, tx-validated in step()
+    assert lib.safety_fwd_hook(2, FSM5_ID) == -1
+  assert len(sent) == 3 and all(d[0] == 0xCB for d in sent)
+  tick5(FSM5_STANDBY_65, gas=True, long_active=False, enabled=False, ecm3=ECM3_DROPPED_60, **standby)
+  assert drive.cc.c1_ecm_exit_frame is None and not fsm5_sent(drive)
+  assert lib.safety_fwd_hook(2, FSM5_ID) != -1
+
+
+def test_fsm5_not_sent_without_an_active_capture(cmd_stop_flag):
+  # no 0x355 seen while the camera was active: nothing to replay, the camera's own frames reach the car
+  drive = Drive(param=50)
+  tick5 = fsm5_clock(clock(drive))
+  double_tap(drive, v_ego=10., ecm3=ECM3_ENGAGED_60)
+  for _ in range(200):
+    drive_tick = tick5(FSM5_STANDBY_65, v_ego=0.5, ecm3=ECM3_ENGAGED_60)
+  assert drive_tick is not None and drive.cc.c1_fs_stage >= 2 and drive.cc.c1_tpl_fsm5_b0 is None and not fsm5_sent(drive)
