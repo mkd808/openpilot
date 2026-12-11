@@ -2007,3 +2007,102 @@ def test_c3_tail_ends_when_the_camera_comes_back(cmd_stop_flag):
   assert not ecm3_sent(drive) and drive.cc.c1_c3_frame is None
   masked_frame = bytes([ECM3_RELEASE_5F[0] & 0xE7]) + ECM3_RELEASE_5F[1:]
   assert not lib.safety_tx_hook(packet((0x145, masked_frame, 2)))
+
+
+# Route 00000060 (8ee0a0c198): the hold held 12.8 s; the gas ended it while the ECM still had ACC engaged (0x145 byte 7 0xFF),
+# the camera's standby reached the ECM first and the ECM refused the next Set for the drive. ECM-led exit: OP keeps the active
+# view and presses Cancel until the ECM drops ACC.
+ECM3_ENGAGED_60 = bytes.fromhex("b91068fc8dee11ff")  # holding, ECM ACC engaged (byte 7 bits 1-0 = 0b11)
+ECM3_DROPPED_60 = bytes.fromhex("a11068fc8dea51fe")  # after the drop: main on, not engaged
+FSM2_STANDBY_60 = bytes.fromhex("9000dfd404d001bf")  # the camera's 0x160 in standby (byte 2 bit 1, byte 3 bit 7 set)
+
+
+def held_with_the_ecm_engaged(drive, tick, ecm3=ECM3_ENGAGED_60):
+  double_tap(drive, v_ego=10., ecm3=ecm3)
+  for _ in range(200):
+    tick(v_ego=6., ecm3=ecm3)
+  tick(v_ego=0.5, ecm3=ecm3)
+  tick(v_ego=0.5, fsm0=FSM0_STANDBY, cam_active=False, ecm3=ecm3)
+  for _ in range(200):
+    tick(standstill=True, fsm0=FSM0_STANDBY, cam_active=False, brake_hold=True, request=FSM2_STANDBY_60, ecm3=ecm3)
+  assert drive.cc.c1_fs_stage == 4 and drive.cc.c1_c2
+
+
+def clock(drive):
+  t = [1_000_000]
+
+  def tick(**kwargs):
+    t[0] += 10_000
+    lib.set_timer(t[0])
+    return cmd_step(drive, **kwargs)
+  return tick
+
+
+def gas_on():
+  lib.safety_rx_hook(packet(CANPacker(DBC).make_can_msg('PedalandBrake', 0, {'AccPedal': 30})))
+
+
+def car_0x30(drive):
+  return [d for a, d, b in drive.relays if a == FSM0_ID and b == 0]
+
+
+def test_gas_exit_waits_for_the_ecm_to_drop_acc(cmd_stop_flag):
+  drive = Drive(param=50)
+  tick = clock(drive)
+  held_with_the_ecm_engaged(drive, tick)
+  gas_on()  # the panda drops the controls on the gas, the ECM still engaged: its exit window opens
+  standby = dict(standstill=True, fsm0=FSM0_STANDBY, cam_active=False, request=FSM2_STANDBY_60)
+  for _ in range(5):
+    out = tick(gas=True, long_active=False, ecm3=ECM3_ENGAGED_60, **standby)
+    assert not lib.get_controls_allowed() and drive.cc.c1_fs_stage == 0 and drive.cc.c1_ecm_exit_frame is not None
+    # every frame below passed volvo_c1.h in step(): the active 0x30, the 0x160 without the standby markers or any flags
+    assert car_0x30(drive) and all(d[7] & 0x04 for d in car_0x30(drive))
+    assert out[FSM2][2] & 0x22 == 0 and out[FSM2][3] & 0x80 == 0 and out[FSM2][5] & 0x20 == 0
+    assert out[FSM2][7] == FSM2_STANDBY_60[7]  # the camera's own request
+    assert out[FSM4][6] & 0x3 == LongMode.BRAKE and out[FSM4][7] == 0
+    assert any(d[7] == 0x10 and b == 0 for _, d, b in drive.cancels)  # Cancel to the car: the ECM drops ACC first
+  assert lib.safety_fwd_hook(2, FSM2) == -1  # the camera's standby 0x160 stays off the car meanwhile
+
+  # the ECM dropped ACC (enabled=False: afterwards openpilot's usual unchanged copies are refused without controls anyway)
+  out = tick(gas=True, long_active=False, enabled=False, ecm3=ECM3_DROPPED_60, **standby)
+  assert drive.cc.c1_ecm_exit_frame is None and not car_0x30(drive) and FSM2 not in out and not drive.cancels
+  assert lib.safety_fwd_hook(2, FSM2) != -1  # the camera's own frames reach the car again
+  assert not lib.safety_tx_hook(packet((FSM0_ID, FSM0_ACTIVE, 0)))
+
+
+def test_ecm_exit_times_out(cmd_stop_flag):
+  drive = Drive(param=50)
+  tick = clock(drive)
+  held_with_the_ecm_engaged(drive, tick)
+  gas_on()
+  standby = dict(standstill=True, fsm0=FSM0_STANDBY, cam_active=False, request=FSM2_STANDBY_60, ecm3=ECM3_ENGAGED_60)
+  sent = 0
+  for i in range(CarControllerParams.C1_ECM_EXIT_FRAMES + 10):
+    tick(gas=True, long_active=False, enabled=i <= CarControllerParams.C1_ECM_EXIT_FRAMES, **standby)
+    sent += bool(car_0x30(drive))
+  assert sent == CarControllerParams.C1_ECM_EXIT_FRAMES + 1 and drive.cc.c1_ecm_exit_frame is None
+  for _ in range(20):
+    tick(gas=True, long_active=False, enabled=False, **standby)
+  assert not lib.safety_tx_hook(packet((FSM0_ID, FSM0_ACTIVE, 0)))  # the panda's 1 s is over too
+
+
+def test_no_ecm_exit_when_the_ecm_is_not_engaged(cmd_stop_flag):
+  drive = Drive(param=50)
+  tick = clock(drive)
+  held_with_the_ecm_engaged(drive, tick, ecm3=ECM3_HOLD)  # 0xFE: not engaged
+  gas_on()
+  out = tick(gas=True, long_active=False, standstill=True, fsm0=FSM0_STANDBY, cam_active=False, request=FSM2_STANDBY_60,
+             ecm3=ECM3_HOLD)
+  assert drive.cc.c1_ecm_exit_frame is None and not car_0x30(drive) and FSM2 not in out
+
+
+def test_ecm_exit_after_a_lost_hold(cmd_stop_flag):
+  # the hold drops without the gas (stage 5) while the panda still holds: the exit frames are accepted in the hold too
+  drive = Drive(param=50)
+  tick = clock(drive)
+  held_with_the_ecm_engaged(drive, tick)
+  out = tick(standstill=True, fsm0=FSM0_STANDBY, cam_active=False, request=FSM2_STANDBY_60, ecm3=ECM3_ENGAGED_60)
+  assert drive.cc.c1_fs_stage == 5 and drive.cc.c1_ecm_exit_frame is not None
+  assert car_0x30(drive) and out[FSM2][0] & 0x08 == 0 and out[FSM2][5] & 0x20 == 0  # no hold request: the exit frames
+  tick(standstill=True, fsm0=FSM0_STANDBY, cam_active=False, request=FSM2_STANDBY_60, ecm3=ECM3_DROPPED_60)
+  assert drive.cc.c1_ecm_exit_frame is None
