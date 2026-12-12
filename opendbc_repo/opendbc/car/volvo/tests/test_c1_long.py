@@ -809,6 +809,7 @@ def test_resume_reaches_the_car_and_the_camera():
   fwd_blocked = []
   for frame in range(45):
     lib.set_timer(1_000_000 + frame * 10_000)
+    lib.safety_rx_hook(packet((0xF5, bytes([0, 0, 0, 0x40, 0, 0, 0, 0]), 0)))  # the brake light off (Resume needs it fresh)
     cem = [CEM_BUTTONS[frame // 8 % 2]] if frame % 8 == 0 else []
     for dat in cem:
       lib.safety_rx_hook(packet((BUTTONS, dat, 0)))
