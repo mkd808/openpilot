@@ -152,7 +152,8 @@ class Drive:
   def step(self, accel, request=FSM2_DRIVE, mode=FSM4_DRIVE_FRAME, long_active=True, enabled=True, standstill=False, v_ego=20.,
            lka=False, lead=False, gas=False, brake_msg=None, fsm0=None, a_ego=0., lead_braking=None, stop_braking=False,
            stop_decel=0., plan_ahead=0., plan_accel=None, stopped_lead_decel=0., signal_ahead=0., brake_hold=False,
-           resume=False, brake=False, cam_active=True, button=None, ecm=False, feed_speed=False, ecm3=ECM3_HOLD, fsm3=None, fsm5=None):
+           resume=False, brake=False, cam_active=True, button=None, ecm=False, feed_speed=False, ecm3=ECM3_HOLD, fsm3=None, fsm5=None,
+           brake_light=False):
     if feed_speed:
       for _ in range(3):
         lib.safety_rx_hook(packet(CANPacker(DBC).make_can_msg('VehicleSpeed1', 0, {'VehicleSpeed': (0. if standstill else v_ego) * 3.6})))
@@ -175,7 +176,7 @@ class Drive:
     buttons = [structs.CarState.ButtonEvent(pressed=True, type=structs.CarState.ButtonEvent.Type.resumeCruise)] if resume else []
     out = structs.CarState.new_message(standstill=standstill, vEgo=0. if standstill else v_ego, gasPressed=gas, aEgo=a_ego,
                                        brakePressed=brake, buttonEvents=buttons).as_reader()
-    cs = SimpleNamespace(out=out, c1_lka_torque=0, c1_brake_hold=brake_hold, c1_buttons_stock=None, c1_lka_on=lka,
+    cs = SimpleNamespace(out=out, c1_lka_torque=0, c1_brake_hold=brake_hold, c1_buttons_stock=None, c1_lka_on=lka, c1_brake_light=brake_light,
                          c1_msg_pscm={'SteeringAngleServo': 0, 'byte0': 0, 'byte3': 0, 'byte4': 0, 'byte7': 0, 'LKAActive': 0},
                          c1_stock_acc_request_frames=[parse("FSM2", FSM2, 50, request)],
                          c1_stock_acc_mode_frames=[parse("FSM4", FSM4, 40, mode)],
@@ -2272,3 +2273,108 @@ def test_fsm5_not_sent_without_an_active_capture(cmd_stop_flag):
   for _ in range(200):
     drive_tick = tick5(FSM5_STANDBY_65, v_ego=0.5, ecm3=ECM3_ENGAGED_60)
   assert drive_tick is not None and drive.cc.c1_fs_stage >= 2 and drive.cc.c1_tpl_fsm5_b0 is None and not fsm5_sent(drive)
+
+
+# Early ECM hand-back (C1_OP_EARLY_CANCEL_FLAG, routes 64-68): Cancel 0.3 s after the latch, until the ECM drops ACC
+@pytest.fixture
+def early_cancel_flag(monkeypatch):
+  import opendbc.car.volvo.carcontroller as carcontroller
+  flags = (CarControllerParams.C1_OP_CMD_STOP_FLAG, CarControllerParams.C1_OP_EARLY_CANCEL_FLAG)
+  monkeypatch.setattr(carcontroller.os.path, "exists", lambda path: path in flags)
+
+
+EC_HOLD = dict(standstill=True, fsm0=FSM0_STANDBY, cam_active=False, brake_hold=True, request=FSM2_STANDBY_60)
+
+
+def stopped_for_the_latch(drive, tick, ecm3=ECM3_ENGAGED_60):
+  # the commanded stop down to the standstill, the camera in standby; the next tick is the first with BrakeHold
+  double_tap(drive, v_ego=10., ecm3=ecm3)
+  for _ in range(200):
+    tick(v_ego=6., ecm3=ecm3)
+  tick(v_ego=0.5, ecm3=ecm3)
+  tick(v_ego=0.5, fsm0=FSM0_STANDBY, cam_active=False, ecm3=ecm3)
+
+
+def car_cancels(drive):
+  return [d for a, d, b in drive.cancels if b == 0 and d[7] == 0x10]
+
+
+def test_early_cancel_after_the_latch_until_the_ecm_drops(early_cancel_flag):
+  drive = Drive(param=50)
+  tick = clock(drive)
+  stopped_for_the_latch(drive, tick)
+  CCP = CarControllerParams
+  for i in range(CCP.C1_EARLY_CANCEL_DELAY_FRAMES + 20):
+    out = tick(ecm3=ECM3_ENGAGED_60, **EC_HOLD)
+    assert bool(car_cancels(drive)) == (i >= CCP.C1_EARLY_CANCEL_DELAY_FRAMES), i  # each one passed volvo_c1.h in step()
+    assert drive.cc.c1_fs_stage == 3 and drive.cc.c1_c2 and FSM2 in out  # the hold's own frames carry on meanwhile
+  for _ in range(CCP.C1_EARLY_CANCEL_MAX_FRAMES):
+    out = tick(ecm3=ECM3_DROPPED_60, **EC_HOLD)
+    assert not drive.cancels and FSM2 in out  # the ECM dropped ACC: no more presses, OP keeps holding
+  assert drive.cc.c1_ec_done and drive.cc.c1_ec_frame is None
+  for _ in range(CCP.C1_FULLSTOP_FLAG_A_FRAMES):
+    tick(ecm3=ECM3_DROPPED_60, **EC_HOLD)
+  assert drive.cc.c1_fs_stage == 4 and not drive.cancels
+
+
+def test_early_cancel_gives_up_while_the_ecm_keeps_acc(early_cancel_flag):
+  drive = Drive(param=50)
+  tick = clock(drive)
+  stopped_for_the_latch(drive, tick)
+  CCP = CarControllerParams
+  sent = 0
+  for _ in range(CCP.C1_EARLY_CANCEL_DELAY_FRAMES + CCP.C1_EARLY_CANCEL_MAX_FRAMES + 50):
+    tick(ecm3=ECM3_ENGAGED_60, **EC_HOLD)
+    sent += bool(car_cancels(drive))
+  assert sent == CCP.C1_EARLY_CANCEL_MAX_FRAMES and drive.cc.c1_ec_done  # ends by latch +0.8 s, before the camera's ~1.2 s
+
+
+def test_no_early_cancel_after_the_drivers_brake_light(early_cancel_flag):
+  # routes 64/66: the driver's light touch makes the ECM drop by itself; OP leaves that stop alone (the flag's A/B)
+  drive = Drive(param=50)
+  tick = clock(drive)
+  stopped_for_the_latch(drive, tick)
+  for i in range(CarControllerParams.C1_EARLY_CANCEL_DELAY_FRAMES + 50):
+    tick(ecm3=ECM3_ENGAGED_60, brake_light=i == 5, **EC_HOLD)
+    assert not drive.cancels
+  assert drive.cc.c1_ec_done
+
+
+def test_no_early_cancel_without_the_flag(cmd_stop_flag):
+  drive = Drive(param=50)
+  tick = clock(drive)
+  stopped_for_the_latch(drive, tick)
+  for _ in range(CarControllerParams.C1_EARLY_CANCEL_DELAY_FRAMES + 50):
+    tick(ecm3=ECM3_ENGAGED_60, **EC_HOLD)
+    assert not drive.cancels
+
+
+def test_no_early_cancel_when_the_ecm_is_not_engaged(early_cancel_flag):
+  drive = Drive(param=50)
+  tick = clock(drive)
+  stopped_for_the_latch(drive, tick, ecm3=ECM3_HOLD)  # 0xFE: main on, not engaged
+  for _ in range(CarControllerParams.C1_EARLY_CANCEL_DELAY_FRAMES + 50):
+    tick(ecm3=ECM3_HOLD, **EC_HOLD)
+    assert not drive.cancels
+  assert drive.cc.c1_ec_done
+
+
+def test_no_early_cancel_before_the_latch(early_cancel_flag):
+  drive = Drive(param=50)
+  tick = clock(drive)
+  stopped_for_the_latch(drive, tick)
+  for _ in range(CarControllerParams.C1_FULLSTOP_FLAG_A_FRAMES - 1):
+    tick(ecm3=ECM3_ENGAGED_60, **dict(EC_HOLD, brake_hold=False))
+    assert not drive.cancels and drive.cc.c1_ec_latch_frame is None
+
+
+def test_early_cancel_starts_over_at_the_next_standstill(early_cancel_flag):
+  drive = Drive(param=50)
+  tick = clock(drive)
+  stopped_for_the_latch(drive, tick)
+  for _ in range(CarControllerParams.C1_EARLY_CANCEL_DELAY_FRAMES + 1):
+    tick(ecm3=ECM3_ENGAGED_60, **EC_HOLD)
+  assert drive.cc.c1_ec_frame is not None
+  drive.cc._c1_fs_go(3, SimpleNamespace(out=SimpleNamespace(vEgo=0.)), "standstill")
+  assert drive.cc.c1_ec_latch_frame is None and drive.cc.c1_ec_frame is None and not drive.cc.c1_ec_done
+

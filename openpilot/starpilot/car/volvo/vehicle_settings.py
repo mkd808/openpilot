@@ -7,6 +7,7 @@ from openpilot.starpilot.car.volvo import (
   op_braking_settings,
   op_cmd_stop_settings,
   op_deepen_settings,
+  op_early_cancel_settings,
   op_fullstop_hold_settings,
   op_fullstop_settings,
   op_stop_braking_settings,
@@ -24,6 +25,7 @@ MODULES = (
   op_takeover_settings,
   op_fullstop_hold_settings,
   op_cmd_stop_settings,
+  op_early_cancel_settings,
   nvme_storage_settings,
 )
 BY_KEY = {module.KEY: module for module in MODULES}
@@ -62,6 +64,10 @@ QUESTIONS = {
     "Turn on Volvo V40 'Commanded stop' (test)? Double-tapping the LKA button at 30-45 km/h with no car ahead " +
     "makes OP brake to a stop and HOLD hands-free, independent of the planner. City Safety stays on. Foot ready.",
     "Turn off 'Commanded stop'? The LKA double-tap no longer commands a stop."),
+  op_early_cancel_settings.KEY: (
+    "Turn on Volvo V40 'Early ECM Cancel' (test)? 0.3 s after OP's own stop latches the hold, OP presses Cancel so " +
+    "the ECM hands ACC back cleanly (skipped if your brake light is on). The brake hold lets go right after: keep your foot on the brake.",
+    "Turn off 'Early ECM Cancel'? OP's holds no longer press Cancel after the latch."),
   nvme_storage_settings.KEY: (
     "Record drives to the NVMe drive after the next reboot? If openpilot then reports loggerd not running " +
     "or won't engage right after going onroad, turn this off again.",
