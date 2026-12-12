@@ -142,6 +142,7 @@ BO_ 245 wheelspeed0: 8 BCM
  SG_ counter0 : 7|16@0+ (1,0) [0|65535] "" XXX
  SG_ WhlSpdLF : 39|16@0+ (1,0) [0|65535] "" XXX
  SG_ WhlSpdRF : 55|16@0+ (1,0) [0|65535] "" XXX
+ SG_ BrakeLight : 31|1@0+ (1,0) [0|1] "" XXX
 
 BO_ 272 SpeedSignal0: 8 XXX
  SG_ VehicleSpeedSignal : 55|16@0+ (0.01,0) [0|65535] "" XXX
@@ -447,6 +448,7 @@ CM_ SG_ 16 TimeGapDecreaseBtn "Decrease the time gap on ACC";
 CM_ SG_ 245 counter0 "Speed based counter";
 CM_ SG_ 245 WhlSpdLF "Wheel speed left front";
 CM_ SG_ 245 WhlSpdRF "Wheel speed right front";
+CM_ SG_ 245 BrakeLight "Brake light switch: 1 from a light pedal touch that BrakePedalActive (a pressure threshold) misses. While driving ACC cancels ~0.1 s after it; at a held standstill the ECM drops ACC 0.55-0.59 s after it (routes 64-67).";
 CM_ SG_ 288 WhlSpdLR "Wheel speed left rear";
 CM_ SG_ 288 WhlSpdRR "Wheel speed right rear";
 CM_ SG_ 64 RPMSomething "TransmissionOutput?";

@@ -1026,6 +1026,10 @@ class FeatureSettingsOwner:
       volvo_op_cmdstop_capability = volvo_op_cmdstop.capability(self)
       if volvo_op_cmdstop_capability is not None:
         rows.append(volvo_op_cmdstop.row(self, parked, volvo_op_cmdstop_capability))
+      from openpilot.starpilot.car.volvo import op_early_cancel_settings as volvo_op_early_cancel
+      volvo_op_early_cancel_capability = volvo_op_early_cancel.capability(self)
+      if volvo_op_early_cancel_capability is not None:
+        rows.append(volvo_op_early_cancel.row(self, parked, volvo_op_early_cancel_capability))
       from openpilot.starpilot.car.volvo import nvme_storage_settings as volvo_nvme
       volvo_nvme_capability = volvo_nvme.capability(self)
       if volvo_nvme_capability is not None:
@@ -1549,6 +1553,9 @@ class FeatureSettingsOwner:
       return apply(self, request)
     if key == "VolvoC1CmdStop":
       from openpilot.starpilot.car.volvo.op_cmd_stop_settings import apply
+      return apply(self, request)
+    if key == "VolvoC1EarlyCancel":
+      from openpilot.starpilot.car.volvo.op_early_cancel_settings import apply
       return apply(self, request)
     if key == "VolvoNvmeStorage":
       from openpilot.starpilot.car.volvo.nvme_storage_settings import apply

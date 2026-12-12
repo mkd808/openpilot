@@ -39,6 +39,7 @@ class CarState(CarStateBase):
     self.c1_fsm5_frames = []  # every camera FSM5 (0x355) since the last update (the FSM5 active replay)
     self.c1_acc_brake_age = C1_ACC_BRAKE_GRACE_FRAMES + 1  # frames since ACC last owned the brake
     self.c1_brake_pressure = 0  # 0x1B0 BrakePress0
+    self.c1_brake_light = False  # 0x0F5 byte 3 bit 7: the brake light (bit 6 is its inverse), on from a light touch BrakePedalActive misses
     # The FSM's road-sign speed limit (RSI), the Speed Limit Controller's "Dashboard" source
     self.dashboard_limit = LimitTracker()
     self.c1_set_button_type = ButtonType.setCruise
@@ -94,6 +95,7 @@ class CarState(CarStateBase):
     self.c1_brake_status = brake_status  # v40aeb0 latch test: the BCM must reach 5 (ACC braking) before it will latch a hold
     self.c1_brake_hold = bool(cp.vl["BrakeMessages"]["BrakeHold"])
     self.c1_brake_pressure = int(cp.vl["BrakeMessages"]["BrakePress0"])
+    self.c1_brake_light = bool(cp.vl["wheelspeed0"]["BrakeLight"])
     self.c1_cam_acc_active = bool(cp_cam.vl["FSM0"]["ACCStatusActive"])
     acc_active = self.c1_cam_acc_active or self.c1_c2_hold or self.c1_tko_hold
     pressure_bits = bool(cp.vl["PedalandBrake"]["BrakePedalActive2"] or cp.vl["PedalandBrake"]["BrakePedalActive"])
@@ -194,6 +196,7 @@ class CarState(CarStateBase):
           ("ECM3", float("nan")),  # C3 only: hides the standstill-hold flag (0x145 byte0); never invalidates CAN
           ("MiscCarInfo", 25),
           ("CEM0", 40),
+          ("wheelspeed0", float("nan")),  # the brake light only (early ECM hand-back): optional, never invalidates CAN
         ],
         0,
       ),
