@@ -49,7 +49,8 @@ def files(monkeypatch, tmp_path):
     monkeypatch.setattr(module.enabled, '__defaults__', (path,))
     monkeypatch.setattr(module.apply, '__defaults__', (path,))
   monkeypatch.setattr(pa.stage, '__defaults__', (flag + '_kph',))
-  return SimpleNamespace(flag=flag, stage=flag + '_kph', takeover=takeover)
+  monkeypatch.setattr(pa.effective_stage, '__defaults__', (flag + '_kph', flag + '_p2', flag + '_p3'))
+  return SimpleNamespace(flag=flag, stage=flag + '_kph', takeover=takeover, p2=flag + '_p2', p3=flag + '_p3')
 
 
 def owner(parked=True):
@@ -116,3 +117,17 @@ def test_row_shows_the_stage(files):
 def test_registered_with_a_confirmation_question():
   assert pa.KEY in VEHICLE_BOOL_KEYS
   assert 'P1' in confirmation_question(SimpleNamespace(key=pa.KEY, value='On'))
+
+
+def test_stage_toggles_paths_sit_next_to_the_flag():
+  assert CarControllerParams.C1_OP_PULLAWAY_P2_FLAG == CarControllerParams.C1_OP_PULLAWAY_FLAG + '_p2'
+  assert CarControllerParams.C1_OP_PULLAWAY_P3_FLAG == CarControllerParams.C1_OP_PULLAWAY_FLAG + '_p3'
+
+
+@pytest.mark.parametrize("p2,p3,name", [(False, False, 'P1'), (True, False, 'P2'), (False, True, 'P3'), (True, True, 'P3')])
+def test_row_shows_the_effective_stage(files, p2, p3, name):
+  for on, path in ((p2, files.p2), (p3, files.p3)):
+    if on:
+      open(path, 'a').close()
+  o = owner()
+  assert f'{name}:' in pa.row(o, True, pa.capability(o)).reason

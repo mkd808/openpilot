@@ -4,7 +4,8 @@ drive request up to the stage's speed cap.
 
 Read at car start (interface.py sets the panda's C1_PULLAWAY flag), so it takes effect next drive. Never together with the
 takeover (the panda refuses both). The bench stage is the speed cap in CarControllerParams.C1_OP_PULLAWAY_STAGE_FLAG (0 = P1,
-release only; 5 = P2; 15 = P3; 32 = P4). Turning this on always resets it to P1."""
+release only; 5 = P2; 15 = P3; 32 = P4). Turning this on always resets it to P1. The P2/P3 stage toggles
+(op_pullaway_p2_settings, op_pullaway_p3_settings) win over the file."""
 
 import os
 
@@ -42,6 +43,12 @@ def stage(path: str = STAGE) -> int:
   return value if value in CarControllerParams.C1_PA_STAGES else 0
 
 
+def effective_stage(path: str = STAGE, p2: str = CarControllerParams.C1_OP_PULLAWAY_P2_FLAG,
+                    p3: str = CarControllerParams.C1_OP_PULLAWAY_P3_FLAG) -> int:
+  """The stage the controller uses: the P3 toggle, else the P2 toggle, else the stage file (CarController._c1_pullaway_flag)."""
+  return 15 if enabled(p3) else 5 if enabled(p2) else stage(path)
+
+
 def capability(owner):
   cp = owner.vehicle_params()
   if cp is None or cp.brand != 'volvo' or cp.carFingerprint != CAR.VOLVO_V40 or not cp.openpilotLongitudinalControl:
@@ -57,7 +64,7 @@ def row(owner, parked: bool, cap) -> FeatureRow:
   takeover = op_takeover_settings.enabled()
   # Off is always allowed; On only while parked and without the takeover
   allowed = on or (parked and owner.authority('parked_preferences') and not takeover)
-  reason = (f"{DESCRIPTION} Stage: {STAGE_NAMES[stage()]}." if allowed else
+  reason = (f"{DESCRIPTION} Stage: {STAGE_NAMES[effective_stage()]}." if allowed else
             'Turn off the ACC takeover first' if takeover else 'Can be turned on only while parked')
   return FeatureRow(KEY, LABEL, 'On' if on else 'Off', b'1' if on else b'0', ('Off', 'On'), available=allowed,
                     default_value='Off', capability=cap, reason=reason)
