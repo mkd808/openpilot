@@ -5,9 +5,9 @@ Routes 64-68: in every hold the ECM either drops ACC before the camera's own can
 afterwards) or, still engaged, enters its b9 state at ~2.6 s and refuses the next Set until an ignition cycle. In the two
 holds that worked the driver had lightly touched the brake (the brake light), which made the ECM drop ~0.55 s later. This
 does the same with a Cancel press, hands-free. It is skipped for a stop where the brake light is already on, so one drive
-can compare a light touch with the hands-free Cancel. The brake module then lets go ~3 s after the ECM drops ACC (route
-64: TAKE CONTROL) - keep a foot over the brake. Read at ~1 Hz (CarControllerParams.C1_OP_EARLY_CANCEL_FLAG), takes effect
-without a restart."""
+can compare a light touch with the hands-free Cancel. Hands-free, the brake module lets go ~40 ms after the ECM drops
+ACC and the car creeps (route 69: TAKE CONTROL ~1 s after the latch) - keep a foot on the brake. Read at ~1 Hz
+(CarControllerParams.C1_OP_EARLY_CANCEL_FLAG), takes effect without a restart."""
 
 import os
 
@@ -19,7 +19,7 @@ KEY = 'VolvoC1EarlyCancel'
 LABEL = 'Early ECM Cancel after the hold (test)'
 DESCRIPTION = ("Test (v40aeb0). 0.3 s after OP's own stop latches the brake hold, OP presses Cancel so the ECM hands ACC " +
                "back before the camera times out - the aim is Set working again without an ignition cycle. Skipped if " +
-               "your brake light is already on. The car is released ~3 s later: keep your foot over the brake.")
+               "your brake light is already on. The brake hold lets go right after: keep your foot on the brake.")
 FLAG = CarControllerParams.C1_OP_EARLY_CANCEL_FLAG
 
 
