@@ -1,32 +1,30 @@
 # StarPilot
 
-## 🚗 Volvo V40 (c1v40) — OpenPilot Longitudinal & Stop-and-Go HUD
+Volvo V40 (c1v40) — OpenPilot Longitudinal & Stop-and-Go Progress
 
-**OVERALL PROGRESS: 88% READY**
+Overall Progress: 91% Ready
+[█████████████████████████████████████████████░░░░░] 91%
+• Branch: c1v40 (3eecbc4f90) — Rebased on StarPilot 7.1.0
+• Panda Firmware: DEV-41619449-Pf38f504f-DEBUG
+• Safety Mode & Param: VOLVO / 178 (C1 + LONG + BRAKE_TEST + PULLAWAY) with Always-On-Lateral (alternativeExperience: 32)
+• ACC Health: Zero ignition-cycle lockouts across road tests
 
-```text
-[██████████████████████████████████████████████░░░░░░] 88%
-HP: 100/100 (Zero ACC Lockouts) | Firmware: DEV-41619449 | Param: 178
-```
+Milestone Roadmap
 
-### 🗺️ Quest & Milestone Tracker
 
-| Stage | Status | Milestone | Key Engineering Unlock |
-| --- | --- | --- | --- |
-| 1. Full Stop & AEB Hold | ✅ CLEARED | Stop smoothly to 0 km/h with City Safety ON | 5-signal CAN masking stack (`0x30`, `0x160`, `0x280`, `0x270`, `0x355`) |
-| 2. ECM Lockout Trap | ✅ CLEARED | Zero ignition-cycle ACC faults | +0.3 s Early ECM Cancel beats the ECM's 2.6 s lockout timer |
-| 3. StarPilot 7.1.0 Port (c1v40) | ✅ CLEARED | Rebased onto c1v40 & drivable | Unified UI registry + ARM-built Panda firmware & pandad (param 178) |
-| 4. P1 Pull-Away Bench Test | 🎯 **ACTIVE BOSS** | Release BrakeHold on Resume (no lead) | Add 178 to `aol.py` → test on flat open lot (≥ 30 m clear ahead) |
-| 5. P2–P4 Speed Ramps | 🔒 LOCKED | Smooth launch 5 → 15 → 32 km/h | `0x160` (+12 counts) + `0x280` drive mode ramp up to cruise handback |
-| 6. Hands-Free Stop & Go | 🏆 **FINAL GOAL** | Full autonomous red-light stop & green-light go | Planner stop + automatic green-light trigger + consolidated daily UI |
-
-### Next Move to Clear Stage 4 (88% → 92%)
-
-1. Apply the 1-line `aol.py` param 178 fix and sync your Comma 3.
-2. Run P1 on a **flat open space (≥ 30 m clear ahead)** so `0x30` stays `8e` (no target) and hydraulic flag B clears. Then press Resume to verify BrakeHold releases (`e0 → a0`).
-3. Run the quick 4-stop P1 test (route 73):
-   - **3 attempts with Resume:** Stop in Drive (D) with nothing within 30 m ahead (`0x30` = `8e`). Press Set (+) at 0 km/h with your foot on the brake until the hold latches. Lift your foot (hover over the brake), wait ~4 seconds so PREP arms, then press Resume. BrakeHold should release and the car should creep.
-   - **1 attempt without Resume:** Same hold, wait ~5 seconds without pressing Resume, then tap the brake or gas to verify a clean abort.
+Stage	Status	Milestone	Key Engineering Unlock
+1. Full Stop & AEB Hold
+	✅ CLEARED	Stop smoothly to 0 km/h with City Safety ON	5-signal CAN masking stack (0x30, 0x160, 0x280, 0x270, 0x355)
+2. ECM Lockout Trap
+	✅ CLEARED	Eliminate ignition-cycle ACC faults	+0.3 s Early ECM Cancel beats the ECM's 2.6 s b9 lockout timer
+3. StarPilot 7.1.0 Port (c1v40)
+	✅ CLEARED	Rebased onto c1v40 & daily drivable	Unified V40 UI registry + ARM-built Panda firmware, pandad, and aol.py (param 178)
+4. P1 Release Bench Test
+	✅ CLEARED	Release BrakeHold on Resume (no lead)	4/4 releases in Route 74 (82–110 ms) by clearing 0x160 stopping bit (b0 bit3) before Resume
+5. P2–P4 Speed Ramps
+	🎯 IN PROGRESS	Smooth launch 5 → 15 → 32 km/h	Armed at P2 (5 km/h) — measuring camera stop bit behavior while rolling below 30 km/h
+6. Hands-Free Stop & Go
+	🔒 NEXT	Autonomous red-light stop & green-light go	Planner stop + automatic green-light pull-away + consolidated daily-driver UI
 
 ---
 
