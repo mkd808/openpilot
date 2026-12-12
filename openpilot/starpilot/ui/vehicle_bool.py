@@ -84,7 +84,7 @@ def confirmation_question(request):
   if request.key == "VolvoC1EarlyCancel":
     if request.value == "On":
       return ("Turn on Volvo V40 'Early ECM Cancel' (test)? 0.3 s after OP's own stop latches the hold, OP presses Cancel so " +
-              "the ECM hands ACC back cleanly (skipped if your brake light is on). The car is released ~3 s later: foot ready.")
+              "the ECM hands ACC back cleanly (skipped if your brake light is on). The brake hold lets go right after: keep your foot on the brake.")
     return "Turn off 'Early ECM Cancel'? OP's holds no longer press Cancel after the latch."
   if request.key == "VolvoNvmeStorage":
     if request.value == "On":
