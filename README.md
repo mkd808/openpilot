@@ -1,4 +1,25 @@
 # StarPilot
+## Volvo V40 (`c1v40`) — OpenPilot Longitudinal & Stop-and-Go Progress
+
+**Overall Progress: `91%` Ready**
+
+`[█████████████████████████████████████████████░░░░░] 91%`
+
+* **Branch:** `c1v40` (`3eecbc4f90`) — Rebased on StarPilot 7.1.0
+* **Panda Firmware:** `DEV-41619449-Pf38f504f-DEBUG`
+* **Safety Mode & Param:** `VOLVO` / `178` (`C1 + LONG + BRAKE_TEST + PULLAWAY`) with Always-On-Lateral (`alternativeExperience: 32`)
+* **ACC Health:** Zero ignition-cycle lockouts across road tests
+
+### Milestone Roadmap
+
+| Stage | Status | Milestone | Key Engineering Unlock |
+| :--- | :---: | :--- | :--- |
+| **1. Full Stop & AEB Hold** | ✅ **CLEARED** | Stop smoothly to `0 km/h` with City Safety ON | 5-signal CAN masking stack (`0x30`, `0x160`, `0x280`, `0x270`, `0x355`) |
+| **2. ECM Lockout Trap** | ✅ **CLEARED** | Eliminate ignition-cycle ACC faults | `+0.3 s` Early ECM Cancel beats the ECM's `2.6 s` `b9` lockout timer |
+| **3. StarPilot 7.1.0 Port (`c1v40`)** | ✅ **CLEARED** | Rebased onto `c1v40` & daily drivable | Unified V40 UI registry + ARM-built Panda firmware, `pandad`, and `aol.py` (`param 178`) |
+| **4. P1 Release Bench Test** | ✅ **CLEARED** | Release `BrakeHold` on `Resume` (no lead) | **4/4 releases in Route 74 (`82–110 ms`)** by clearing `0x160` stopping bit (`b0 bit3`) before `Resume` |
+| **5. P2–P4 Speed Ramps** | 🎯 **IN PROGRESS** | Smooth launch `5 → 15 → 32 km/h` | **Armed at `P2 (5 km/h)`** — measuring camera `stop` bit behavior while rolling below 30 km/h |
+| **6. Hands-Free Stop & Go** | 🔒 **NEXT** | Autonomous red-light stop & green-light go | Planner stop + automatic green-light pull-away + consolidated daily-driver UI |
 
 ### Current Toggle Setup (`P2` Testing)
 
