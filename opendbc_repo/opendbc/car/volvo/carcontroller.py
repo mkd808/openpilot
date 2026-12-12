@@ -100,6 +100,11 @@ class CarController(CarControllerBase):
     self.c1_cmd_stop = False  # LKA double-tap commanded brake-to-stop + hold test (C1_OP_CMD_STOP_FLAG)
     self.c1_cmd_stop_enabled = False
     self.c1_no_clamp = False  # A/B: disable only the creep clamp (C1_OP_NO_CLAMP_FLAG)
+    self.c1_early_cancel_armed = False  # early ECM hand-back after the latch (C1_OP_EARLY_CANCEL_FLAG)
+    self.c1_ec_latch_frame = None  # the frame this stop's BrakeHold latched
+    self.c1_ec_frame = None  # the frame OP's early Cancel began, None while it doesn't press
+    self.c1_ec_done = False  # once per stop: pressed, skipped or timed out
+    self.c1_ec_brake_light = False  # the driver's brake light came on in this stop's standstill
     self.c1_lka_prev = False  # previous dash LKA switch state, for the double-tap edge detector
     self.c1_lka_edge_frame = None
 
@@ -285,6 +290,7 @@ class CarController(CarControllerBase):
       self.c1_fs_hold_armed = os.path.exists(CCP.C1_OP_FULLSTOP_HOLD_FLAG)
       self.c1_cmd_stop_enabled = os.path.exists(CCP.C1_OP_CMD_STOP_FLAG)
       self.c1_no_clamp = os.path.exists(CCP.C1_OP_NO_CLAMP_FLAG)
+      self.c1_early_cancel_armed = os.path.exists(CCP.C1_OP_EARLY_CANCEL_FLAG)
       self.c1_ob_check_frame = self.frame
     self.c1_ob_stop = False
     if not (CC.longActive and not CS.out.gasPressed and not CS.out.brakePressed and not cam_brakes):
@@ -417,6 +423,44 @@ class CarController(CarControllerBase):
     self._c1_cancel(CS, sends)
     return sends
 
+  def _c1_early_cancel(self, CS, sends) -> None:
+    """Early ECM hand-back (C1_OP_EARLY_CANCEL_FLAG, routes 64-68): C1_EARLY_CANCEL_DELAY_FRAMES after the BCM latches, OP
+    presses the stock Cancel (the car side, relayed pressed to the camera, as a real press) until the ECM drops ACC, so it drops
+    as it did after the driver's brake touch in routes 64/66, before the camera's own cancel and the ECM's b9 (65/67/68:
+    Set refused for the drive). The hold's frames and masks carry on unchanged meanwhile. Once per stop; not when the brake
+    light is on already (the driver's touch makes the ECM drop by itself, the A/B this flag tests against)."""
+    CCP = CarControllerParams
+    if self.c1_fs_stage not in (3, 4):
+      return
+    self.c1_ec_brake_light |= bool(getattr(CS, "c1_brake_light", False))
+    if not self.c1_early_cancel_armed or self.c1_ec_done:
+      return
+    if self.c1_ec_latch_frame is None:
+      if getattr(CS, "c1_brake_hold", False):
+        self.c1_ec_latch_frame = self.frame
+      return
+    if self.c1_ec_frame is None:
+      if self.frame - self.c1_ec_latch_frame < CCP.C1_EARLY_CANCEL_DELAY_FRAMES:
+        return
+      why = ("the driver's brake light is on" if self.c1_ec_brake_light else
+             "the ECM isn't engaged" if not self.c1_ecm_engaged else None)
+      if why is not None:
+        carlog.warning(f"volvo_c1_early_cancel skipped ({why}) {(self.frame - self.c1_ec_latch_frame) * DT_CTRL:.2f} s after the latch")
+        self.c1_ec_done = True
+        return
+      carlog.warning(f"volvo_c1_early_cancel start {(self.frame - self.c1_ec_latch_frame) * DT_CTRL:.2f} s after the latch: "
+                     "the ECM still has ACC engaged")
+      self.c1_ec_frame = self.frame
+    since = self.frame - self.c1_ec_frame
+    why = ("the ECM dropped ACC" if not self.c1_ecm_engaged else
+           "timeout: the ECM kept ACC" if since >= CCP.C1_EARLY_CANCEL_MAX_FRAMES else None)
+    if why is not None:
+      carlog.warning(f"volvo_c1_early_cancel end ({why}) after {since * DT_CTRL:.2f} s, "
+                     f"{(self.frame - self.c1_ec_latch_frame) * DT_CTRL:.2f} s after the latch")
+      self.c1_ec_frame, self.c1_ec_done = None, True
+      return
+    self._c1_cancel(CS, sends)
+
   def _c1_hold_mode(self) -> bool:
     return (CarControllerParams.C1_FULLSTOP_HOLD or self.c1_fs_hold_armed or self.c1_c3_armed or
             self.c1_tko_armed or self.c1_cmd_stop)
@@ -429,6 +473,8 @@ class CarController(CarControllerBase):
                      f"camera_standby(c2)={self.c1_c2} takeover={self.c1_tko_armed}")
       self.c1_lt_max_bstat, self.c1_lt_latched = 0, False
     self.c1_fs_stage, self.c1_fs_frame = stage, self.frame
+    if stage == 3:  # a new standstill: the early ECM hand-back starts over
+      self.c1_ec_latch_frame, self.c1_ec_frame, self.c1_ec_done, self.c1_ec_brake_light = None, None, False, False
     if (stage == 3 and self._c1_hold_mode()) or (stage == 2 and self.c1_c3_armed):
       CS.c1_c2_hold = True  # from here on ACC counts as active (the camera drops to standby: C2/C3)
     if stage in (0, 5) and self.c1_c2_end is None and getattr(CS, "c1_c2_hold", False):
@@ -805,6 +851,7 @@ class CarController(CarControllerBase):
         # byte4=0x5c and the BCM let go the moment the camera dropped out; the active one is byte4=0). Cadence off the
         # live frames; fall back to the live frame only if nothing was captured.
         sends += [create_c1_fsm0_hold(self.packer, f) for f in self._c1_fsm0_hold_src(CS)]
+      self._c1_early_cancel(CS, sends)
     for frame in request_frames:
       if cam_owns:
         cam_request = float(frame["ACC_AccelRequest"])

@@ -232,6 +232,15 @@ class CarControllerParams:
   C1_ECM_EXIT_FRAMES = int(0.8 / DT_CTRL)
   C1_ECM_EXIT_MAX_SPEED = 12 * CV.KPH_TO_MS
   C1_ECM3_MAX_AGE_FRAMES = 10  # 0x145 is 50 Hz: older than this, the ECM's state is unknown (not engaged)
+  # Early ECM hand-back (its own flag file, routes 64-68): in every hold the ECM either drops ACC (ff -> fe) before the camera's
+  # own cancel ~1.2-1.6 s after the BCM latch (64/66: Set worked) or, still engaged, goes to b9 at latch +2.6 s and refuses the
+  # next Set for the drive (65/67/68). The 0x270/0x355 masks didn't change that. In 64/66 the driver's light brake touch
+  # (0x0F5 byte 3 bit 7, the brake light) made the ECM drop 0.55-0.59 s later. So OP presses the stock Cancel this long after
+  # the latch, until the ECM drops ACC or for at most C1_EARLY_CANCEL_MAX_FRAMES, ending well before +1.2 s. Not when the brake
+  # light is already on (the driver's touch does it). The BCM then lets go ~3 s after the ECM's drop (route 64: 3.04 s).
+  C1_OP_EARLY_CANCEL_FLAG = "/data/volvo_c1_early_cancel"
+  C1_EARLY_CANCEL_DELAY_FRAMES = int(0.3 / DT_CTRL)
+  C1_EARLY_CANCEL_MAX_FRAMES = int(0.5 / DT_CTRL)
   # FSM5 active replay: OP keeps its own 0x355 byte 5 alternation (0x55/0xAA) for this long after its last copy, longer than the
   # panda's VOLVO_C1_FSM5_MAX_GAP_US (0.25 s), so a copy the panda checks against OP's previous one always alternates
   C1_FSM5_PARITY_FRAMES = 100
