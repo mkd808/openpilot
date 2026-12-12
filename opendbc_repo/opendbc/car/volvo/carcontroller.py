@@ -1089,10 +1089,15 @@ class CarController(CarControllerBase):
 
   @staticmethod
   def _c1_pullaway_flag():
-    """(armed, the stage's speed cap) from the flag files: an unknown stage is P1 (0, release only)."""
+    """(armed, the stage's speed cap) from the flag files: the P3 toggle, else the P2 toggle, else the stage file, where an
+    unknown stage is P1 (0, release only)."""
     CCP = CarControllerParams
     if not os.path.exists(CCP.C1_OP_PULLAWAY_FLAG):
       return False, 0
+    if os.path.exists(CCP.C1_OP_PULLAWAY_P3_FLAG):
+      return True, 15
+    if os.path.exists(CCP.C1_OP_PULLAWAY_P2_FLAG):
+      return True, 5
     try:
       with open(CCP.C1_OP_PULLAWAY_STAGE_FLAG) as f:
         text = f.read().strip()

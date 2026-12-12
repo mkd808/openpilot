@@ -46,7 +46,7 @@ def counts(dat: bytes) -> int:
 
 
 class Bench:
-  def __init__(self, tmp_path, monkeypatch, stage: str | None = "0", flag=True, param=178):
+  def __init__(self, tmp_path, monkeypatch, stage: str | None = "0", flag=True, param=178, p2=False, p3=False):
     flag_path = tmp_path / "volvo_c1_pullaway"
     if flag:
       flag_path.touch()
@@ -54,6 +54,10 @@ class Bench:
       (tmp_path / "volvo_c1_pullaway_kph").write_text(stage)
     monkeypatch.setattr(CCP, "C1_OP_PULLAWAY_FLAG", str(flag_path))
     monkeypatch.setattr(CCP, "C1_OP_PULLAWAY_STAGE_FLAG", str(tmp_path / "volvo_c1_pullaway_kph"))
+    for name, on in (("C1_OP_PULLAWAY_P2_FLAG", p2), ("C1_OP_PULLAWAY_P3_FLAG", p3)):
+      monkeypatch.setattr(CCP, name, str(tmp_path / name))
+      if on:
+        (tmp_path / name).touch()
     for name in ("C1_OP_TAKEOVER_FLAG", "C1_OP_BRAKE_FLAG", "C1_OP_STOP_BRAKE_FLAG", "C1_OP_DEEPEN_FLAG", "C1_OP_FULLSTOP_FLAG",
                  "C1_OP_C3_FLAG", "C1_OP_FULLSTOP_HOLD_FLAG", "C1_OP_CMD_STOP_FLAG", "C1_OP_NO_CLAMP_FLAG",
                  "C1_OP_EARLY_CANCEL_FLAG", "C1_BRAKE_TEST_FLAG"):
@@ -428,6 +432,28 @@ def test_unknown_stage_is_p1(bench):
   b.released()
   b.run(2.)
   assert all(d[6] & 3 != 2 for _, d in b.op_280)
+
+
+@pytest.mark.parametrize("stage,p2,p3,cap", [("0", True, False, 5), ("0", False, True, 15), ("0", True, True, 15),
+                                             ("32", True, False, 5), ("5", False, False, 5), ("0", False, False, 0)])
+def test_stage_toggles_win_over_the_stage_file(bench, stage, p2, p3, cap):
+  b = bench(stage=stage, p2=p2, p3=p3)
+  assert b.ci.CC._c1_pullaway_flag() == (True, cap)
+
+
+def test_p3_toggle_drives_within_15_kph_over_a_p1_stage_file(bench):
+  b = bench(stage="0", p3=True)
+  b.released()
+  b.run(13.)
+  v_max = max(b.window_speeds()) * 3.6
+  assert 0.5 * (15 - CCP.C1_PA_TAPER_KPH) < v_max <= 15, v_max
+  assert any(d[6] & 3 == 2 for _, d in b.op_280)
+  assert_clean(b)
+
+
+def test_stage_toggles_without_the_pull_away_flag_do_nothing(bench):
+  b = bench(flag=False, p2=True, p3=True)
+  assert b.ci.CC._c1_pullaway_flag() == (False, 0)
 
 
 def test_ops_own_resume_is_held_back_in_the_window(bench):

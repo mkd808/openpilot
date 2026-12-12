@@ -11,6 +11,8 @@ from openpilot.starpilot.car.volvo import (
   op_fullstop_hold_settings,
   op_fullstop_settings,
   op_stop_braking_settings,
+  op_pullaway_p2_settings,
+  op_pullaway_p3_settings,
   op_pullaway_settings,
   op_takeover_settings,
   resume_assist_settings,
@@ -25,6 +27,8 @@ MODULES = (
   op_fullstop_settings,
   op_takeover_settings,
   op_pullaway_settings,
+  op_pullaway_p2_settings,
+  op_pullaway_p3_settings,
   op_fullstop_hold_settings,
   op_cmd_stop_settings,
   op_early_cancel_settings,
@@ -62,6 +66,14 @@ QUESTIONS = {
     "Turn on the Volvo V40 pull-away test? In a stock ACC hold with no car ahead your Resume press releases the brake " +
     "hold; it starts at stage P1 (release only, brake as soon as the car creeps). Takes effect next drive. Quiet spot only.",
     "Turn off the pull-away test? Resume in a hold with no car ahead does nothing again, as in stock."),
+  op_pullaway_p2_settings.KEY: (
+    "Turn on pull-away stage P2 (test)? With the pull-away test on, after the hold releases OP accelerates gently up to " +
+    "5 km/h, then hands back. Brake as soon as it hands back. Quiet spot only, foot over the brake.",
+    "Turn off pull-away stage P2? The stage falls back to P3 if that is on, else to the stage file (P1 by default)."),
+  op_pullaway_p3_settings.KEY: (
+    "Turn on pull-away stage P3 (test)? With the pull-away test on, after the hold releases OP accelerates gently up to " +
+    "15 km/h (wins over P2), then hands back. Brake as soon as it hands back. Quiet spot only, foot over the brake.",
+    "Turn off pull-away stage P3? The stage falls back to P2 if that is on, else to the stage file (P1 by default)."),
   op_fullstop_hold_settings.KEY: (
     "Turn on Volvo V40 'OP full stop HOLD' (test)? At a bare stop OP holds the car hands-free while keeping the " +
     "camera (AEB) active the whole approach - only the standstill is bridged, City Safety stays on. Press the gas to go.",

@@ -205,6 +205,10 @@ class CarControllerParams:
   # the request eases to 0 and the window ends), 5 = P2, 15 = P3, 32 = P4. A missing or unknown value is P1, and turning the
   # toggle on writes 0, so every test series starts at P1. Latched when a window opens.
   C1_OP_PULLAWAY_STAGE_FLAG = "/data/volvo_c1_pullaway_kph"
+  # Stage toggles for a drive without a laptop (parked-only rows on the vehicle page): P3 wins over P2, and either one wins
+  # over the stage file. P4 stays file-only until the P2/P3 logs show what the camera's stop bit does while OP drives.
+  C1_OP_PULLAWAY_P2_FLAG = "/data/volvo_c1_pullaway_p2"
+  C1_OP_PULLAWAY_P3_FLAG = "/data/volvo_c1_pullaway_p3"
   C1_PA_STAGES = (0, 5, 15, 32)
   # Every limit sits inside volvo_c1.h's (VOLVO_C1_PA_*), so the panda never has to refuse one of OP's frames: the window opens
   # after a longer hold, OP gives up earlier, ramps slower and ends sooner.
