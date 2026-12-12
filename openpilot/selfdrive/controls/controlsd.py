@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import json
 import math
 import importlib
 import os
@@ -22,13 +23,18 @@ from opendbc.car.toyota import radar_filter
 from opendbc.car.toyota.values import CAR as TOYOTA_CAR, ToyotaFlags
 from opendbc.car.subaru.values import CAR as SUBARU_CAR, FROGGER_ANGLE_SIBLINGS
 from opendbc.car.vehicle_model import VehicleModel
+from opendbc.car.volvo.values import CAR as VOLVO_CAR, volvo_c1_stock_acc_owns_cruise
 from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
 from openpilot.selfdrive.controls.lib.highway_correction_gain import HighwayCorrectionGain, read_gain
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.lateral_controller_factory import create_lateral_controller
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
-from openpilot.selfdrive.modeld.constants import LAT_SMOOTH_SECONDS
+from openpilot.selfdrive.controls.lib.volvo_resume_shadow import ResumeAssistFlag, VolvoResumeShadow
+from openpilot.selfdrive.controls.lib.volvo_stop_shadow import VolvoStopShadow
+from openpilot.selfdrive.controls.lib import volvo_stop_braking, volvo_signals
+from openpilot.starpilot.model_geometry import standstill_clear_horizon
+from openpilot.selfdrive.modeld.constants import LAT_SMOOTH_SECONDS, ModelConstants
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 from openpilot.starpilot.car.hyundai.lateral_fault import LateralFaultLatch
 from openpilot.starpilot.feature_runtime import enabled as feature_enabled
@@ -77,6 +83,8 @@ from openpilot.starpilot.longitudinal.output_max import final_output
 State = log.SelfdriveState.OpenpilotState
 LaneChangeState = log.LaneChangeState
 LaneChangeDirection = log.LaneChangeDirection
+LongitudinalPlanSource = log.LongitudinalPlan.LongitudinalPlanSource
+LEAD_PLAN_SOURCES = (LongitudinalPlanSource.lead0, LongitudinalPlanSource.lead1, LongitudinalPlanSource.lead2)
 
 ACTUATOR_FIELDS = tuple(car.CarControl.Actuators.schema.fields.keys())
 
@@ -130,6 +138,18 @@ class Controls:
     self.longitudinal_inputs = LongitudinalInputs(self.CP, self.params, lambda: self.sm)
     from opendbc.car.hyundai.software_cruise import selected as software_cruise_selected
     self.hyundai_software_cruise = software_cruise_selected(self.CP)
+    # Volvo V40 stop-and-go Resume (see volvo_resume_shadow.py). The radar lead is optional: the shadow only logs
+    # and requests a Resume when it is there.
+    volvo_v40 = self.CP.carFingerprint == VOLVO_CAR.VOLVO_V40 and self.CP.pcmCruise
+    self.volvo_v40 = volvo_v40
+    self.volvo_stop_decel = volvo_stop_braking.StopDecel()
+    self.volvo_signals = volvo_signals.SignalLocator()
+    self.volvo_resume_shadow = VolvoResumeShadow() if volvo_v40 else None
+    self.volvo_resume_assist_flag = ResumeAssistFlag()
+    from opendbc.car.volvo.values import CarControllerParams as VolvoCCP
+    self.volvo_full_stop_flag = ResumeAssistFlag(VolvoCCP.C1_OP_FULLSTOP_FLAG)
+    # Step 5 shadow (see volvo_stop_shadow.py): where the model would stop for a light or a sign, logged only
+    self.volvo_stop_shadow = VolvoStopShadow() if volvo_v40 else None
 
     services = [
       'lateralDelay',
@@ -149,7 +169,8 @@ class Controls:
     ] + (['aolAxisState', 'aolSafetyWire'] if self.aol_replay or self.ordinary_axis_ack_required else [])
     optional = list(
       dict.fromkeys(
-        self.longitudinal_inputs.optional_services + ['starpilotCarState', 'deviceState', 'autoSteeringLearning', 'starpilotSteeringTracking', 'pandaStates']
+        self.longitudinal_inputs.optional_services + ['starpilotCarState', 'deviceState', 'autoSteeringLearning', 'starpilotSteeringTracking', 'pandaStates'] +
+        (['radarState', 'slcState', 'starpilotLongitudinalPlan', 'gpsLocationExternal'] if volvo_v40 else [])
       )
     )
     if optional:
@@ -882,6 +903,45 @@ class Controls:
       cycle_timing.mark()
     return CC, lac_log
 
+  def update_volvo_stop_shadow(self, CS):
+    try:
+      if not self.sm.all_checks(['modelV2']):
+        return
+      model = self.sm['modelV2']
+      lead = self.sm['radarState'].leadOne if self.sm.seen['radarState'] else None
+      for event in self.volvo_stop_shadow.update(time.monotonic(), float(CS.vEgo), CS.gearShifter == car.CarState.GearShifter.drive,
+                                                 bool(CS.cruiseState.enabled), bool(CS.brakePressed), ModelConstants.T_IDXS,
+                                                 list(model.velocity.x), list(model.position.x), bool(model.action.shouldStop),
+                                                 bool(lead is not None and lead.present), float(lead.dRel if lead else 0.)):
+        cloudlog.info("volvo_stop_shadow " + json.dumps(event))
+    except Exception:
+      # logging only: a bug here must never disturb the controls loop
+      cloudlog.exception("volvo_stop_shadow failed, disabled")
+      self.volvo_stop_shadow = None
+
+  def update_volvo_resume(self, CC, CS):
+    # V40: OP's planner does not drive, so its shouldStop says nothing about stock ACC. Resume only on the radar-based
+    # request, and only with the flag file on. The car side and volvo_c1.h gate it again.
+    try:
+      lead = self.sm['radarState'].leadOne if self.sm.seen['radarState'] else None
+      resume_pressed = any(be.type == car.CarState.ButtonEvent.Type.resumeCruise and be.pressed for be in CS.buttonEvents)
+      for event in self.volvo_resume_shadow.update(time.monotonic(), bool(CS.standstill), bool(CS.cruiseState.enabled),
+                                                   bool(lead is not None and lead.present), float(lead.dRel if lead else 0.),
+                                                   float(lead.vLead if lead else 0.), resume_pressed,
+                                                   float(CS.vEgo), bool(CS.gasPressed)):
+        # Which sensor the lead came from: an ESR track (radar, with its id) or the camera alone
+        event['radar'] = bool(lead is not None and lead.present and lead.radar)
+        event['track'] = int(lead.radarTrackId) if lead is not None and lead.present and lead.radar else -1
+        cloudlog.info("volvo_resume_shadow " + json.dumps(event))
+    except Exception:
+      # A bug here must never disturb the controls loop
+      cloudlog.exception("volvo_resume_shadow failed, disabled")
+      self.volvo_resume_shadow = None
+      CC.cruiseControl.resume = False
+      return
+    CC.cruiseControl.resume = bool(self.volvo_resume_shadow.resume_requested and
+                                   self.volvo_resume_assist_flag.enabled(time.monotonic()))
+
   def publish(self, CC, lac_log):
     publish_timing = getattr(self, 'publish_cycle_timing', None)
     if publish_timing is not None:
@@ -896,12 +956,17 @@ class Controls:
       CC.angularVelocity = self.calibrated_pose.angular_velocity.xyz.tolist()
 
     CC.cruiseControl.override = CC.enabled and not CC.longActive and self.CP.openpilotLongitudinalControl
-    CC.cruiseControl.cancel = CS.cruiseState.enabled and (not CC.enabled or not self.CP.pcmCruise)
+    CC.cruiseControl.cancel = (CS.cruiseState.enabled and (not CC.enabled or not self.CP.pcmCruise) and
+                               not volvo_c1_stock_acc_owns_cruise(self.CP.carFingerprint, self.CP.pcmCruise, CC.enabled))
     CC.cruiseControl.resume = CC.enabled and CS.cruiseState.standstill and not self.sm['longitudinalPlan'].shouldStop
     if self.LoC.extension is not None:
       CC.cruiseControl.resume = self.LoC.extension.qualify_resume(
         CC.cruiseControl.resume, preferences=self.vehicle_startup_preferences, inputs=self.longitudinal_inputs
       )
+    if getattr(self, 'volvo_resume_shadow', None) is not None:
+      self.update_volvo_resume(CC, CS)
+    if getattr(self, 'volvo_stop_shadow', None) is not None:
+      self.update_volvo_stop_shadow(CS)
 
     hudControl = CC.hudControl
     hudControl.setSpeed = float(CS.vCruiseCluster * CV.KPH_TO_MS)
@@ -910,6 +975,31 @@ class Controls:
     hudControl.leadVisible = self.sm['longitudinalPlan'].hasLead
     hudControl.leadVisible = self.longitudinal_inputs.lead_visible(hudControl.leadVisible)
     hudControl.leadDistanceBars = self.sm['selfdriveState'].personality.raw + 1
+    hudControl.leadBraking = self.sm['longitudinalPlan'].longitudinalPlanSource in LEAD_PLAN_SOURCES
+    if getattr(self, 'volvo_v40', False) and not hudControl.leadBraking and self.sm.seen['radarState']:
+      lead_one = self.sm['radarState'].leadOne
+      hudControl.leadBraking = volvo_stop_braking.closing_lead(bool(lead_one.present), float(lead_one.vRel),
+                                                               float(CC.actuators.accel))
+    if getattr(self, 'volvo_v40', False):
+      now_ns = time.monotonic_ns()
+      hudControl.stopBraking = volvo_stop_braking.from_sm(self.sm, now_ns)
+      horizon = standstill_clear_horizon(self.sm['modelV2']) if self.sm.valid['modelV2'] else None
+      if self.sm.updated['gpsLocationExternal']:
+        gps = self.sm['gpsLocationExternal']
+        self.volvo_signals.update(bool(gps.hasFix), float(gps.latitude), float(gps.longitude), float(gps.bearingDeg),
+                                  float(gps.speed), float(gps.horizontalAccuracy))
+      elif not self.sm.alive['gpsLocationExternal']:
+        self.volvo_signals.value = 0.
+      hudControl.signalAhead = float(self.volvo_signals.value)
+      hudControl.stopDecel = float(self.volvo_stop_decel.update(now_ns, hudControl.stopBraking, CS.vEgo, horizon,
+                                                                self.volvo_signals.value,
+                                                                self.volvo_full_stop_flag.enabled(time.monotonic())))
+      hudControl.planAccelAhead = volvo_stop_braking.plan_accel_ahead(self.sm['longitudinalPlan'].accels, ModelConstants.T_IDXS)
+      hudControl.planAccel = float(self.sm['longitudinalPlan'].aTarget)
+      if self.sm.seen['radarState']:
+        lead_one = self.sm['radarState'].leadOne
+        hudControl.stoppedLeadDecel = float(volvo_stop_braking.stopped_lead_decel(bool(lead_one.present), float(lead_one.dRel),
+                                                                                  float(CS.vEgo), float(lead_one.vRel)))
     hudControl.visualAlert = self.sm['selfdriveState'].alertHudVisual
 
     if self.CP.carFingerprint in FROGGER_ANGLE_SIBLINGS | {SUBARU_CAR.SUBARU_LEGACY_2025}:

@@ -12,6 +12,7 @@ import openpilot.cereal.messaging as messaging
 
 from openpilot.cereal import log
 from opendbc.car.structs import car
+from opendbc.car.volvo.values import CAR as VOLVO_CAR, volvo_c1_stock_acc_owns_cruise
 from opendbc.car.hyundai.ev6_aol import qualified as ev6_aol_qualified
 from opendbc.car.hyundai.non_scc_aol import early_kona_ev_label_profile
 from opendbc.car.hyundai.values import HyundaiFlags
@@ -30,6 +31,8 @@ from openpilot.selfdrive.car.car_events import CarEvents
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 from openpilot.selfdrive.selfdrived.events import Events, ET, Alert, EngagementAlert, Priority as AlertPriority
 from openpilot.selfdrive.selfdrived.bookmarks import BookmarkCounter
+from openpilot.selfdrive.selfdrived.volvo_brake_gap import (BrakeGapWarning, StopHandoffAlert, HOLD_BRAKE_ALERT_S,
+                                                            HOLD_BRAKE_EVENT_TYPE, hold_brake_alert)
 from openpilot.starpilot.bookmark_state import BookmarkCheckpoint
 from openpilot.starpilot.longitudinal.enhanced_stop_alert import HoldAlertState, EVENT_TYPE as FORCE_STOP_HOLD
 from openpilot.selfdrive.selfdrived.helpers import (ExcessiveActuationCheck, jetlink_in_control, jetlink_lost_alert,
@@ -114,6 +117,16 @@ class SelfdriveD:
     self._startup_cp_identity = cp_identity(self.CP) if self._startup_cp is not None else None
 
     self.aol_replay = feature_enabled(self.params, self.CP, 'aol', os.environ)
+    # V40 OP long can only coast and the stock ACC camera ignores stationary cars: warn when OP needs braking nobody gives
+    volvo_v40_long = self.CP.carFingerprint == VOLVO_CAR.VOLVO_V40 and self.CP.openpilotLongitudinalControl
+    self.volvo_brake_gap = BrakeGapWarning() if volvo_v40_long else None
+    self.volvo_stop_handoff = StopHandoffAlert() if volvo_v40_long else None
+    from opendbc.car.volvo.values import CarControllerParams as VolvoCCP
+    from openpilot.selfdrive.controls.lib.volvo_resume_shadow import ResumeAssistFlag
+    self.volvo_op_braking_flag = ResumeAssistFlag(VolvoCCP.C1_OP_BRAKE_FLAG)  # step 2b's flag file, checked once a second
+    self.volvo_full_stop_flag = ResumeAssistFlag(VolvoCCP.C1_OP_FULLSTOP_FLAG)
+    self.volvo_full_stop_hold = VolvoCCP.C1_FULLSTOP_HOLD
+    self.volvo_c3_flag = ResumeAssistFlag(VolvoCCP.C1_OP_C3_FLAG)
     self.ordinary_axis_ack_required = axis_policy_for(self.CP).ordinary_axis_ack_required
     self.aol_cruise_main_required = axis_policy_for(self.CP).cruise_main_required
     self.axis_transport_required = self.aol_replay or self.ordinary_axis_ack_required
@@ -422,7 +435,8 @@ class SelfdriveD:
   def _update_cruise_mismatch_event(self, CS):
     # Check for mismatch between openpilot and car's PCM
     cruise_mismatch = (CS.cruiseState.enabled and (not self.enabled or not self.CP.pcmCruise) and
-                       not getattr(self, 'kona_factory_pedal_override', False))
+                       not getattr(self, 'kona_factory_pedal_override', False) and
+                       not volvo_c1_stock_acc_owns_cruise(self.CP.carFingerprint, self.CP.pcmCruise, self.enabled))
     self.cruise_mismatch_counter = self.cruise_mismatch_counter + 1 if cruise_mismatch else 0
     if self.cruise_mismatch_counter > int(6. / DT_CTRL):
       self.events.add(EventName.cruiseMismatch)
@@ -808,6 +822,24 @@ class SelfdriveD:
     stock_long_is_braking = self.enabled and not self.CP.openpilotLongitudinalControl and CS.aEgo < -1.25
     model_fcw = self.sm['modelV2'].meta.hardBrakePredicted and not CS.brakePressed and not stock_long_is_braking
     planner_fcw = self.sm['longitudinalPlan'].fcw and self.enabled
+    if self.volvo_brake_gap is not None:
+      lead = self.sm['radarState'].leadOne
+      planner_fcw |= self.volvo_brake_gap.update(time.monotonic(), self.sm['carControl'].longActive, CS.vEgo,
+                                                 self.sm['carControl'].actuators.accel,
+                                                 self.sm['carOutput'].actuatorsOutput.accel,
+                                                 lead.present, lead.dRel, lead.vRel,
+                                                 op_braking=self.volvo_op_braking_flag.enabled(time.monotonic()))
+    if self.volvo_stop_handoff is not None:
+      cc = self.sm['carControl']
+      handoff = self.volvo_stop_handoff.update(time.monotonic(), cc.longActive, CS.vEgo, cc.actuators.accel,
+                                                 cc.hudControl.stopBraking,
+                                                 self.volvo_full_stop_flag.enabled(time.monotonic()), CS.aEgo,
+                                                 CS.brakeHoldActive,
+                                                 self.volvo_full_stop_hold or self.volvo_c3_flag.enabled(time.monotonic()))
+      if hold_brake_alert(CS.vEgo, handoff):
+        self.volvo_hold_brake_until = time.monotonic() + HOLD_BRAKE_ALERT_S  # stopped at the line: "Hold the Brake"
+      else:
+        planner_fcw |= handoff
     if (planner_fcw or model_fcw) and not self.CP.notCar:
       self.events.add(EventName.fcw)
 
@@ -1390,6 +1422,15 @@ class SelfdriveD:
       alerts.append(alert)
     else:
       clear_event_types.add(FORCE_STOP_HOLD)
+    if time.monotonic() < getattr(self, 'volvo_hold_brake_until', 0.):
+      # V40 full stop: OP stopped the car at the line and handed over (stock ACC can't hold a stop it didn't make)
+      alert = Alert("Hold the Brake", "OP stopped at the line", log.SelfdriveState.AlertStatus.userPrompt,
+                    log.SelfdriveState.AlertSize.mid, AlertPriority.MID, car.CarControl.HUDControl.VisualAlert.none,
+                    log.SelfdriveState.AudibleAlert.prompt, 0.)
+      alert.alert_type, alert.event_type = "volvoHoldBrake/warning", HOLD_BRAKE_EVENT_TYPE
+      alerts.append(alert)
+    else:
+      clear_event_types.add(HOLD_BRAKE_EVENT_TYPE)
     from openpilot.starpilot.car.gm.radar_recovery import EVENT_TYPE as RADAR_RECOVERY_EVENT, RecoveryNotification
     if not hasattr(self, 'radar_recovery_notification'):
       self.radar_recovery_notification = RecoveryNotification()
