@@ -13,7 +13,10 @@ VOLVO_C1 = VolvoSafetyFlags.C1.value
 # the V40 keeps AOL with OP long (C1_LONG) and the step 2b braking (C1_BRAKE_TEST) profiles
 VOLVO_C1_LONG = VOLVO_C1 | VolvoSafetyFlags.C1_LONG.value
 VOLVO_C1_OP_BRAKING = VOLVO_C1_LONG | VolvoSafetyFlags.C1_BRAKE_TEST.value
-_PROFILES = {CAR.VOLVO_V60: (VOLVO_EUCD,), CAR.VOLVO_V40: (VOLVO_C1, VOLVO_C1_LONG, VOLVO_C1_OP_BRAKING)}
+# and the pull-away test (C1_PULLAWAY, 178; route 72: without it the toggle dropped AOL for the drive). Mirrors
+# aol_policy.h volvo_aol_param, which pandad uses for the same profiles.
+VOLVO_C1_PULLAWAY = VOLVO_C1_OP_BRAKING | VolvoSafetyFlags.C1_PULLAWAY.value
+_PROFILES = {CAR.VOLVO_V60: (VOLVO_EUCD,), CAR.VOLVO_V40: (VOLVO_C1, VOLVO_C1_LONG, VOLVO_C1_OP_BRAKING, VOLVO_C1_PULLAWAY)}
 _DRIVE = (structs.CarState.GearShifter.drive,)
 
 
@@ -52,7 +55,8 @@ def policy_for(cp):
 
 
 def native_profile_supported(model, param):
-  return model == int(structs.CarParams.SafetyModel.volvo) and param in (VOLVO_EUCD, VOLVO_C1, VOLVO_C1_LONG, VOLVO_C1_OP_BRAKING)
+  return model == int(structs.CarParams.SafetyModel.volvo) and param in (VOLVO_EUCD, VOLVO_C1, VOLVO_C1_LONG, VOLVO_C1_OP_BRAKING,
+                                                                        VOLVO_C1_PULLAWAY)
 
 
 def native_accepts_cp(cp, model, param):
