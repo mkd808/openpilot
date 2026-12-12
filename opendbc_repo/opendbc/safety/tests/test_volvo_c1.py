@@ -38,8 +38,8 @@ class TestVolvoC1Safety(unittest.TestCase):
   def test_exhaustive_only_assigned_profiles_are_admitted(self):
     for param in range(65536):
       status = lib.set_safety_hooks(36, param)
-      assert status == (0 if param in (0, 1, 2, 5, 8) else -1)
-      if param not in (0, 1, 2, 5, 8):
+      assert status == (0 if param in (0, 1, 2, 5, 8, 18, 50, 114) else -1)
+      if param not in (0, 1, 2, 5, 8, 18, 50, 114):
         lib.set_controls_allowed(True)
         assert not lib.safety_tx_hook(packet(codec.create_c1_cancel(packer)))
 
@@ -82,7 +82,7 @@ class TestVolvoC1Safety(unittest.TestCase):
     assert not lib.get_controls_allowed()
 
   def test_positive_feed_then_required_rx_loss(self):
-    for missing in ['PSCM1', 'FSM0', 'PedalandBrake', 'VehicleSpeed1']:
+    for missing in ['PSCM1', 'FSM0', 'PedalandBrake', 'VehicleSpeed1', 'BrakeMessages', 'CEM0']:
       with self.subTest(missing=missing):
         reset()
         for index in range(1, 221):
@@ -92,6 +92,8 @@ class TestVolvoC1Safety(unittest.TestCase):
             ('FSM0', 2, {'ACCStatusActive': 1}),
             ('PedalandBrake', 0, {}),
             ('VehicleSpeed1', 0, {'VehicleSpeed': 72}),
+            ('BrakeMessages', 0, {}),
+            ('CEM0', 0, {}),
           ]:
             if index <= 20 or name != missing:
               assert rx(name, bus, values)
