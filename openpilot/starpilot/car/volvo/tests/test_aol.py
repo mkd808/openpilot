@@ -51,6 +51,41 @@ def test_v40_keeps_aol_with_op_long():
   assert not aol.qualified(v60)
 
 
+def test_v40_keeps_aol_with_the_pullaway(tmp_path, monkeypatch):
+  # route 00000072: the pull-away toggle's profile (178) wasn't admitted, so StarPilot dropped AOL for the drive
+  # (alternativeExperience 0) and pandad published no aolSafetyWire
+  from opendbc.car.volvo.values import CarControllerParams
+  flag = tmp_path / "volvo_c1_pullaway"
+  flag.touch()
+  monkeypatch.setattr(CarControllerParams, "C1_OP_PULLAWAY_FLAG", str(flag))
+  model = int(structs.CarParams.SafetyModel.volvo)
+  cp = CarInterface.get_params(CAR.VOLVO_V40, {i: {} for i in range(8)}, [], True, False, False)
+  cp.alternativeExperience = 32
+  assert cp.safetyConfigs[0].safetyParam == 178
+  assert aol.qualified(cp, marked_only=True) and aol.policy_for(cp).intent_supported
+  assert aol.policy_for(cp).alternative_experience_addition == 32
+  assert aol.native_profile_supported(model, 178) and aol.native_accepts_cp(cp, model, 178)
+  assert not aol.native_accepts_cp(cp, model, 50)  # the exact running profile only
+  for wrong in (128, 2 | 128, 18 | 128, 114, 242):  # pull-away only with the brake test; never with the takeover
+    cp.safetyConfigs[0].safetyParam = wrong
+    assert not aol.qualified(cp), wrong
+  v60 = params()
+  v60.safetyConfigs[0].safetyParam = 178
+  assert not aol.qualified(v60)
+
+
+def test_profiles_match_pandads_list():
+  # aol_policy.h's volvo_aol_param is compiled into pandad; a profile missing from either side drops AOL
+  import re
+  from pathlib import Path
+  header = (Path(aol.__file__).parent / "aol_policy.h").read_text()
+  body = header[header.index("volvo_aol_param"):header.index("}")]
+  pandad = {int(n) for n in re.findall(r"param == (\d+)U", body)}
+  model = int(structs.CarParams.SafetyModel.volvo)
+  assert pandad == {p for p in range(65536) if aol.native_profile_supported(model, p)}
+  assert pandad == set(aol._PROFILES[CAR.VOLVO_V60]) | set(aol._PROFILES[CAR.VOLVO_V40])
+
+
 def test_exact_native_profile():
   model = int(structs.CarParams.SafetyModel.volvo)
   assert aol.native_profile_supported(model, 8)
