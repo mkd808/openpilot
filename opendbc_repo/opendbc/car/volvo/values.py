@@ -19,6 +19,7 @@ class VolvoSafetyFlags(IntFlag):
   C1_LONG = 16  # V40 experimental OP longitudinal, with C1
   C1_BRAKE_TEST = 32  # test branch only, with C1_LONG: OP's own braking for the button-triggered brake test
   C1_TAKEOVER = 64  # PoC, with C1_BRAKE_TEST: OP runs the camera in standby the whole drive (AEB OFF) to full-stop and hold
+  C1_PULLAWAY = 128  # test, with C1_BRAKE_TEST and never C1_TAKEOVER: OP's drive-off from a camera-led no-lead hold
 
 
 # V40 distance (time gap) buttons: the car keeps a tap's bit on about 1.7 s (route 0000003a: two taps, 1.69 s each), so
@@ -232,6 +233,10 @@ class CarControllerParams:
   # (interface.py) so the panda gets the param; the car controller then keeps the camera cancelled, tells the car ACC is
   # active, and generates the ACC frames with the active bit set (0x160 byte 0 bit 5, 0x280 active mode/traction).
   C1_OP_TAKEOVER_FLAG = "/data/volvo_c1_takeover"
+  # Pull-away test (VolvoSafetyFlags.C1_PULLAWAY, v40_pullaway_spec.md): in a camera-led no-lead stock hold OP clears the
+  # camera's 0x160 stopping bit so a Resume releases the brake module, then ramps a small drive request. Read at car start
+  # (interface.py); ignored while the takeover flag is set (the panda refuses both together).
+  C1_OP_PULLAWAY_FLAG = "/data/volvo_c1_pullaway"
   # Scoped takeover (eucd_p3, the V60 full-stop approach): the camera is held in standby only below
   # C1_SCOPED_ENTER_SPEED while approaching a stop, so stock AEB / City Safety stays on at normal speeds. Latched from
   # that low-speed approach through the hold until the drive-off (the gas), exited above C1_SCOPED_EXIT_SPEED.

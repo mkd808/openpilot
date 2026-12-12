@@ -1258,3 +1258,342 @@ class TestVolvoC1Takeover(unittest.TestCase):
     self.assertTrue(self._tx(ACC_REQUEST, REQUEST))
     self._cam(FSM0_STANDBY)
     self.assertFalse(lib.get_controls_allowed())  # no takeover: standby drops controls as normal
+
+
+# Pull-away (param 178, v40_pullaway_spec.md): route 70's no-lead stock hold at 470.6 s
+C1_PULLAWAY = C1_BRAKE_TEST | 128
+PA_REQUEST_1 = bytes.fromhex("9800dd5404d001bf")  # type 1 (byte 7 bit 7), stopping bit (byte 0 bit 3) set, request -1
+PA_REQUEST_0 = bytes.fromhex("080008140400013f")  # type 0
+PA_MODE = bytes.fromhex("40000000001cdc00")  # brake mode, traction 0, SpeedTarget 28
+BRAKE_HOLD = bytes.fromhex("fc00e0000000c000")  # 0x1B0 byte 2 0xE0: the brake module holds
+ECM3_RELEASED = bytes([0xa1]) + ECM3_ENGAGED[1:]  # the Resume took the ECM out of its hold, still engaged
+ECM3_HOLD_DROPPED = bytes([0xb9]) + ECM3_DROPPED[1:]  # holding, ACC not engaged
+FSM0_CANCEL_REASON = bytes.fromhex("b1906f100000638e")  # active with a cancel reason in byte 3
+FSM0_WARNING = bytes.fromhex("b1906f010000638e")  # the collision warning
+WHEELSPEED = 0xF5
+
+
+def pa_frame(dat: bytes, counts: int = 5) -> bytes:
+  return bytes([dat[0] & 0xF7]) + dat[1:7] + bytes([(dat[7] & 0x80) | (counts + 64)])
+
+
+def light(on: bool, inverse: bool | None = None) -> bytes:
+  inverse = (not on) if inverse is None else inverse
+  return bytes([0, 0, 0, (0x80 if on else 0) | (0x40 if inverse else 0), 0, 0, 0, 0])
+
+
+def with_byte(dat: bytes, i: int, mask: int) -> bytes:
+  out = bytearray(dat)
+  out[i] ^= mask
+  return bytes(out)
+
+
+class TestVolvoC1PullAway(unittest.TestCase):
+  """The car (50 Hz) and the camera in a stock no-lead hold; OP sends a copy of each camera 0x160 type every step."""
+  def setUp(self, param=C1_PULLAWAY):
+    lib.set_alternative_experience(0)
+    self.assertEqual(0, lib.set_safety_hooks(VOLVO, param))
+    lib.init_tests()
+    self.t = 1_000_000
+    lib.set_timer(self.t)
+    self.kph = 0
+    self.gas = 0
+    self.car = {WHEELSPEED: light(False), BRAKE_MSGS: BRAKE_HOLD, 0x145: ECM3_ENGAGED}
+    self.cam = {FSM0: FSM0_ACTIVE, FSM3: FSM3_CLEAN, ACC_MODE: PA_MODE}
+    self.requests = [PA_REQUEST_1, PA_REQUEST_0]
+    self.op = None  # OP's request while it sends
+    self._feed()
+    lib.set_controls_allowed(True)
+
+  def _feed(self):
+    lib.safety_rx_hook(packet(packer.make_can_msg('VehicleSpeed1', 0, {'VehicleSpeed': self.kph})))
+    lib.safety_rx_hook(packet(packer.make_can_msg('PedalandBrake', 0, {'AccPedal': self.gas})))
+    for addr, dat in self.car.items():
+      if dat is not None:
+        lib.safety_rx_hook(packet((addr, dat, 0)))
+    for addr, dat in self.cam.items():
+      if dat is not None:
+        lib.safety_rx_hook(packet((addr, dat, 2)))
+    for dat in self.requests:
+      lib.safety_rx_hook(packet((ACC_REQUEST, dat, 2)))
+
+  def _tx(self, addr, dat, bus=0):
+    return bool(lib.safety_tx_hook(packet((addr, dat, bus))))
+
+  def _send(self, counts):
+    return all([self._tx(ACC_REQUEST, pa_frame(dat, counts)) for dat in self.requests])
+
+  def _run(self, n=1, expect=None):
+    for _ in range(n):
+      self.t += 20_000
+      lib.set_timer(self.t)
+      self._feed()
+      if self.op is not None:
+        sent = self._send(self.op)
+        if expect is not None:
+          self.assertEqual(expect, sent)
+
+  def _arm(self):
+    self._run(50)  # the hold latched 1 s
+    self.assertTrue(self._send(5))
+    self.op = 5
+
+  def _release(self):
+    self.car[0x145] = ECM3_RELEASED
+    self._run(1, expect=True)
+    self.car[BRAKE_MSGS] = BRAKE_NONE
+    self._run(1, expect=True)
+
+  def _drive(self):
+    self._arm()
+    self._run(10, expect=True)
+    self._release()
+    self.assertTrue(self._tx(ACC_MODE, with_mode(PA_MODE, 2, 8)))
+
+  def _open(self):
+    self.assertEqual(-1, lib.safety_fwd_hook(2, ACC_REQUEST))  # the camera's 0x160 held back
+
+  def _ended(self):
+    self.assertEqual(0, lib.safety_fwd_hook(2, ACC_REQUEST))
+    self.assertEqual(0, lib.safety_fwd_hook(2, ACC_MODE))
+    for dat in (PA_REQUEST_1, PA_REQUEST_0):
+      for counts in (5, 0):
+        self.assertFalse(self._tx(ACC_REQUEST, pa_frame(dat, counts)))
+
+  def test_param_gates(self):
+    for param in (C1_BRAKE_TEST, C1_TAKEOVER):
+      self.setUp(param)
+      self._run(60)
+      self.assertFalse(self._send(5), param)
+
+  def test_arms_in_a_latched_camera_hold(self):
+    self._run(45)
+    self.assertFalse(self._send(5))  # latched 0.9 s
+    self._run(5)
+    self.assertTrue(self._send(5))
+    self._open()
+    self.op = 5
+    self._run(100, expect=True)
+    self._open()
+
+  def test_no_arm_without_each_condition(self):
+    cases = {
+      'ECM not holding': lambda: self.car.update({0x145: ECM3_RELEASED}),
+      'ECM not engaged': lambda: self.car.update({0x145: ECM3_HOLD_DROPPED}),
+      'no ECM frames': lambda: self.car.update({0x145: None}),
+      'camera standby': lambda: self.cam.update({FSM0: FSM0_STANDBY}),
+      'camera cancel reason': lambda: self.cam.update({FSM0: FSM0_CANCEL_REASON}),
+      'collision warning': lambda: self.cam.update({FSM0: FSM0_WARNING}),
+      'camera FSM3 cancel': lambda: self.cam.update({FSM3: FSM3_CANCEL}),
+      'camera flag A': lambda: self.requests.__setitem__(0, with_flags(PA_REQUEST_1, 1, 0)),
+      'camera flag B': lambda: self.requests.__setitem__(1, with_flags(PA_REQUEST_0, 0, 1)),
+      'camera standby marker byte 2': lambda: self.requests.__setitem__(0, with_byte(PA_REQUEST_1, 2, 0x02)),
+      'camera standby marker byte 3': lambda: self.requests.__setitem__(0, with_byte(PA_REQUEST_1, 3, 0x80)),
+      'brake light': lambda: self.car.update({WHEELSPEED: light(True)}),
+      'implausible brake light': lambda: self.car.update({WHEELSPEED: light(False, False)}),
+      'no brake light frames': lambda: self.car.update({WHEELSPEED: None}),
+      'no hold': lambda: self.car.update({BRAKE_MSGS: BRAKE_NONE}),
+      'moving': lambda: setattr(self, 'kph', 1),
+      'gas': lambda: setattr(self, 'gas', 30),
+    }
+    for name, change in cases.items():
+      self.setUp()
+      change()
+      self._run(60)
+      lib.set_controls_allowed(True)
+      self.assertFalse(self._send(5), name)
+    self.setUp()
+    self._run(60)
+    lib.set_controls_allowed(False)
+    self.assertFalse(self._send(5), 'no controls')
+
+  def test_no_arm_right_after_ops_own_stop(self):
+    self._run(50)
+    self.assertTrue(self._tx(ACC_REQUEST, stopping(PA_REQUEST_1, 0, 1, 0)))  # OP's full stop frame
+    self.assertFalse(self._send(5))
+    self._run(76)
+    self.assertTrue(self._send(5))
+
+  def test_prep_only_the_prep_frame(self):
+    self._arm()
+    for counts in (4, 6, 0, 12, -1):
+      self.assertFalse(self._tx(ACC_REQUEST, pa_frame(PA_REQUEST_1, counts)), counts)
+    self.assertFalse(self._tx(ACC_REQUEST, with_request(PA_REQUEST_1, 5)))  # the stopping bit is never set
+    self.assertFalse(self._tx(ACC_REQUEST, with_flags(pa_frame(PA_REQUEST_1), 1, 0)))
+    self.assertFalse(self._tx(ACC_REQUEST, with_flags(pa_frame(PA_REQUEST_1), 0, 1)))
+    self.assertFalse(self._tx(ACC_REQUEST, with_flags(pa_frame(PA_REQUEST_1), 1, 1)))
+    for i, mask in ((0, 0x20), (0, 0x01), (1, 0x01), (2, 0x02), (3, 0x01), (3, 0x80), (4, 0x01), (6, 0x01)):
+      self.assertFalse(self._tx(ACC_REQUEST, with_byte(pa_frame(PA_REQUEST_1), i, mask)), (i, mask))
+    self.assertFalse(self._tx(ACC_REQUEST, pa_frame(PA_REQUEST_1)[:7] + bytes([0x45])))  # type 1 bytes as type 0
+    self.assertTrue(self._tx(ACC_MODE, PA_MODE))  # the camera's 0x280 unchanged only
+    self.assertFalse(self._tx(ACC_MODE, with_mode(PA_MODE, 2, 0)))
+    self.assertFalse(self._tx(ACC_MODE, with_mode(PA_MODE, 1, 0x81)))
+    self.assertFalse(self._tx(ACC_MODE, with_byte(PA_MODE, 5, 0x01)))
+    self.assertTrue(self._send(5))
+
+  def test_needs_a_fresh_camera_template(self):
+    self._arm()
+    self.requests = []
+    self._run(5)  # 100 ms of OP frames without camera frames: none match
+    self._ended()
+
+  def test_release_then_drive(self):
+    self._arm()
+    self._run(10, expect=True)
+    self.car[0x145] = ECM3_RELEASED
+    self._run(1, expect=True)
+    self.assertFalse(self._tx(ACC_MODE, with_mode(PA_MODE, 2, 8)))  # RELEASE: the brake module still holds
+    self.assertFalse(self._tx(ACC_REQUEST, pa_frame(PA_REQUEST_1, 6)))
+    self.car[BRAKE_MSGS] = BRAKE_NONE
+    self._run(1, expect=True)
+    self._open()
+    self.assertTrue(self._tx(ACC_MODE, with_mode(PA_MODE, 2, 48)))  # 8 * 5 + 8
+    self.assertFalse(self._tx(ACC_MODE, with_mode(PA_MODE, 2, 49)))
+    self.assertFalse(self._tx(ACC_MODE, with_mode(PA_MODE, 1, 0x81)))
+    self.assertFalse(self._tx(ACC_MODE, with_byte(with_mode(PA_MODE, 2, 8), 5, 0x01)))
+    self.assertTrue(self._tx(ACC_MODE, PA_MODE))
+    self.assertFalse(self._send(6))  # within 40 ms of the DRIVE start
+    self._run(1, expect=True)
+    self.assertFalse(self._send(6))  # 20 ms
+    self._run(1, expect=True)
+    self.assertTrue(self._send(6))  # 40 ms
+    self.op = 6
+    self.assertFalse(self._send(7))
+    for counts in range(7, 13):
+      self._run(2, expect=True)
+      self.assertTrue(self._send(counts), counts)
+      self.op = counts
+    self._run(2, expect=True)
+    self.assertFalse(self._send(13))
+    self.assertTrue(self._tx(ACC_MODE, with_mode(PA_MODE, 2, 100)))
+    self.assertFalse(self._tx(ACC_MODE, with_mode(PA_MODE, 2, 101)))
+    self.assertFalse(self._send(-1))
+    self.assertTrue(self._send(0))  # down at any rate
+    self.op = 0
+    self.assertFalse(self._tx(ACC_MODE, with_mode(PA_MODE, 2, 9)))
+    self.assertTrue(self._tx(ACC_MODE, with_mode(PA_MODE, 2, 8)))
+    self._run(2, expect=True)
+    self.assertTrue(self._send(1))
+    self.assertFalse(self._send(2))  # the two types in the same step
+
+  def test_taper_and_ceiling(self):
+    self._drive()
+    self.car[BRAKE_MSGS] = BRAKE_NONE
+    self.kph = 27
+    self._run(6, expect=True)
+    self.assertTrue(self._send(6))
+    self.op = 6
+    self.kph = 28
+    self._run(6, expect=True)
+    self.assertFalse(self._send(7))  # never up from 28 km/h
+    self.assertTrue(self._send(5))
+    self.op = 5
+    self.kph = 32
+    self._run(1)
+    self._ended()
+
+  def test_every_abort_ends_the_window(self):
+    cases = {
+      'brake light': (lambda: self.car.update({WHEELSPEED: light(True)}), 1),
+      'implausible brake light': (lambda: self.car.update({WHEELSPEED: light(True, True)}), 1),
+      'brake light frames missing': (lambda: self.car.update({WHEELSPEED: None}), 6),
+      'gas': (lambda: setattr(self, 'gas', 30), 1),
+      'collision warning': (lambda: self.cam.update({FSM0: FSM0_WARNING}), 1),
+      'camera standby': (lambda: self.cam.update({FSM0: FSM0_STANDBY}), 1),
+      'camera cancel reason': (lambda: self.cam.update({FSM0: FSM0_CANCEL_REASON}), 1),
+      'camera 0x30 missing': (lambda: self.cam.update({FSM0: None}), 6),
+      'camera FSM3 cancel': (lambda: self.cam.update({FSM3: FSM3_CANCEL}), 1),
+      'camera flag A': (lambda: self.requests.__setitem__(0, with_flags(PA_REQUEST_1, 1, 0)), 1),
+      'camera flag B': (lambda: self.requests.__setitem__(1, with_flags(PA_REQUEST_0, 0, 1)), 1),
+      'camera standby marker byte 2': (lambda: self.requests.__setitem__(1, with_byte(PA_REQUEST_0, 2, 0x02)), 1),
+      'camera standby marker byte 3': (lambda: self.requests.__setitem__(0, with_byte(PA_REQUEST_1, 3, 0x80)), 1),
+      'ECM drops ACC': (lambda: self.car.update({0x145: bytes([0xa1]) + ECM3_DROPPED[1:]}), 1),
+      'ECM frames missing': (lambda: self.car.update({0x145: None}), 6),
+      'no controls': (lambda: lib.set_controls_allowed(False), 1),
+      "OP's frames stop": (lambda: setattr(self, 'op', None), 3),
+      '32 km/h': (lambda: setattr(self, 'kph', 32), 1),
+    }
+    for phase in ('prep', 'drive'):
+      for name, (change, steps) in cases.items():
+        if phase == 'prep' and name == '32 km/h':
+          continue
+        self.setUp()
+        if phase == 'drive':
+          self._drive()
+        else:
+          self._arm()
+        change()
+        self._run(steps)
+        with self.subTest(phase=phase, abort=name):
+          self._ended()
+
+  def test_phase_caps(self):
+    self._arm()
+    self.kph = 1
+    self._run(1)
+    self._ended()  # moving in PREP
+    self.setUp()
+    self._arm()
+    self._run(995, expect=True)
+    self._run(6)
+    self._ended()  # PREP 20 s without a Resume
+    self.setUp()
+    self._arm()
+    self.car[0x145] = ECM3_RELEASED
+    self._run(51, expect=True)  # the ECM's release on the first step, 1.0 s
+    self._run(1)
+    self._ended()  # RELEASE 1 s with the brake module still holding
+    self.setUp()
+    self._drive()
+    self._run(595, expect=True)
+    self._run(6)
+    self._ended()  # DRIVE 12 s
+
+  def test_camera_frames_through_at_once_on_the_end(self):
+    self._drive()
+    self._open()
+    self.assertEqual(-1, lib.safety_fwd_hook(2, ACC_MODE))
+    self.op = None
+    self.car[WHEELSPEED] = light(True)
+    self._run(1)  # OP's last frames are 20 ms old
+    self.assertEqual(0, lib.safety_fwd_hook(2, ACC_REQUEST))
+    self.assertEqual(0, lib.safety_fwd_hook(2, ACC_MODE))
+
+  def test_one_window_per_stop(self):
+    self._drive()
+    self.car[WHEELSPEED] = light(True)
+    self._run(1)
+    self._ended()
+    self.op = None
+    self.car.update({WHEELSPEED: light(False), BRAKE_MSGS: BRAKE_HOLD, 0x145: ECM3_ENGAGED})
+    self._run(100)
+    lib.set_controls_allowed(True)
+    self.assertFalse(self._send(5))  # a new latched hold, no move since
+    for kph, rearmed in ((4, False), (6, True)):
+      self.car[BRAKE_MSGS] = BRAKE_NONE
+      self.kph = kph
+      self._run(10)
+      self.kph = 0
+      self._run(10)
+      self.car[BRAKE_MSGS] = BRAKE_HOLD
+      self._run(51)
+      lib.set_controls_allowed(True)
+      self.assertEqual(rearmed, self._send(5), kph)
+
+  def test_never_masks_while_open(self):
+    self._arm()
+    for addr, dat, bus in ((FSM0, FSM0_ACTIVE, 0), (BRAKE_MSGS, BRAKE_HOLD, 2), (BRAKE_MSGS, masked(BRAKE_HOLD), 2),
+                           (FSM3, FSM3_CLEAN, 0), (FSM5, FSM5_ACTIVE, 0), (0x2C5, ECM_ACC_OFF, 2), (0x2B5, ECM7_OFF, 2),
+                           (0x145, bytes([0xa1]) + ECM3_ENGAGED[1:], 2)):
+      self.assertFalse(self._tx(addr, dat, bus), hex(addr))
+
+  def test_resume_in_prep_waits_for_the_prep_frames(self):
+    lib.safety_rx_hook(packet((0x10, BUTTONS_STOCK, 0)))
+    resume = BUTTONS_STOCK[:7] + bytes([0x20])
+    self._arm()
+    self.assertFalse(self._tx(0x10, resume))
+    self._run(9, expect=True)
+    self.assertFalse(self._tx(0x10, resume))  # 180 ms
+    self._run(1, expect=True)
+    self.assertTrue(self._tx(0x10, resume))  # 200 ms
+    self.assertTrue(self._tx(0x10, resume, bus=2))  # relayed to the camera (route 24)

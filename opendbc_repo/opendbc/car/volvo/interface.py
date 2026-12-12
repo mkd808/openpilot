@@ -53,6 +53,8 @@ class CarInterface(CarInterfaceBase):
       import os as _os
       if _os.path.exists(CarControllerParams.C1_OP_TAKEOVER_FLAG):
         safety_param |= VolvoSafetyFlags.C1_TAKEOVER.value
+      elif _os.path.exists(CarControllerParams.C1_OP_PULLAWAY_FLAG):
+        safety_param |= VolvoSafetyFlags.C1_PULLAWAY.value
     ret.safetyConfigs = [get_safety_config(SAFETY_VOLVO, safety_param)]
     ret.dashcamOnly = False
     ret.steerActuatorDelay = 0.2 if (c1 or eucd) else 0.3
