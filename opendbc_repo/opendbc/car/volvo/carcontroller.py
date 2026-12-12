@@ -10,7 +10,7 @@ from opendbc.car.volvo.eucd_params import LongMode
 from opendbc.car.volvo.volvocan import (c1_next_long_mode, create_c1_acc_mode, create_c1_acc_request, create_c1_brake_relay, create_c1_cancel,
                                         create_c1_ecm_acc_off, create_c1_fsm0_hold, create_c1_set,
                                         create_c1_fullstop_request, create_c1_ecm_exit_request, create_c1_fsm3_clean, create_c1_fsm5_active,
-                                        create_c1_fsm0_relay,
+                                        create_c1_fsm0_relay, create_c1_pullaway_request,
                                         create_c1_pscm_message, create_c1_resume, create_c1_steering_control)
 from opendbc.car.volvo.values import CarControllerParams, VolvoSafetyFlags
 
@@ -107,6 +107,31 @@ class CarController(CarControllerBase):
     self.c1_ec_brake_light = False  # the driver's brake light came on in this stop's standstill
     self.c1_lka_prev = False  # previous dash LKA switch state, for the double-tap edge detector
     self.c1_lka_edge_frame = None
+    # Pull-away from a camera-led no-lead hold (C1_OP_PULLAWAY_FLAG): the panda allows it only with the C1_PULLAWAY flag
+    self.c1_pa_capable = any(cfg.safetyParam & VolvoSafetyFlags.C1_PULLAWAY for cfg in CP.safetyConfigs)
+    self.c1_pa_armed = False  # the flag file is on the device
+    self.c1_pa_stage = 0  # the stage file's speed cap (C1_PA_STAGES), latched into c1_pa_cap when a window opens
+    self.c1_pa_check_frame = None
+    self.c1_pa_state = "idle"  # idle, prep, release, drive, done (one window per stop)
+    self.c1_pa_frame = 0  # the frame the current phase began
+    self.c1_pa_cap = 0
+    self.c1_pa_req = 0  # OP's request in counts of 0.08 m/s^2
+    self.c1_pa_sent_req = 0  # the request of OP's last 0x160 (the panda bounds the traction by it)
+    self.c1_pa_inc_frame = 0  # the frame of the last request increase
+    self.c1_pa_quiet_until = -1  # no 0x160/0x280 from OP until then, so the panda's window closes (C1_PA_QUIET_FRAMES)
+    self.c1_pa_hold_frame = None  # the stock hold's rising edge
+    self.c1_pa_light_frame = None  # the last 0x0F5 with the brake light on (or implausible)
+    self.c1_pa_light_rx = None  # the last 0x0F5
+    self.c1_pa_fsm0_rx = None  # the last 0x30
+    self.c1_pa_cam_clean = False  # the camera's last 0x30: ACC active, byte 3 zero
+    self.c1_pa_req_rx = None  # the last camera 0x160
+    self.c1_pa_cam_bad_frame = None  # the last camera 0x160 with a hydraulic flag or standby marker, or 0x270 with its cancel
+    self.c1_pa_ecm_rx = None  # the last 0x145
+    self.c1_pa_ecm_hold = False  # its standstill-hold flag (byte 0 bit 4: b9 holding, a1 released)
+    self.c1_pa_resume_frame = None  # the driver's last Resume press (logged against the release)
+    self.c1_pa_v_max = 0.
+    self.c1_pa_req_peak = 0
+    self.c1_pa_stopbit_frame = None  # the last frame OP sent a 0x160 with the stopping bit (volvo_c1.h: OP's own stop)
 
   def update(self, CC, CS, now_nanos):
     can_sends = []
@@ -161,6 +186,9 @@ class CarController(CarControllerBase):
       self._c1_c3_tail(CS, can_sends)  # keep the camera's view masked a few seconds after the hold ends (routes 5e/5f)
       self._c1_resync(CC, CS, can_sends)  # re-engage the camera above 33 km/h after a scoped stop (eucd_p3)
 
+    if any(addr == 0x160 and bus == 0 and dat[0] & 0x08 for addr, dat, bus in can_sends):
+      self.c1_pa_stopbit_frame = self.frame
+
     new_actuators = actuators.as_builder()
     new_actuators.steeringAngleDeg = self.apply_angle_last
     if CC.longActive:
@@ -185,6 +213,8 @@ class CarController(CarControllerBase):
     volvo_c1.h lets Resume through only at a held standstill with ACC active and caps the frames per hold."""
     at_hold = (CS.out.cruiseState.enabled and CS.out.standstill and CS.c1_brake_hold and
                not CS.out.gasPressed and not CS.out.brakePressed)
+    if self.c1_pa_state in ("prep", "release", "drive"):
+      at_hold = False  # in the pull-away the driver presses Resume (v40_pullaway_spec.md §3: OP's own burst only after P4)
     if not at_hold:
       # A burst in progress stops when the hold ends. The next burst is allowed only once the rearm time has passed,
       # so a brief hold flicker right after a burst cannot start a second one.
@@ -566,6 +596,9 @@ class CarController(CarControllerBase):
       self.c1_ecm_engaged = False
     request_frames, mode_frames = CS.c1_stock_acc_request_frames, CS.c1_stock_acc_mode_frames
     cam_active = getattr(CS, "c1_cam_acc_active", False)
+    pa_sends = self._c1_pullaway(CC, CS, request_frames, mode_frames)
+    if pa_sends is not None:
+      return pa_sends
     # Capture the camera's last clean ACTIVE templates (not braking) while it is engaged, for the takeover hold replay:
     # the brake module latches the hold for real active frames (routes 00000035, 41/42) but not for ones synthesized from
     # the standby frame (routes 45-47 crept). Replaying captured active frames is leomonde's V60 method.
@@ -904,6 +937,169 @@ class CarController(CarControllerBase):
     else:
       CS.c1_tko_hold = False
     return sends
+
+  def _c1_pa_observe(self, CS, request_frames) -> None:
+    """The pull-away's view of the bus, kept every frame: what volvo_c1.h tracks for its window (VOLVO_C1_PA_*)."""
+    for light, inverse in getattr(CS, "c1_brake_light_frames", []):
+      self.c1_pa_light_rx = self.frame
+      if light or light == inverse:
+        self.c1_pa_light_frame = self.frame
+    fsm0 = getattr(CS, "c1_fsm0_frames", [])
+    if fsm0:
+      self.c1_pa_fsm0_rx = self.frame
+      # byte 3 = Byte_3_b7_2 (bits 7-2) and FCWSomething's top two bits (bits 1-0: the collision warning)
+      self.c1_pa_cam_clean = all(int(f["ACCStatusActive"]) and not int(f["Byte_3_b7_2"]) and not int(f["FCWSomething"]) >> 1
+                                 for f in fsm0)
+    if request_frames:
+      self.c1_pa_req_rx = self.frame
+    if (any(f["ACC_BrakeRequest"] or f["ACC_BrakeRequest_B"] or int(f["Byte_2_b4_0"]) & 0x02 or int(f["Byte_3_b7_3"]) & 0x10
+            for f in request_frames) or any(int(f["Byte_6"]) & 0x01 for f in getattr(CS, "c1_fsm3_frames", []))):
+      self.c1_pa_cam_bad_frame = self.frame
+    ecm3 = getattr(CS, "c1_ecm3_frames", [])
+    if ecm3:
+      self.c1_pa_ecm_rx = self.frame
+      self.c1_pa_ecm_hold = bool(int(ecm3[-1]["Byte_0"]) & 0x10)
+    hold = bool(getattr(CS, "c1_brake_hold", False))
+    if not hold:
+      self.c1_pa_hold_frame = None
+    elif self.c1_pa_hold_frame is None:
+      self.c1_pa_hold_frame = self.frame
+    if any(f.get("ACCResumeBtn") for f in getattr(CS, "c1_button_frames", [])):
+      self.c1_pa_resume_frame = self.frame
+
+  def _c1_pa_fresh(self, rx) -> bool:
+    return rx is not None and self.frame - rx <= CarControllerParams.C1_PA_RX_MAX_AGE_FRAMES
+
+  def _c1_pa_abort(self, CC, CS, request_frames, camera=True) -> str | None:
+    """The first of volvo_c1.h's window aborts that holds now (VOLVO_C1_PA_*), or None. Without camera, not the camera's
+    hydraulic flags/markers/cancel (in the stock hold the camera keeps flag B ~2 s, route 70 at 693.6-695.8)."""
+    CCP = CarControllerParams
+    light = (not self._c1_pa_fresh(self.c1_pa_light_rx) or
+             (self.c1_pa_light_frame is not None and self.frame - self.c1_pa_light_frame <= CCP.C1_PA_BRAKE_LIGHT_FRAMES))
+    return ("disengaged" if not (CC.enabled and CC.longActive) else
+            "gas" if CS.out.gasPressed else
+            "brake" if CS.out.brakePressed else
+            "brake light" if light else
+            "the camera left ACC" if not (self._c1_pa_fresh(self.c1_pa_fsm0_rx) and self.c1_pa_cam_clean) else
+            "the camera brakes or cancels" if camera and self.c1_pa_cam_bad_frame == self.frame else
+            "no camera 0x160" if not self._c1_pa_fresh(self.c1_pa_req_rx) else
+            "the ECM dropped ACC" if not (self._c1_pa_fresh(self.c1_pa_ecm_rx) and self.c1_ecm_engaged) else
+            "toggle off" if not self.c1_pa_armed else None)
+
+  def _c1_pa_go(self, state: str, CS, why: str = "") -> None:
+    since = (self.frame - self.c1_pa_frame) * DT_CTRL
+    resume = "" if self.c1_pa_resume_frame is None else f", Resume {(self.frame - self.c1_pa_resume_frame) * DT_CTRL:.2f} s ago"
+    carlog.warning(f"volvo_c1_pullaway {self.c1_pa_state}->{state}{f' ({why})' if why else ''} after {since:.2f} s at "
+                   f"{CS.out.vEgo * 3.6:.1f} km/h, stage {self.c1_pa_cap} km/h, request {self.c1_pa_req:+d}{resume}")
+    if state == "done":
+      carlog.warning(f"volvo_c1_pullaway end ({why}): v max {self.c1_pa_v_max * 3.6:.1f} km/h, peak request {self.c1_pa_req_peak:+d}")
+      self.c1_pa_quiet_until = self.frame + CarControllerParams.C1_PA_QUIET_FRAMES
+      self.c1_long_was_active = False  # OP long picks up from the camera's request afterwards
+    self.c1_pa_state, self.c1_pa_frame = state, self.frame
+
+  def _c1_pullaway(self, CC, CS, request_frames, mode_frames) -> list | None:
+    """Pull-away (C1_OP_PULLAWAY_FLAG, v40_pullaway_spec.md §3): in a camera-led stock hold with no lead (the camera's 0x160
+    stopping bit set) OP sends the camera's 0x160 with that bit cleared and +5 counts (prep); the driver's Resume takes the
+    ECM out of its hold (release); once the BCM drops BrakeHold OP ramps the request towards the planner's and sends 0x280
+    drive mode (drive), within the stage's speed cap. It mirrors every abort of volvo_c1.h's window, each limit a little
+    inside the panda's. The frames to send while the window (or the quiet after it) lasts, None otherwise."""
+    CCP = CarControllerParams
+    if not self.c1_pa_capable:
+      return None
+    if self.c1_pa_check_frame is None or self.frame - self.c1_pa_check_frame >= CCP.C1_BRAKE_TEST_FLAG_CHECK_FRAMES:
+      self.c1_pa_armed, self.c1_pa_stage = self._c1_pullaway_flag()
+      self.c1_pa_check_frame = self.frame
+    self._c1_pa_observe(CS, request_frames)
+    v_kph = CS.out.vEgo * 3.6
+    state = self.c1_pa_state
+    if state == "done" and v_kph >= CCP.C1_PA_REARM_KPH:
+      self.c1_pa_state = state = "idle"
+    if state in ("idle", "done"):
+      if self.frame < self.c1_pa_quiet_until:
+        return []
+      stopping = bool(request_frames) and all(int(f["Byte_0"]) & 0x08 for f in request_frames)
+      calm = self.c1_pa_cam_bad_frame is None or self.frame - self.c1_pa_cam_bad_frame > 2 * CCP.C1_PA_RX_MAX_AGE_FRAMES
+      held = self.c1_pa_hold_frame is not None and self.frame - self.c1_pa_hold_frame >= CCP.C1_PA_HOLD_MIN_FRAMES
+      # only a camera-led stock hold: never OP's own stop, hold or exit, the takeover or a collision warning
+      own = (self.c1_fs_stage or self.c1_c2 or self.c1_ecm_exit_frame is not None or self.c1_handoff or self.c1_cmd_stop or
+             self.c1_tko_armed or getattr(CS, "c1_c2_hold", False) or getattr(CS, "c1_tko_hold", False) or
+             self.c1_cam_alert_frame is not None)
+      if (state != "idle" or not self.c1_pa_armed or own or not stopping or not CS.out.standstill or self.c1_pa_hold_frame is None or
+          not self.c1_pa_ecm_hold or self._c1_pa_abort(CC, CS, request_frames, camera=False) is not None):
+        return None
+      gap = self.c1_pa_stopbit_frame is None or self.frame - self.c1_pa_stopbit_frame >= CCP.C1_PA_STOPBIT_GAP_FRAMES
+      if not (calm and held and gap):
+        return []  # a hold the window may open in: the camera's own frames reach the car (C1_PA_STOPBIT_GAP_FRAMES)
+      if self._c1_pa_abort(CC, CS, request_frames) is not None:
+        return []
+      self.c1_pa_cap, self.c1_pa_req, self.c1_pa_v_max, self.c1_pa_req_peak = self.c1_pa_stage, CCP.C1_PA_PREP_REQ, 0., CCP.C1_PA_PREP_REQ
+      self.c1_pa_resume_frame = None
+      self._c1_pa_go("prep", CS, f"hold latched {(self.frame - self.c1_pa_hold_frame) * DT_CTRL:.1f} s")
+    self.c1_pa_v_max = max(self.c1_pa_v_max, CS.out.vEgo)
+    since = self.frame - self.c1_pa_frame
+    why = self._c1_pa_abort(CC, CS, request_frames)
+    if why is None and self.c1_pa_state == "prep":
+      if not CS.out.standstill:
+        why = "moving before the release"
+      elif request_frames and not any(int(f["Byte_0"]) & 0x08 for f in request_frames):
+        why = "the camera cleared its stopping bit (it drives itself)"
+      elif since > CCP.C1_PA_PREP_MAX_FRAMES:
+        why = "no Resume"
+      elif not self.c1_pa_ecm_hold:
+        self._c1_pa_go("release", CS, "the ECM left its hold")
+    if why is None and self.c1_pa_state == "release":
+      if not getattr(CS, "c1_brake_hold", False):
+        self._c1_pa_go("drive", CS, "the BCM let go")
+        self.c1_pa_inc_frame = self.frame
+      elif self.frame - self.c1_pa_frame > CCP.C1_PA_RELEASE_MAX_FRAMES:
+        why = "no release: the BCM kept its hold"
+    if why is None and self.c1_pa_state == "drive":
+      since = self.frame - self.c1_pa_frame
+      step = self.frame - self.c1_pa_inc_frame >= CCP.C1_PA_REQ_STEP_FRAMES
+      if self.c1_pa_cap == 0:
+        # P1: no drive mode; the request eases to 0 and the window ends while the car only creeps
+        if step and self.c1_pa_req > 0:
+          self.c1_pa_req, self.c1_pa_inc_frame = self.c1_pa_req - 1, self.frame
+        if since >= CCP.C1_PA_P1_FRAMES or v_kph >= CCP.C1_PA_P1_MAX_KPH:
+          why = "P1 done"
+      else:
+        end_kph = self.c1_pa_cap - CCP.C1_PA_TAPER_KPH
+        req_max = float(np.interp(v_kph, [0.5 * end_kph, end_kph], [CCP.C1_PA_REQ_MAX, 0.]))
+        target = int(min(max(CC.actuators.accel / 0.08 + 1e-6, 0.), req_max))
+        if target > self.c1_pa_req and step:
+          self.c1_pa_req, self.c1_pa_inc_frame = self.c1_pa_req + 1, self.frame
+        elif target < self.c1_pa_req:
+          self.c1_pa_req = target
+        if v_kph >= min(self.c1_pa_cap, CCP.C1_PA_MAX_KPH) or (v_kph >= end_kph and self.c1_pa_req == 0):
+          why = "stage cap"
+        elif since > CCP.C1_PA_DRIVE_MAX_FRAMES:
+          why = "time"
+    if why is not None:
+      self._c1_pa_go("done", CS, why)
+      return []
+    self.c1_pa_req_peak = max(self.c1_pa_req_peak, self.c1_pa_req)
+    sends = [create_c1_pullaway_request(self.packer, f, self.c1_pa_req) for f in request_frames]
+    if request_frames:
+      self.c1_pa_sent_req = self.c1_pa_req
+    drive = self.c1_pa_state == "drive" and self.c1_pa_cap > 0
+    accel = min(self.c1_pa_req, self.c1_pa_sent_req) * 0.08
+    sends += [create_c1_acc_mode(self.packer, f, accel, LongMode.DRIVE) if drive else create_c1_acc_mode(self.packer, f)
+              for f in mode_frames]
+    return sends
+
+  @staticmethod
+  def _c1_pullaway_flag():
+    """(armed, the stage's speed cap) from the flag files: an unknown stage is P1 (0, release only)."""
+    CCP = CarControllerParams
+    if not os.path.exists(CCP.C1_OP_PULLAWAY_FLAG):
+      return False, 0
+    try:
+      with open(CCP.C1_OP_PULLAWAY_STAGE_FLAG) as f:
+        text = f.read().strip()
+    except OSError:
+      text = ""
+    stage = int(text) if text.isdigit() else 0
+    return True, stage if stage in CCP.C1_PA_STAGES else 0
 
   def _c1_resync(self, CC, CS, can_sends):
     """eucd_p3: after a scoped stop drives off, re-engage the camera's ACC above C1_RESYNC_SPEED with a Set burst, so OP

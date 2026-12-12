@@ -115,6 +115,14 @@ def create_c1_fullstop_request(packer, stock_fsm2: dict, accel: float, flag_a: b
   return packer.make_can_msg("FSM2", 0, values)
 
 
+def create_c1_pullaway_request(packer, stock_fsm2: dict, counts: int):
+  """Pull-away (v40_pullaway_spec.md): the camera's 0x160 with its stopping bit (byte 0 bit 3) cleared and the request set to
+  counts of 0.08 m/s^2. Every other bit is the camera's, so its hydraulic flags and standby markers must already be clear
+  (volvo_c1.h volvo_c1_pa_request_ok refuses them; the controller ends the window instead)."""
+  values = {**stock_fsm2, "Byte_0": int(stock_fsm2["Byte_0"]) & ~0x08, "ACC_AccelRequest": counts * 0.08}
+  return packer.make_can_msg("FSM2", 0, values)
+
+
 def create_c1_ecm_exit_request(packer, stock_fsm2: dict):
   """ECM-led exit (route 00000060): the camera's own 0x160 (its request, no hydraulic flags in standby) with only its two
   standby markers cleared (byte 2 bit 1, byte 3 bit 7), so the ECM keeps seeing an active camera until it drops ACC itself."""

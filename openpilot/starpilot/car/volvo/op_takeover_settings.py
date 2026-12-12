@@ -40,13 +40,21 @@ def capability(owner):
   return (str(cp.carFingerprint), str(cp.brand), selection.raw) if selection.readable and selection.valid else None
 
 
+def pullaway_enabled() -> bool:
+  # the pull-away test (op_pullaway_settings) excludes the takeover: the panda refuses both together
+  from openpilot.starpilot.car.volvo import op_pullaway_settings  # it imports this module
+  return op_pullaway_settings.enabled()
+
+
 def row(owner, parked: bool, cap) -> FeatureRow:
   on = enabled()
-  # Off is always allowed; On only while parked
-  allowed = on or (parked and owner.authority('parked_preferences'))
+  pullaway = pullaway_enabled()
+  # Off is always allowed; On only while parked and without the pull-away test
+  allowed = on or (parked and owner.authority('parked_preferences') and not pullaway)
   return FeatureRow(KEY, LABEL, 'On' if on else 'Off', b'1' if on else b'0', ('Off', 'On'), available=allowed,
                     default_value='Off', capability=cap,
-                    reason=DESCRIPTION if allowed else 'Can be turned on only while parked')
+                    reason=DESCRIPTION if allowed else 'Turn off the pull-away test first' if pullaway else
+                    'Can be turned on only while parked')
 
 
 def apply(owner, request, path: str = FLAG) -> bool:
@@ -57,7 +65,7 @@ def apply(owner, request, path: str = FLAG) -> bool:
       request.vehicle_fingerprint != owner.vehicle_fingerprint() or
       request.expected not in (None, b'0', b'1') or (request.expected is not None and request.expected != (b'1' if enabled(path) else b'0'))):
     return False
-  if turning_on and not owner.authority('parked_preferences'):
+  if turning_on and (not owner.authority('parked_preferences') or pullaway_enabled()):
     return False
   try:
     if turning_on:

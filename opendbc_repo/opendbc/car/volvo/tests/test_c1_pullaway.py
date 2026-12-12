@@ -1,0 +1,457 @@
+"""Pull-away (v40_pullaway_spec.md §3/§4) closed loop: the real CarInterface (CarState and CarController) and volvo_c1.h at safety
+param 178 on the same simulated bus. The camera, ECM and BCM follow route 70's no-lead hold and route 6d's release (H1: the
+BCM drops its hold 30 ms after the ECM leaves its own, only if the 0x160 the car gets has the stopping bit clear), the car
+creeps at idle and accelerates on the traction of the 0x280 it gets. Every 0x160/0x280/0x10 OP sends must pass the panda."""
+import pytest
+
+from opendbc.can import CANPacker
+from opendbc.car import Bus, structs
+from opendbc.car.can_definitions import CanData
+from opendbc.car.volvo.interface import CarInterface
+from opendbc.car.volvo.values import CAR, CarControllerParams as CCP, VolvoSafetyFlags
+from opendbc.car.volvo.volvocan import C1_FSM2_MASK
+from opendbc.safety.tests.libsafety import libsafety_py
+from opendbc.safety.tests.test_volvo_c1 import packet
+
+lib = libsafety_py.libsafety
+packer = CANPacker("volvo_v40_2017_pt")
+FSM2, FSM4, FSM0, FSM3, ECM3, BRAKE_MSGS, BUTTONS, WHEELSPEED = 0x160, 0x280, 0x30, 0x270, 0x145, 0x1B0, 0x10, 0xF5
+
+# route 70 at 470.6 s, the no-lead stock hold (spec §1.1)
+CAM_REQUEST = bytes.fromhex("9800dd5404d001bf")  # stopping bit (byte 0 bit 3) set, request -1
+CAM_MODE = bytes.fromhex("40000000001cdc00")  # brake mode, traction 0, SpeedTarget 28
+CAM_ACTIVE = bytes.fromhex("b1906f000000638e")
+CAM_STANDBY = bytes.fromhex("b1906f102000638a")
+FSM3_CLEAN = bytes.fromhex("0000ffff87000000")
+ECM_HOLD = bytes.fromhex("b91068fc8dee11ff")  # b9: the ECM's standstill hold, byte 7 ff: ACC engaged
+HOLD, NO_HOLD = bytes.fromhex("fc00e0000000c000"), bytes.fromhex("fc00a0000000c000")
+CEM_BUTTONS = [bytes.fromhex("f9b1906f00008000"), bytes.fromhex("f8b1906f00008000")]
+CREEP = 0.3  # m/s^2 idle creep in D, up to CREEP_KPH
+CREEP_KPH = 6.
+
+
+def bits(dat: bytes, i: int, set_: int = 0, clear: int = 0) -> bytes:
+  out = bytearray(dat)
+  out[i] = (out[i] | set_) & ~clear & 0xFF
+  return bytes(out)
+
+
+def light(on: bool, inverse: bool | None = None) -> bytes:
+  inverse = (not on) if inverse is None else inverse
+  return bytes([0, 0, 0, (0x80 if on else 0) | (0x40 if inverse else 0), 0, 0, 0, 0])
+
+
+def counts(dat: bytes) -> int:
+  return (dat[7] & 0x7F) - 64
+
+
+class Bench:
+  def __init__(self, tmp_path, monkeypatch, stage: str | None = "0", flag=True, param=178):
+    flag_path = tmp_path / "volvo_c1_pullaway"
+    if flag:
+      flag_path.touch()
+    if stage is not None:
+      (tmp_path / "volvo_c1_pullaway_kph").write_text(stage)
+    monkeypatch.setattr(CCP, "C1_OP_PULLAWAY_FLAG", str(flag_path))
+    monkeypatch.setattr(CCP, "C1_OP_PULLAWAY_STAGE_FLAG", str(tmp_path / "volvo_c1_pullaway_kph"))
+    for name in ("C1_OP_TAKEOVER_FLAG", "C1_OP_BRAKE_FLAG", "C1_OP_STOP_BRAKE_FLAG", "C1_OP_DEEPEN_FLAG", "C1_OP_FULLSTOP_FLAG",
+                 "C1_OP_C3_FLAG", "C1_OP_FULLSTOP_HOLD_FLAG", "C1_OP_CMD_STOP_FLAG", "C1_OP_NO_CLAMP_FLAG",
+                 "C1_OP_EARLY_CANCEL_FLAG", "C1_BRAKE_TEST_FLAG"):
+      monkeypatch.setattr(CCP, name, str(tmp_path / name))  # none of the other tests' flag files
+    cp = CarInterface.get_non_essential_params(CAR.VOLVO_V40)
+    cp = CarInterface._get_params(cp, CAR.VOLVO_V40, {0: {}, 1: {}, 2: {}}, [], True, False, False)
+    if param & VolvoSafetyFlags.C1_PULLAWAY:
+      cp.safetyConfigs[0].safetyParam |= VolvoSafetyFlags.C1_PULLAWAY.value
+    self.ci = CarInterface(cp)
+    assert lib.set_safety_hooks(36, param) == 0
+    lib.init_tests()
+    self.n = 0
+    lib.set_timer(1_000_000)
+    lib.set_controls_allowed(True)
+    # the world
+    self.v = 0.  # m/s
+    self.hold = True
+    self.ecm = ECM_HOLD
+    self.ecm_release_at = None
+    self.bcm_release_at = None
+    self.bcm_releases = True  # H1
+    self.cam_request = CAM_REQUEST
+    self.cam_mode = CAM_MODE
+    self.fsm0 = CAM_ACTIVE
+    self.fsm3 = FSM3_CLEAN
+    self.light = light(False)  # None: the frames stop
+    self.gas = 0.
+    self.brake = False
+    self.ecm_frames = True
+    self.resume_at = None
+    self.enabled = True
+    self.accel = 1.0  # the planner's
+    self.car_160 = CAM_REQUEST  # what the car's ECM/BCM last got
+    self.car_280 = CAM_MODE
+    # what happened
+    self.refused = []
+    self.op_160 = []  # (n, dat) OP's accepted 0x160s
+    self.op_280 = []
+    self.resume_sent = []
+    self.window = []  # (n, the panda holds the camera's 0x160 back)
+    self.speeds = []
+    self.states = []  # (n, OP's pull-away state)
+    self.ended_at = None  # the frame OP's window ended
+
+  @property
+  def t(self) -> float:
+    return self.n * 0.01
+
+  @property
+  def state(self) -> str:
+    return self.ci.CC.c1_pa_state
+
+  def press_resume(self):
+    self.resume_at = self.n
+
+  def _frames(self) -> list:
+    n = self.n
+    f = [(FSM0, self.fsm0, 2), (0x55, packer.make_can_msg("PedalandBrake", 0, {
+      "AccPedal": self.gas, "BrakePedalActive": int(self.brake), "BrakePedalActive2": int(self.brake)})[1], 0)]
+    if n % 2 == 0:
+      req = self.cam_request
+      if (n // 2) % 5 == 4:
+        req = bytes(a & b for a, b in zip(req, C1_FSM2_MASK, strict=True))  # every 5th, the masked copy
+      f += [(FSM2, req, 2), (BRAKE_MSGS, HOLD if self.hold else NO_HOLD, 0),
+            (0x150, packer.make_can_msg("VehicleSpeed1", 0, {"VehicleSpeed": self.v * 3.6})[1], 0)]
+      if self.ecm_frames:
+        f.append((ECM3, self.ecm, 0))
+      if self.light is not None:
+        f.append((WHEELSPEED, self.light, 0))
+    if n % 5 in (0, 2):
+      f.append((FSM4, self.cam_mode, 2))
+    if n % 3 == 0:
+      f.append((FSM3, self.fsm3, 2))
+    if n % 8 == 0:
+      btn = CEM_BUTTONS[(n // 8) % 2]
+      if self.resume_at is not None and 0 <= n - self.resume_at < 16:
+        btn = btn[:7] + b"\x20"  # the driver's press
+      f.append((BUTTONS, btn, 0))
+    return f
+
+  def step(self):
+    self.n += 1
+    nanos = 1_000_000_000 + self.n * 10_000_000
+    lib.set_timer((1_000_000 + self.n * 10_000) & 0xFFFFFFFF)
+    frames = self._frames()
+    for addr, dat, bus in frames:
+      lib.safety_rx_hook(packet((addr, dat, bus)))
+    self.ci.update([(nanos, [CanData(a, d, b) for a, d, b in frames])])
+    if not lib.get_controls_allowed():
+      self.enabled = False  # openpilot follows the panda's controls (gas, the camera leaving ACC)
+    cc = structs.CarControl.new_message(enabled=self.enabled, longActive=self.enabled and not self.gas)
+    cc.actuators.accel = self.accel
+    cc.hudControl.planAccel = self.accel
+    _, sends = self.ci.apply(cc.as_reader(), nanos)
+    sent_160 = sent_280 = None
+    for addr, dat, bus in sends:
+      if addr not in (FSM2, FSM4, BUTTONS):
+        continue
+      ok = bool(lib.safety_tx_hook(packet((addr, dat, bus))))
+      if not ok:
+        self.refused.append((self.n, self.state, hex(addr), bus, dat.hex()))
+        continue
+      if addr == FSM2:
+        sent_160 = dat
+        self.op_160.append((self.n, dat))
+      elif addr == FSM4:
+        sent_280 = dat
+        self.op_280.append((self.n, dat))
+      elif dat[7] == 0x20:
+        self.resume_sent.append((self.n, bus))
+    cam_160 = [d for a, d, b in frames if a == FSM2]
+    cam_280 = [d for a, d, b in frames if a == FSM4]
+    blocked = lib.safety_fwd_hook(2, FSM2) == -1
+    self.window.append((self.n, blocked))
+    if self.state == "done" and (not self.states or self.states[-1][1] != "done"):
+      self.ended_at = self.n
+    self.states.append((self.n, self.state))
+    if sent_160 is not None:
+      self.car_160 = sent_160
+    elif cam_160 and not blocked:
+      self.car_160 = cam_160[-1]
+    if sent_280 is not None:
+      self.car_280 = sent_280
+    elif cam_280 and lib.safety_fwd_hook(2, FSM4) != -1:
+      self.car_280 = cam_280[-1]
+    self._physics()
+
+  def _physics(self):
+    # ECM: out of its hold 70 ms after a Resume press while ACC is engaged (route 70: +0.07 s)
+    if self.resume_at is not None and self.ecm_release_at is None and self.ecm[0] == 0xB9 and self.ecm[7] & 3 == 3:
+      self.ecm_release_at = self.resume_at + 7
+    if self.ecm_release_at is not None and self.n >= self.ecm_release_at and self.ecm[0] == 0xB9:
+      self.ecm = bytes([0xA1]) + self.ecm[1:]
+    # BCM (H1): lets go 30 ms after the ECM, only if the car's 0x160 has the stopping bit clear (route 6d +0.04 s)
+    if self.hold and self.ecm[0] == 0xA1 and self.bcm_releases and not self.car_160[0] & 0x08 and self.bcm_release_at is None:
+      self.bcm_release_at = self.n + 3
+    if self.bcm_release_at is not None and self.n >= self.bcm_release_at:
+      self.hold = False
+    a = 0.
+    if not self.hold:
+      a = CREEP if self.v * 3.6 < CREEP_KPH else 0.
+      if self.car_280[6] & 3 == 2:
+        a += self.car_280[7] / CCP.C1_TRACTION_GAIN
+      a -= 0.05
+      if self.brake:
+        a -= 3.
+    self.v = max(0., self.v + a * 0.01)
+    self.speeds.append(self.v)
+
+  def run(self, seconds: float, until=None):
+    for _ in range(int(round(seconds * 100))):
+      self.step()
+      if until is not None and until():
+        return True
+    return False
+
+  def arm(self):
+    assert self.run(2.0, until=lambda: self.state == "prep"), "no window"
+
+  def released(self):
+    self.arm()
+    self.run(0.5)
+    self.press_resume()
+    assert self.run(0.5, until=lambda: self.state == "drive"), self.state
+
+  def window_open(self) -> bool:
+    return self.window[-1][1]
+
+  def camera_back(self) -> bool:
+    """The camera's own 0x160 reached the car within OP's quiet after the window (the panda's 50 ms gap or its abort)."""
+    assert self.ended_at is not None
+    return any(not blocked for n, blocked in self.window if self.ended_at <= n <= self.ended_at + CCP.C1_PA_QUIET_FRAMES)
+
+  def window_speeds(self) -> list:
+    return [v for (n, st), v in zip(self.states, self.speeds, strict=True) if st in ("prep", "release", "drive")]
+
+  def pa_frames(self, since=0):
+    """OP's pull-away 0x160s: the stopping bit cleared, a request of 0 or more (OP long's copies keep the camera's -1)."""
+    return [(n, d) for n, d in self.op_160 if n >= since and not d[0] & 0x08 and counts(d) >= 0]
+
+
+@pytest.fixture
+def bench(tmp_path, monkeypatch):
+  def make(**kw):
+    return Bench(tmp_path, monkeypatch, **kw)
+  return make
+
+
+def assert_clean(b: Bench):
+  assert not b.refused, b.refused[:5]
+
+
+def test_arms_after_the_hold_has_latched(bench):
+  b = bench()
+  b.run(1.15)
+  assert b.state == "idle" and not b.pa_frames()  # the panda's 1.0 s, OP waits 1.2 s
+  b.arm()
+  b.run(0.2)
+  assert b.window_open()
+  frames = b.pa_frames()
+  assert frames and all(counts(d) == CCP.C1_PA_PREP_REQ for _, d in frames)
+  assert any(not d[7] & 0x80 for _, d in frames) and any(d[7] & 0x80 for _, d in frames)  # both frame types
+  assert all(d == CAM_MODE for _, d in b.op_280)  # the camera's 0x280 unchanged
+  assert_clean(b)
+
+
+def test_p1_releases_without_drive_mode(bench):
+  b = bench(stage="0")
+  b.released()
+  rel = b.n
+  b.run(2.5)
+  assert not b.hold and b.state == "done"
+  assert all(d[6] & 3 != 2 for _, d in b.op_280)  # never drive mode in P1
+  reqs = [counts(d) for n, d in b.pa_frames(rel)]
+  assert reqs[0] == CCP.C1_PA_PREP_REQ and min(reqs) == 0 and reqs == sorted(reqs, reverse=True)
+  assert max(b.window_speeds()) * 3.6 < CCP.C1_PA_P1_MAX_KPH
+  assert b.camera_back()  # the camera's frames reach the car again
+  assert_clean(b)
+
+
+def test_p1_driver_brakes_on_the_creep(bench):
+  b = bench(stage="0")
+  b.released()
+  b.run(0.5)
+  b.brake, b.light = True, light(True)
+  b.run(0.05)
+  assert b.state == "done" and b.camera_back()
+  assert_clean(b)
+
+
+def test_no_resume_gives_up_before_the_panda(bench):
+  b = bench()
+  b.arm()
+  assert b.run(19.5, until=lambda: b.state == "done")
+  assert 18.9 < b.n * 0.01 - 1.2 < 19.2
+  assert b.hold and b.v == 0.  # no release without the Resume (H1's other half)
+  b.run(0.2)
+  assert b.camera_back()
+  assert_clean(b)
+
+
+@pytest.mark.parametrize("stage,cap", [("5", 5), ("15", 15), ("32", 32)])
+def test_p2_p4_ramp_within_the_stage(bench, stage, cap):
+  b = bench(stage=stage)
+  b.released()
+  rel = b.n
+  b.run(13.)
+  assert b.state in ("done", "idle")
+  v_max = max(b.window_speeds()) * 3.6
+  assert v_max <= min(cap, 32), v_max
+  assert v_max > 0.5 * (cap - CCP.C1_PA_TAPER_KPH)  # it did drive
+  reqs = [(n, counts(d)) for n, d in b.pa_frames(rel)]
+  assert max(r for _, r in reqs) <= CCP.C1_PA_REQ_MAX
+  ups = [n for (n, r), (_, r0) in zip(reqs[1:], reqs, strict=False) if r > r0]
+  assert all(b2 - b1 >= 4 for b1, b2 in zip(ups, ups[1:], strict=False))  # >= 40 ms apart (OP's own: 50 ms)
+  drive = [d for n, d in b.op_280 if d[6] & 3 == 2]
+  assert drive and all(d[7] <= CCP.C1_PA_REQ_MAX * 8 + 8 for d in drive)
+  assert_clean(b)
+
+
+def test_p4_hands_back_below_the_panda_ceiling(bench):
+  b = bench(stage="32")
+  b.released()
+  assert b.run(12., until=lambda: b.state == "done")
+  assert b.v * 3.6 < 32
+  b.run(0.1)
+  assert b.camera_back()
+  b.run(1.)  # OP long carries on: its frames pass the panda's normal rules again
+  assert b.op_160[-1][0] >= b.n - 2
+  assert_clean(b)
+
+
+ABORTS = {
+  "brake light": lambda b: setattr(b, "light", light(True)),
+  "implausible brake light": lambda b: setattr(b, "light", light(False, False)),
+  "brake light frames stop": lambda b: setattr(b, "light", None),
+  "gas": lambda b: setattr(b, "gas", 20.),
+  "collision warning": lambda b: setattr(b, "fsm0", bits(CAM_ACTIVE, 3, set_=0x01)),
+  "camera standby": lambda b: setattr(b, "fsm0", CAM_STANDBY),
+  "camera cancel reason": lambda b: setattr(b, "fsm0", bits(CAM_ACTIVE, 3, set_=0x10)),
+  "camera 0x270 cancel": lambda b: setattr(b, "fsm3", bits(FSM3_CLEAN, 6, set_=0x01)),
+  "camera flag A": lambda b: setattr(b, "cam_request", bits(CAM_REQUEST, 2, set_=0x20)),
+  "camera flag B": lambda b: setattr(b, "cam_request", bits(CAM_REQUEST, 5, set_=0x20)),
+  "camera standby marker": lambda b: setattr(b, "cam_request", bits(CAM_REQUEST, 3, set_=0x80)),
+  "ECM drops ACC": lambda b: setattr(b, "ecm", bytes([b.ecm[0]]) + b.ecm[1:7] + b"\xfe"),
+  "ECM frames stop": lambda b: setattr(b, "ecm_frames", False),
+  "disengaged": lambda b: setattr(b, "enabled", False),
+}
+
+
+@pytest.mark.parametrize("phase", ["prep", "drive"])
+@pytest.mark.parametrize("name", list(ABORTS))
+def test_every_abort_ends_the_window_on_both_sides(bench, phase, name):
+  b = bench(stage="15")
+  if phase == "prep":
+    b.arm()
+    b.run(0.3)
+  else:
+    b.released()
+    b.run(0.5)
+  start = b.n
+  ABORTS[name](b)
+  assert b.run(0.15, until=lambda: b.state == "done"), name
+  assert b.n - start <= 8  # within the panda's 100 ms freshness
+  if name == "gas":
+    b.enabled = False  # a gas override: OP long's plain copies would be refused meanwhile (as before the pull-away)
+  b.run(0.1)
+  assert b.camera_back()
+  assert not b.pa_frames(b.ended_at + 1)
+  assert_clean(b)
+
+
+def test_no_release_gives_up_before_the_panda(bench):
+  b = bench(stage="15")
+  b.bcm_releases = False  # H1 wrong
+  b.arm()
+  b.run(0.3)
+  b.press_resume()
+  assert b.run(0.2, until=lambda: b.state == "release")
+  r = b.n
+  assert b.run(1.2, until=lambda: b.state == "done")
+  assert 0.85 <= (b.n - r) * 0.01 <= 0.95
+  assert b.hold
+  assert_clean(b)
+
+
+def test_moving_before_the_release_ends_it(bench):
+  b = bench()
+  b.arm()
+  b.hold, b.v = False, 0.2  # the car rolls while it should be held
+  b.run(0.03)
+  assert b.state == "done"
+  assert_clean(b)
+
+
+@pytest.mark.parametrize("case", ["off", "flag after the start", "lead hold", "short hold"])
+def test_no_window(bench, case, tmp_path):
+  b = bench(flag=case == "lead hold" or case == "short hold", param=178 if case != "flag after the start" else 50)
+  if case == "flag after the start":
+    (tmp_path / "volvo_c1_pullaway").touch()  # the panda's param was set at the start, without the pull-away
+  if case == "lead hold":
+    b.cam_request = bits(CAM_REQUEST, 0, clear=0x08)  # the camera cleared its stopping bit itself: it drives
+  if case == "short hold":
+    b.run(1.0)
+    b.hold = False
+    b.run(0.02)
+    b.hold = True
+    b.run(1.0)
+  else:
+    b.run(3.)
+  assert b.state == "idle" and not b.pa_frames()
+  assert_clean(b)
+
+
+def test_arms_once_the_cameras_flag_b_clears(bench):
+  # route 70 at 693.6-695.8: in the stock hold the camera keeps hydraulic flag B ~2 s. The panda opens the window only once
+  # it is clear; OP stays quiet meanwhile so its 1.7 s gap after its last stopping-bit copy has already run
+  b = bench()
+  b.cam_request = bits(CAM_REQUEST, 5, set_=0x20)
+  b.run(2.5)
+  assert b.state == "idle" and not b.pa_frames()
+  assert not any(n > 50 for n, _ in b.op_160)  # quiet in the hold
+  b.cam_request = CAM_REQUEST
+  assert b.run(0.3, until=lambda: b.state == "prep")
+  b.run(0.2)
+  assert b.pa_frames()
+  assert_clean(b)
+
+
+def test_unknown_stage_is_p1(bench):
+  b = bench(stage="40")
+  b.released()
+  b.run(2.)
+  assert all(d[6] & 3 != 2 for _, d in b.op_280)
+
+
+def test_ops_own_resume_is_held_back_in_the_window(bench):
+  b = bench()
+  b.arm()
+  for _ in range(60):
+    cc = structs.CarControl.new_message(enabled=True)
+    cc.cruiseControl.resume = True
+    sends = []
+    b.ci.CC._c1_resume_buttons(cc.as_reader(), b.ci.CS, sends)
+    assert not sends
+    b.step()
+
+
+def test_one_window_per_stop(bench):
+  b = bench(stage="0")
+  b.released()
+  b.run(2.5)
+  assert b.state == "done"
+  b.v, b.hold, b.ecm, b.ecm_release_at, b.bcm_release_at, b.resume_at = 0., True, ECM_HOLD, None, None, None
+  b.run(3.)
+  assert b.state == "done"  # held again, but no move since
+  b.v, b.hold = 7 / 3.6, False
+  b.run(0.2)
+  b.v, b.hold = 0., True
+  b.arm()  # after 6 km/h a new hold may open the next one
+  assert_clean(b)

@@ -11,6 +11,7 @@ from openpilot.starpilot.car.volvo import (
   op_fullstop_hold_settings,
   op_fullstop_settings,
   op_stop_braking_settings,
+  op_pullaway_settings,
   op_takeover_settings,
   resume_assist_settings,
 )
@@ -23,6 +24,7 @@ MODULES = (
   op_deepen_settings,
   op_fullstop_settings,
   op_takeover_settings,
+  op_pullaway_settings,
   op_fullstop_hold_settings,
   op_cmd_stop_settings,
   op_early_cancel_settings,
@@ -56,6 +58,10 @@ QUESTIONS = {
     "Turn on Volvo V40 ACC takeover (test)? OP holds the camera in standby and owns ACC for the WHOLE drive, so " +
     "Automatic Emergency Braking is OFF the entire drive. Test only in a quiet spot, foot ready. Takes effect next drive.",
     "Turn off Volvo V40 ACC takeover? Stock ACC and Automatic Emergency Braking run normally again."),
+  op_pullaway_settings.KEY: (
+    "Turn on the Volvo V40 pull-away test? In a stock ACC hold with no car ahead your Resume press releases the brake " +
+    "hold; it starts at stage P1 (release only, brake as soon as the car creeps). Takes effect next drive. Quiet spot only.",
+    "Turn off the pull-away test? Resume in a hold with no car ahead does nothing again, as in stock."),
   op_fullstop_hold_settings.KEY: (
     "Turn on Volvo V40 'OP full stop HOLD' (test)? At a bare stop OP holds the car hands-free while keeping the " +
     "camera (AEB) active the whole approach - only the standstill is bridged, City Safety stays on. Press the gas to go.",

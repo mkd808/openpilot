@@ -143,6 +143,7 @@ BO_ 245 wheelspeed0: 8 BCM
  SG_ WhlSpdLF : 39|16@0+ (1,0) [0|65535] "" XXX
  SG_ WhlSpdRF : 55|16@0+ (1,0) [0|65535] "" XXX
  SG_ BrakeLight : 31|1@0+ (1,0) [0|1] "" XXX
+ SG_ BrakeLightInv : 30|1@0+ (1,0) [0|1] "" XXX
 
 BO_ 272 SpeedSignal0: 8 XXX
  SG_ VehicleSpeedSignal : 55|16@0+ (0.01,0) [0|65535] "" XXX

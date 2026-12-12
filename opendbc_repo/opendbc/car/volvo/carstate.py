@@ -40,6 +40,7 @@ class CarState(CarStateBase):
     self.c1_acc_brake_age = C1_ACC_BRAKE_GRACE_FRAMES + 1  # frames since ACC last owned the brake
     self.c1_brake_pressure = 0  # 0x1B0 BrakePress0
     self.c1_brake_light = False  # 0x0F5 byte 3 bit 7: the brake light (bit 6 is its inverse), on from a light touch BrakePedalActive misses
+    self.c1_brake_light_frames = []  # every 0x0F5 since the last update as (light, inverse): the pull-away's brake light (volvo_c1.h)
     # The FSM's road-sign speed limit (RSI), the Speed Limit Controller's "Dashboard" source
     self.dashboard_limit = LimitTracker()
     self.c1_set_button_type = ButtonType.setCruise
@@ -96,6 +97,7 @@ class CarState(CarStateBase):
     self.c1_brake_hold = bool(cp.vl["BrakeMessages"]["BrakeHold"])
     self.c1_brake_pressure = int(cp.vl["BrakeMessages"]["BrakePress0"])
     self.c1_brake_light = bool(cp.vl["wheelspeed0"]["BrakeLight"])
+    self.c1_brake_light_frames = [(bool(f["BrakeLight"]), bool(f["BrakeLightInv"])) for f in eucd_all_frames(cp, "wheelspeed0")]
     self.c1_cam_acc_active = bool(cp_cam.vl["FSM0"]["ACCStatusActive"])
     acc_active = self.c1_cam_acc_active or self.c1_c2_hold or self.c1_tko_hold
     pressure_bits = bool(cp.vl["PedalandBrake"]["BrakePedalActive2"] or cp.vl["PedalandBrake"]["BrakePedalActive"])

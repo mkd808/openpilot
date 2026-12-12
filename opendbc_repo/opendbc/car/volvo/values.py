@@ -201,6 +201,32 @@ class CarControllerParams:
   # camera's 0x160 stopping bit so a Resume releases the brake module, then ramps a small drive request. Read at car start
   # (interface.py); ignored while the takeover flag is set (the panda refuses both together).
   C1_OP_PULLAWAY_FLAG = "/data/volvo_c1_pullaway"
+  # The bench stage (v40_pullaway_spec.md §4), the speed cap in km/h as the file's text: 0 = P1 (release only: no drive mode,
+  # the request eases to 0 and the window ends), 5 = P2, 15 = P3, 32 = P4. A missing or unknown value is P1, and turning the
+  # toggle on writes 0, so every test series starts at P1. Latched when a window opens.
+  C1_OP_PULLAWAY_STAGE_FLAG = "/data/volvo_c1_pullaway_kph"
+  C1_PA_STAGES = (0, 5, 15, 32)
+  # Every limit sits inside volvo_c1.h's (VOLVO_C1_PA_*), so the panda never has to refuse one of OP's frames: the window opens
+  # after a longer hold, OP gives up earlier, ramps slower and ends sooner.
+  C1_PA_HOLD_MIN_FRAMES = int(1.2 / DT_CTRL)  # the stock hold latched this long (panda 1.0 s)
+  C1_PA_PREP_REQ = 5  # counts of 0.08 m/s^2: +0.40, the camera's own before its release in route 6d (panda: exactly this)
+  C1_PA_REQ_MAX = 12  # +0.96 m/s^2 (panda 12)
+  C1_PA_REQ_STEP_FRAMES = 5  # +1 count at most every 50 ms (panda 40 ms)
+  C1_PA_PREP_MAX_FRAMES = int(19. / DT_CTRL)  # no Resume within this: give up (panda 20 s)
+  C1_PA_RELEASE_MAX_FRAMES = int(0.9 / DT_CTRL)  # the ECM left its hold, the BCM didn't let go: H1 failed (panda 1.0 s)
+  C1_PA_DRIVE_MAX_FRAMES = int(11. / DT_CTRL)  # panda 12 s
+  C1_PA_P1_FRAMES = int(1.5 / DT_CTRL)  # P1: the window ends this long after the release ...
+  C1_PA_P1_MAX_KPH = 3.  # ... or at this speed
+  C1_PA_TAPER_KPH = 3.  # P2-P4: the request is back to 0 by the stage's cap less this (P2: 2 km/h, P4: 29 km/h)
+  C1_PA_MAX_KPH = 31.  # the window ends here whatever the stage (panda 32, no increase from 28)
+  C1_PA_REARM_KPH = 6.  # one window per stop: the next only after this speed (panda 5)
+  C1_PA_BRAKE_LIGHT_FRAMES = int(0.6 / DT_CTRL)  # the brake light counts this long after it was on (panda 0.5 s)
+  C1_PA_RX_MAX_AGE_FRAMES = 6  # 0x0F5, 0x30, 0x160 and 0x145 older than this: give up (panda 100 ms)
+  # volvo_c1.h never opens the window within VOLVO_C1_C2_ARM_US (1.5 s) of an accepted OP 0x160 with the stopping bit set (OP's
+  # own stop), and OP long's copies of the camera's hold frames carry that bit. So in a hold the window could open in, OP sends
+  # no 0x160/0x280 (the panda forwards the camera's own, the same frames) and opens it only this long after its last one.
+  C1_PA_STOPBIT_GAP_FRAMES = int(1.7 / DT_CTRL)
+  C1_PA_QUIET_FRAMES = 8  # after a window OP sends no 0x160/0x280 this long, so the panda's window has closed (its 50 ms gap)
   # Scoped takeover (eucd_p3, the V60 full-stop approach): the camera is held in standby only below
   # C1_SCOPED_ENTER_SPEED while approaching a stop, so stock AEB / City Safety stays on at normal speeds. Latched from
   # that low-speed approach through the hold until the drive-off (the gas), exited above C1_SCOPED_EXIT_SPEED.
