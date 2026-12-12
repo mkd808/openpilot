@@ -64,6 +64,8 @@ class CarInterface(CarInterfaceBase):
       import os as _os
       if _os.path.exists(CarControllerParams.C1_OP_TAKEOVER_FLAG):
         safety_param |= VolvoSafetyFlags.C1_TAKEOVER.value
+      elif _os.path.exists(CarControllerParams.C1_OP_PULLAWAY_FLAG):
+        safety_param |= VolvoSafetyFlags.C1_PULLAWAY.value
     if candidate == CAR.POLESTAR_2:
       safety_param |= VolvoSafetyFlags.LCA2_MOD15.value
     ret.safetyConfigs = [get_safety_config(structs.CarParams.SafetyModel.volvo, safety_param)]

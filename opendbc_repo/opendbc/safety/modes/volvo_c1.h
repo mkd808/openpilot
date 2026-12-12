@@ -16,6 +16,8 @@
 #define VOLVO_C1_PARAM_LONG 16U  // experimental OP longitudinal, drive and coast only
 #define VOLVO_C1_PARAM_BRAKE_TEST 32U  // test branch only, with LONG: OP's own light braking for the button-triggered brake test
 #define VOLVO_C1_PARAM_TAKEOVER 64U  // PoC, with BRAKE_TEST: the camera held in standby the whole drive (AEB OFF), OP owns ACC
+#define VOLVO_C1_PARAM_PULLAWAY 128U  // test, with BRAKE_TEST and not TAKEOVER: OP's drive-off from a camera-led no-lead hold
+#define VOLVO_C1_BRAKE_LIGHT 0xF5U  // wheelspeed0: byte 3 bit 7 = BrakeLight, bit 6 its inverse
 #define VOLVO_MAIN_BUS 0U
 #define VOLVO_PARTY_BUS 2U
 #define VOLVO_C1_ANGLE_DEG_TO_CAN 22.753128F
@@ -53,7 +55,10 @@ static uint8_t volvo_c1_fsm_checksum(const CANPacket_t *msg) {
 static bool volvo_c1_pressure_bits = false;
 static unsigned int volvo_c1_brake_status = 0U;
 static bool volvo_c1_brake_hold = false;
+static uint32_t volvo_c1_brake_hold_ts = 0U;  // the hold's rising edge
 static bool volvo_c1_acc_active = false;
+static bool volvo_c1_cam_clean_raw = false;  // the camera's last 0x30: ACC active, byte 3 (cancel reason) zero
+static uint32_t volvo_c1_cam_clean_ts = 0U;
 // Phase C2 hold (brake test permission only): the camera faults ~0.5 s after a standstill it didn't command (route
 // 00000040). After OP's own full stop it is cancelled (Cancel to it only) and, while it shows standby, OP tells the car
 // ACC is still active and holding (0x30 with ACCStatusActive, the hold frames), as the V60 port shows its camera standby
@@ -90,6 +95,37 @@ static void volvo_c1_update_brake_pressed(void) {
 #define VOLVO_C1_RESUME_MAX_FRAMES 40U  // 0.4 s at 100 Hz, the car side sends 0.3 s
 static unsigned int volvo_c1_resume_budget = 0U;
 
+// Brake light (0x0F5 byte 3 bit 7; bit 6 is its inverse, 50 Hz on routes 6d/71). In ACC's standstill hold the pressure bits
+// count as ACC's (volvo_c1_update_brake_pressed), so brake_pressed can't see a foot on the pedal there; the brake light can
+// (routes 6d/70: off through the stock hold with the feet off). It counts as on for VOLVO_C1_BRAKE_LIGHT_HOLD_US after a
+// frame that shows it on or is implausible (bit 7 == bit 6), and while its frames are missing.
+#define VOLVO_C1_BRAKE_LIGHT_HOLD_US 500000U
+#define VOLVO_C1_BRAKE_LIGHT_MAX_AGE_US 100000U
+static bool volvo_c1_brake_light_seen = false;  // any 0x0F5 frame
+static uint32_t volvo_c1_brake_light_rx_ts = 0U;
+static bool volvo_c1_brake_light_on = false;  // a frame with the light on (or implausible)
+static uint32_t volvo_c1_brake_light_ts = 0U;
+
+static bool volvo_c1_brake_light_recent(void) {
+  const uint32_t now = microsecond_timer_get();
+  const bool stale = !volvo_c1_brake_light_seen ||
+                     (safety_get_ts_elapsed(now, volvo_c1_brake_light_rx_ts) > VOLVO_C1_BRAKE_LIGHT_MAX_AGE_US);
+  const bool on = volvo_c1_brake_light_on &&
+                  (safety_get_ts_elapsed(now, volvo_c1_brake_light_ts) <= VOLVO_C1_BRAKE_LIGHT_HOLD_US);
+  return stale || on;
+}
+
+// Pull-away window states (see volvo_c1_pa_update). Declared here for the Resume rule.
+#define VOLVO_C1_PA_IDLE 0U
+#define VOLVO_C1_PA_PREP 1U
+#define VOLVO_C1_PA_RELEASE 2U
+#define VOLVO_C1_PA_DRIVE 3U
+#define VOLVO_C1_PA_DONE 4U
+#define VOLVO_C1_PA_PREP_RESUME_US 200000U  // PREP frames before OP's own Resume
+static bool volvo_c1_pullaway = false;
+static uint8_t volvo_c1_pa_state = VOLVO_C1_PA_IDLE;
+static uint32_t volvo_c1_pa_ts = 0U;  // the current phase's start
+
 static void volvo_c1_resume_rearm(void) {
   if (!volvo_c1_brake_hold || !volvo_c1_acc_active || vehicle_moving) {
     volvo_c1_resume_budget = VOLVO_C1_RESUME_MAX_FRAMES;
@@ -97,8 +133,11 @@ static void volvo_c1_resume_rearm(void) {
 }
 
 static bool volvo_c1_resume_allowed(void) {
+  // in the pull-away's PREP only after the camera's stopping bit has been off the car for a while
+  const bool pa_ok = (volvo_c1_pa_state != VOLVO_C1_PA_PREP) ||
+                     (safety_get_ts_elapsed(microsecond_timer_get(), volvo_c1_pa_ts) >= VOLVO_C1_PA_PREP_RESUME_US);
   const bool ok = controls_allowed && volvo_c1_acc_active && volvo_c1_brake_hold && !vehicle_moving &&
-                  !gas_pressed && !brake_pressed && (volvo_c1_resume_budget > 0U);
+                  !gas_pressed && !brake_pressed && !volvo_c1_brake_light_recent() && pa_ok && (volvo_c1_resume_budget > 0U);
   if (ok) {
     volvo_c1_resume_budget--;
   }
@@ -270,6 +309,7 @@ static uint32_t volvo_c1_c3_live_ts = 0U;
 #define VOLVO_C1_ECM_EXIT_MAX_KPH 15.0f
 #define VOLVO_C1_ECM3_MAX_AGE_US 100000U  // 0x145 is 50 Hz
 static bool volvo_c1_ecm_engaged_raw = false;
+static bool volvo_c1_ecm_hold_raw = false;  // 0x145 byte 0 bit 4, the ECM's standstill hold
 static uint32_t volvo_c1_ecm3_ts = 0U;
 static bool volvo_c1_ecm_exit = false;
 static uint32_t volvo_c1_ecm_exit_ts = 0U;
@@ -481,6 +521,167 @@ static void volvo_c1_ecm_exit_update(void) {
 static bool volvo_c1_ecm_exit_on(void) {
   volvo_c1_ecm_exit_update();
   return volvo_c1_ecm_exit;
+}
+
+// Pull-away (VOLVO_C1_PARAM_PULLAWAY, v40_pullaway_spec.md). In a camera-led stock hold with no lead a Resume releases nothing
+// (route 70 at 470.8/697.2: the ECM leaves its hold, 0x145 byte 0 b9 -> a1, but the camera's 0x160 keeps its stopping bit and
+// the brake module keeps the car). With a lead (route 6d at 328) the camera had cleared that bit and the brake module let go
+// 20-42 ms after the ECM. So in such a hold OP may send the camera's own 0x160 with the stopping bit cleared and a request of
+// +5 (PREP). A Resume then takes the ECM out of its hold (RELEASE), and once the brake module drops its hold OP may ramp a
+// small drive request and 0x280 drive mode (DRIVE). Everything else stays the camera's: any sign of the driver, the camera
+// braking or leaving ACC, the ECM dropping ACC, OP's frames stopping or the caps end the window (DONE) and the camera's own
+// frames reach the car again at once. One window per stop: DONE lasts until the car has done VOLVO_C1_PA_REARM_KPH.
+#define VOLVO_C1_PA_HOLD_MIN_US 1000000U  // latched hold before arming
+#define VOLVO_C1_PA_PREP_MAX_US 20000000U  // PREP without a Resume
+#define VOLVO_C1_PA_RELEASE_MAX_US 1000000U  // ECM a1 -> BrakeHold 0 (stock: 20-42 ms)
+#define VOLVO_C1_PA_DRIVE_MAX_US 12000000U
+#define VOLVO_C1_PA_PREP_REQ 5  // +0.40 m/s^2, the camera's own in route 6d before its release
+#define VOLVO_C1_PA_REQ_MAX 12  // +0.96 m/s^2
+#define VOLVO_C1_PA_REQ_STEP_US 40000U  // +1 count per 40 ms = 2.0 m/s^3
+#define VOLVO_C1_PA_TRACTION_MAX 100  // ~1.07 m/s^2 at 93 per m/s^2
+#define VOLVO_C1_PA_TAPER_KPH 28.0f
+#define VOLVO_C1_PA_MAX_KPH 32.0f
+#define VOLVO_C1_PA_REARM_KPH 5.0f
+static int volvo_c1_pa_last_req = 0;
+static uint32_t volvo_c1_pa_inc_ts = 0U;  // OP's last request increase
+
+static bool volvo_c1_pa_open(void) {
+  return (volvo_c1_pa_state == VOLVO_C1_PA_PREP) || (volvo_c1_pa_state == VOLVO_C1_PA_RELEASE) ||
+         (volvo_c1_pa_state == VOLVO_C1_PA_DRIVE);
+}
+
+static void volvo_c1_pa_set(uint8_t state) {
+  volvo_c1_pa_state = state;
+  volvo_c1_pa_ts = microsecond_timer_get();
+}
+
+static bool volvo_c1_kph_at_least(float kph) {
+  return vehicle_speed.max >= (kph * VEHICLE_SPEED_FACTOR / 3.6f);
+}
+
+// the ECM's standstill-hold flag (0x145 byte 0 bit 4: b9/b1 holding, a1/a9 released) in a recent frame
+static bool volvo_c1_ecm_hold(void) {
+  return volvo_c1_recent(volvo_c1_ecm_hold_raw, volvo_c1_ecm3_ts, VOLVO_C1_ECM3_MAX_AGE_US);
+}
+
+// the camera reports ACC active with no cancel reason (0x30 byte 3) in a recent frame
+static bool volvo_c1_cam_clean(void) {
+  return volvo_c1_recent(volvo_c1_cam_clean_raw, volvo_c1_cam_clean_ts, VOLVO_C1_CAM_FRAME_MAX_AGE_US);
+}
+
+// none of the camera's recent 0x160 asks for hydraulic braking (byte 2 bit 5, byte 5 bit 5) or shows a standby marker
+// (byte 2 bit 1, byte 3 bit 7), and none of its recent 0x270 carries its cancel (byte 6 bit 0): the camera always wins
+static bool volvo_c1_pa_cam_calm(void) {
+  bool calm = true;
+  for (uint8_t i = 0U; i < VOLVO_C1_CAM_FRAMES; i++) {
+    if (volvo_c1_cam_frame_fresh(&volvo_c1_cam_request, i)) {
+      const uint8_t *cam = volvo_c1_cam_request.data[i];
+      calm = calm && ((cam[2] & 0x22U) == 0U) && ((cam[3] & 0x80U) == 0U) && ((cam[5] & 0x20U) == 0U);
+    }
+    if (volvo_c1_cam_frame_fresh(&volvo_c1_fsm3_frames, i)) {
+      calm = calm && ((volvo_c1_fsm3_frames.data[i][6] & 0x01U) == 0U);
+    }
+  }
+  return calm;
+}
+
+// conditions shared by arming and staying open
+static bool volvo_c1_pa_conditions(void) {
+  return volvo_c1_long_allowed() && !gas_pressed && !volvo_c1_brake_light_recent() && !volvo_c1_cam_alert_active() &&
+         volvo_c1_cam_clean() && volvo_c1_pa_cam_calm() && volvo_c1_ecm_engaged();
+}
+
+// IDLE -> PREP: a camera-led stock hold (never OP's own stop) latched long enough, the driver off the pedals
+static bool volvo_c1_pa_can_arm(void) {
+  const bool hold_latched = volvo_c1_brake_hold &&
+    (safety_get_ts_elapsed(microsecond_timer_get(), volvo_c1_brake_hold_ts) >= VOLVO_C1_PA_HOLD_MIN_US);
+  return volvo_c1_pullaway && (volvo_c1_pa_state == VOLVO_C1_PA_IDLE) && volvo_c1_pa_conditions() && hold_latched &&
+         !vehicle_moving && (vehicle_speed.max == 0) && volvo_c1_ecm_hold() && !volvo_c1_c2_hold && !volvo_c1_tko_active &&
+         !volvo_c1_ecm_exit_on() && !volvo_c1_fullstop_recent() && !gas_pressed_prev && !brake_pressed && !brake_pressed_prev;
+}
+
+// Ends the window for good (until the re-arm): the camera's own 0x160/0x280 reach the car at once (volvo_c1_fwd_hook)
+static void volvo_c1_pa_end(void) {
+  volvo_c1_pa_set(VOLVO_C1_PA_DONE);
+  volvo_c1_op_request_sent = false;
+  volvo_c1_op_mode_sent = false;
+}
+
+static void volvo_c1_pa_update(void) {
+  if (volvo_c1_pa_open()) {
+    const uint32_t in_phase = safety_get_ts_elapsed(microsecond_timer_get(), volvo_c1_pa_ts);
+    const bool prep = volvo_c1_pa_state == VOLVO_C1_PA_PREP;
+    const bool release = volvo_c1_pa_state == VOLVO_C1_PA_RELEASE;
+    const bool drive = volvo_c1_pa_state == VOLVO_C1_PA_DRIVE;
+    const bool op_frames = volvo_c1_recent(volvo_c1_op_request_sent, volvo_c1_op_request_ts, VOLVO_C1_OP_FRAME_MAX_GAP_US);
+    const bool abort = !volvo_c1_pa_conditions() || !op_frames || volvo_c1_kph_at_least(VOLVO_C1_PA_MAX_KPH) ||
+                       (prep && (vehicle_moving || (in_phase > VOLVO_C1_PA_PREP_MAX_US))) ||
+                       (release && (in_phase > VOLVO_C1_PA_RELEASE_MAX_US)) ||
+                       (drive && (in_phase > VOLVO_C1_PA_DRIVE_MAX_US));
+    if (abort) {
+      volvo_c1_pa_end();
+    } else if (prep && !volvo_c1_ecm_hold()) {
+      volvo_c1_pa_set(VOLVO_C1_PA_RELEASE);  // the Resume took the ECM out of its hold, still engaged
+    } else if (release && !volvo_c1_brake_hold) {
+      volvo_c1_pa_set(VOLVO_C1_PA_DRIVE);  // the brake module let go
+      volvo_c1_pa_inc_ts = microsecond_timer_get();
+    } else {
+    }
+  } else if ((volvo_c1_pa_state == VOLVO_C1_PA_DONE) && volvo_c1_kph_at_least(VOLVO_C1_PA_REARM_KPH)) {
+    volvo_c1_pa_state = VOLVO_C1_PA_IDLE;  // a new stock hold may arm it again
+  } else {
+  }
+}
+
+// The window's 0x160 (both frame types): one of the camera's recent frames of the same type with only the stopping bit
+// (byte 0 bit 3) cleared and the request (byte 7 bits 6-0) replaced, no hydraulic flags and no standby markers. The request
+// is +5 until the brake module lets go, then 0..VOLVO_C1_PA_REQ_MAX, up by at most one count per VOLVO_C1_PA_REQ_STEP_US and
+// never up from VOLVO_C1_PA_TAPER_KPH.
+static bool volvo_c1_pa_request_ok(const CANPacket_t *msg) {
+  const int request = (int)(msg->data[7] & 0x7FU) - 64;
+  const bool clean = ((msg->data[0] & 0x08U) == 0U) && ((msg->data[2] & 0x22U) == 0U) && ((msg->data[3] & 0x80U) == 0U) &&
+                     ((msg->data[5] & 0x20U) == 0U);
+  bool request_ok = request == VOLVO_C1_PA_PREP_REQ;  // PREP, RELEASE, or the frame that opens the window
+  if (volvo_c1_pa_state == VOLVO_C1_PA_DRIVE) {
+    const bool step_ok = (request <= volvo_c1_pa_last_req) ||
+                         ((request == (volvo_c1_pa_last_req + 1)) &&
+                          (safety_get_ts_elapsed(microsecond_timer_get(), volvo_c1_pa_inc_ts) >= VOLVO_C1_PA_REQ_STEP_US));
+    const bool taper_ok = !volvo_c1_kph_at_least(VOLVO_C1_PA_TAPER_KPH) || (request <= volvo_c1_pa_last_req);
+    request_ok = (request >= 0) && (request <= VOLVO_C1_PA_REQ_MAX) && step_ok && taper_ok;
+  }
+  bool ok = false;
+  for (uint8_t i = 0U; i < VOLVO_C1_CAM_FRAMES; i++) {
+    if (volvo_c1_cam_frame_fresh(&volvo_c1_cam_request, i)) {
+      const uint8_t *cam = volvo_c1_cam_request.data[i];
+      bool same = ((msg->data[7] & 0x80U) == (cam[7] & 0x80U)) && ((msg->data[0] & 0xF7U) == (cam[0] & 0xF7U));
+      for (uint8_t byte = 1U; byte < 7U; byte++) {
+        same = same && (msg->data[byte] == cam[byte]);
+      }
+      ok = ok || same;
+    }
+  }
+  return clean && request_ok && ok;
+}
+
+// The window's 0x280: one of the camera's recent frames unchanged, or in DRIVE with only the mode set to drive (byte 6
+// bits 1-0 = 2) and a traction (byte 7) within the bound for OP's request
+static bool volvo_c1_pa_mode_ok(const CANPacket_t *msg) {
+  const int traction_max = SAFETY_MIN(VOLVO_C1_PA_TRACTION_MAX, (8 * SAFETY_MAX(volvo_c1_pa_last_req, 0)) + 8);
+  const bool drive = (volvo_c1_pa_state == VOLVO_C1_PA_DRIVE) && ((msg->data[6] & 0x3U) == 2U) &&
+                     ((int)msg->data[7] <= traction_max);
+  bool ok = false;
+  for (uint8_t i = 0U; i < VOLVO_C1_CAM_FRAMES; i++) {
+    if (volvo_c1_cam_frame_fresh(&volvo_c1_cam_mode, i)) {
+      const uint8_t *cam = volvo_c1_cam_mode.data[i];
+      bool same_but_mode = (msg->data[6] & 0xFCU) == (cam[6] & 0xFCU);
+      for (uint8_t byte = 0U; byte < 6U; byte++) {
+        same_but_mode = same_but_mode && (msg->data[byte] == cam[byte]);
+      }
+      const bool unchanged = same_but_mode && (msg->data[6] == cam[6]) && (msg->data[7] == cam[7]);
+      ok = ok || unchanged || (same_but_mode && drive);
+    }
+  }
+  return ok;
 }
 
 // Ends the hold for good (and the controls with it, the camera being in standby) once a condition fails
@@ -751,9 +952,24 @@ static void volvo_c1_rx_hook(const CANPacket_t *msg) {
         volvo_c1_cam_frames_store(&volvo_c1_brake_frames, msg);
       }
       volvo_c1_brake_status = (unsigned int)msg->data[2] & 0x7U;
-      volvo_c1_brake_hold = GET_BIT(msg, 22U);
+      const bool hold = GET_BIT(msg, 22U);
+      if (hold && !volvo_c1_brake_hold) {
+        volvo_c1_brake_hold_ts = microsecond_timer_get();
+      }
+      volvo_c1_brake_hold = hold;
       volvo_c1_update_brake_pressed();
       volvo_c1_resume_rearm();
+    }
+
+    if (msg->addr == VOLVO_C1_BRAKE_LIGHT) {
+      // Signal: BrakeLight (byte 3 bit 7); bit 6 is its inverse, so equal bits are implausible and count as on
+      const bool light = GET_BIT(msg, 31U);
+      volvo_c1_brake_light_seen = true;
+      volvo_c1_brake_light_rx_ts = microsecond_timer_get();
+      if (light || (light == GET_BIT(msg, 30U))) {
+        volvo_c1_brake_light_on = true;
+        volvo_c1_brake_light_ts = volvo_c1_brake_light_rx_ts;
+      }
     }
   }
 
@@ -785,6 +1001,8 @@ static void volvo_c1_rx_hook(const CANPacket_t *msg) {
       volvo_c1_tko_ts = microsecond_timer_get();
     }
     volvo_c1_acc_active = active;
+    volvo_c1_cam_clean_raw = active && (msg->data[3] == 0U);
+    volvo_c1_cam_clean_ts = microsecond_timer_get();
     volvo_c1_update_brake_pressed();
     volvo_c1_resume_rearm();
     volvo_c1_c2_update();
@@ -795,6 +1013,7 @@ static void volvo_c1_rx_hook(const CANPacket_t *msg) {
   }
   volvo_c1_c2_update();
   volvo_c1_tko_update();
+  volvo_c1_pa_update();
 }
 
 static void volvo_c1_optional_rx(const CANPacket_t *msg) {
@@ -830,6 +1049,7 @@ static void volvo_c1_optional_rx(const CANPacket_t *msg) {
       if (msg->addr == VOLVO_C1_ECM3) {
         volvo_c1_cam_frames_store(&volvo_c1_ecm3_frames, msg);
         volvo_c1_ecm_engaged_raw = (msg->data[7] & 0x03U) == 0x03U;  // the ECM's ACC state (see VOLVO_C1_ECM_EXIT_US)
+        volvo_c1_ecm_hold_raw = (msg->data[0] & 0x10U) != 0U;
         volvo_c1_ecm3_ts = microsecond_timer_get();
         volvo_c1_ecm_exit_update();
       }
@@ -850,6 +1070,7 @@ static void volvo_c1_optional_rx(const CANPacket_t *msg) {
       }
     }
   }
+  volvo_c1_pa_update();
 }
 // C1 retains its measured-angle EPS envelope; the shared angle API no longer supplies it.
 static bool volvo_c1_angle_cmd_checks(int desired_angle, bool steer_control_enabled, const AngleSteeringLimits limits) {
@@ -940,6 +1161,7 @@ static bool volvo_c1_tx_hook(const CANPacket_t *msg) {
     .frequency = 50U,
   };
   bool tx = true;
+  volvo_c1_pa_update();
   if (msg->addr == VOLVO_C1_FSM_1) {
     const int desired_angle = volvo_c1_fsm_angle(msg);
     const uint8_t direction = msg->data[7] & 0x3U;
@@ -1010,6 +1232,13 @@ static bool volvo_c1_tx_hook(const CANPacket_t *msg) {
     tx &= !volvo_c1_cam_alert_active();
   }
 
+  // the pull-away never masks the camera from the car or the car from the camera
+  if ((((msg->addr == VOLVO_C1_FSM_0) || (msg->addr == VOLVO_C1_FSM_3) || (msg->addr == VOLVO_C1_FSM_5)) && (msg->bus == VOLVO_MAIN_BUS)) ||
+      (((msg->addr == VOLVO_C1_BRAKE_MESSAGES) || (msg->addr == VOLVO_C1_ECM_ACC) || (msg->addr == VOLVO_C1_ECM7) ||
+        (msg->addr == VOLVO_C1_ECM3)) && (msg->bus == VOLVO_PARTY_BUS))) {
+    tx &= !volvo_c1_pa_open();
+  }
+
   if (msg->addr == VOLVO_C1_ACC_REQUEST) {
     bool op_ok = volvo_c1_long_allowed() && volvo_c1_acc_request_tx_ok(msg);
     if (volvo_c1_c2_hold && !volvo_c1_tko_active) {
@@ -1018,7 +1247,20 @@ static bool volvo_c1_tx_hook(const CANPacket_t *msg) {
     }
     // the ECM-led exit (no controls needed), or its first frames while the hold is still on and the ECM engaged
     const bool exit_ok = (volvo_c1_ecm_exit_on() || (volvo_c1_c2_hold && volvo_c1_ecm_engaged())) && volvo_c1_ecm_exit_request_ok(msg);
-    tx &= op_ok || exit_ok;
+    // the pull-away: while its window is open only its frames, the first of them opens it
+    const bool pa_open = volvo_c1_pa_open();
+    const bool pa_ok = (pa_open || volvo_c1_pa_can_arm()) && volvo_c1_pa_request_ok(msg);
+    tx &= pa_open ? pa_ok : (op_ok || exit_ok || pa_ok);
+    if (tx && pa_ok) {
+      const int request = (int)(msg->data[7] & 0x7FU) - 64;
+      if (!pa_open) {
+        volvo_c1_pa_set(VOLVO_C1_PA_PREP);
+      }
+      if (request > volvo_c1_pa_last_req) {
+        volvo_c1_pa_inc_ts = microsecond_timer_get();
+      }
+      volvo_c1_pa_last_req = request;
+    }
     if (tx && ((msg->data[0] & 0x08U) != 0U)) {
       volvo_c1_fullstop_sent = true;
       volvo_c1_fullstop_ts = microsecond_timer_get();
@@ -1092,7 +1334,8 @@ static bool volvo_c1_tx_hook(const CANPacket_t *msg) {
   if (msg->addr == VOLVO_C1_ACC_MODE) {
     const bool op_ok = volvo_c1_long_allowed() && volvo_c1_acc_mode_tx_ok(msg) &&
                        (volvo_c1_tko_active || !volvo_c1_c2_hold || (((unsigned int)msg->data[6] & 0x3U) == 0U));  // brake mode only in the c2 hold
-    tx &= op_ok || (volvo_c1_ecm_exit_on() && volvo_c1_ecm_exit_mode_ok(msg));
+    const bool exit_ok = volvo_c1_ecm_exit_on() && volvo_c1_ecm_exit_mode_ok(msg);
+    tx &= volvo_c1_pa_open() ? (volvo_c1_long_allowed() && volvo_c1_pa_mode_ok(msg)) : (op_ok || exit_ok);
     if (tx) {
       volvo_c1_op_mode_sent = true;
       volvo_c1_op_mode_ts = microsecond_timer_get();
@@ -1138,6 +1381,13 @@ static safety_config volvo_c1_init(uint16_t param) {
   volvo_c1_long = GET_FLAG(param, VOLVO_C1_PARAM_LONG);
   volvo_c1_brake_test = volvo_c1_long && GET_FLAG(param, VOLVO_C1_PARAM_BRAKE_TEST);
   volvo_c1_takeover = volvo_c1_brake_test && GET_FLAG(param, VOLVO_C1_PARAM_TAKEOVER);
+  volvo_c1_pullaway = volvo_c1_brake_test && GET_FLAG(param, VOLVO_C1_PARAM_PULLAWAY) && !volvo_c1_takeover;
+  volvo_c1_pa_state = VOLVO_C1_PA_IDLE;
+  volvo_c1_pa_last_req = 0;
+  volvo_c1_brake_light_seen = false;
+  volvo_c1_brake_light_on = false;
+  volvo_c1_cam_clean_raw = false;
+  volvo_c1_ecm_hold_raw = false;
   volvo_c1_cam_frames_clear(&volvo_c1_cam_request);
   volvo_c1_cam_frames_clear(&volvo_c1_cam_mode);
   volvo_c1_cam_frames_clear(&volvo_c1_brake_frames);
@@ -1223,6 +1473,7 @@ static safety_config volvo_c1_init(uint16_t param) {
     {.msg = {{VOLVO_C1_SPEED, VOLVO_MAIN_BUS, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
     {.msg = {{VOLVO_C1_BRAKE_MESSAGES, VOLVO_MAIN_BUS, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
     {.msg = {{VOLVO_C1_CEM_0, VOLVO_MAIN_BUS, 8, 40U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{VOLVO_C1_BRAKE_LIGHT, VOLVO_MAIN_BUS, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
   };
   safety_config ret = BUILD_SAFETY_CFG(volvo_c1_rx_checks, VOLVO_C1_TX_MSGS);
   if (volvo_c1_brake_test) {

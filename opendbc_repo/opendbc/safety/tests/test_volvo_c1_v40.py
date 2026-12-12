@@ -29,6 +29,12 @@ def tx(name, bus, values):
   return lib.safety_tx_hook(msg(name, bus, values))
 
 
+def brake_light(on, inverse=None):
+  # 0x0F5 byte 3: bit 7 BrakeLight, bit 6 its inverse (not in the DBC)
+  inverse = (not on) if inverse is None else inverse
+  return lib.safety_rx_hook(packet((0xF5, bytes([0, 0, 0, (0x80 if on else 0) | (0x40 if inverse else 0), 0, 0, 0, 0]), 0)))
+
+
 class TestVolvoC1V40(unittest.TestCase):
   def setUp(self):
     lib.set_alternative_experience(0)
@@ -103,6 +109,7 @@ class TestVolvoC1V40(unittest.TestCase):
   # ---- Resume ----
 
   def _resume_ready(self, kph=0, acc_active=True, hold=1, controls=True, gas=0):
+    brake_light(False)
     self._speed(kph)
     rx('PedalandBrake', 0, {'AccPedal': gas})
     self._acc(acc_active)
@@ -128,6 +135,27 @@ class TestVolvoC1V40(unittest.TestCase):
       self.setUp()
       self._resume_ready(**kwargs)
       self.assertFalse(self._resume(), name)
+
+  def test_resume_blocked_by_the_brake_light(self):
+    # in ACC's hold the pedal's pressure bits are ACC's, so only the brake light shows a foot on the pedal
+    for name, on, inverse in (('on', True, False), ('implausible off', False, False), ('implausible on', True, True)):
+      self.setUp()
+      self._resume_ready()
+      brake_light(on, inverse)
+      self.assertFalse(self._resume(), name)
+    self.setUp()
+    lib.set_timer(0)
+    self._resume_ready()
+    brake_light(True)
+    brake_light(False)
+    lib.set_timer(500_000)
+    brake_light(False)
+    self.assertFalse(self._resume())  # held 500 ms after the light goes off
+    lib.set_timer(500_001)
+    brake_light(False)
+    self.assertTrue(self._resume())
+    lib.set_timer(600_002)
+    self.assertFalse(self._resume())  # its frames are missing
 
   def test_resume_is_one_burst_per_hold(self):
     self._resume_ready()
@@ -280,6 +308,7 @@ class TestVolvoC1V40Aol(unittest.TestCase):
     rx('VehicleSpeed1', 0, {'VehicleSpeed': 72})
     rx('BrakeMessages', 0, {})
     rx('CEM0', 0, {'LKA_State': int(lka)})
+    rx('wheelspeed0', 0, {})
     rx('TCM0', 0, {'GearShifter': gear})
 
   def _permission(self, request=LATERAL | LONGITUDINAL, **state):
