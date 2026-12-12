@@ -237,7 +237,8 @@ class CarControllerParams:
   # next Set for the drive (65/67/68). The 0x270/0x355 masks didn't change that. In 64/66 the driver's light brake touch
   # (0x0F5 byte 3 bit 7, the brake light) made the ECM drop 0.55-0.59 s later. So OP presses the stock Cancel this long after
   # the latch, until the ECM drops ACC or for at most C1_EARLY_CANCEL_MAX_FRAMES, ending well before +1.2 s. Not when the brake
-  # light is already on (the driver's touch does it). The BCM then lets go ~3 s after the ECM's drop (route 64: 3.04 s).
+  # light is already on (the driver's touch does it). Hands-free, the BCM then lets go ~40 ms after the ECM's drop
+  # (route 69; route 64's 3.04 s was the driver's foot).
   C1_OP_EARLY_CANCEL_FLAG = "/data/volvo_c1_early_cancel"
   C1_EARLY_CANCEL_DELAY_FRAMES = int(0.3 / DT_CTRL)
   C1_EARLY_CANCEL_MAX_FRAMES = int(0.5 / DT_CTRL)
