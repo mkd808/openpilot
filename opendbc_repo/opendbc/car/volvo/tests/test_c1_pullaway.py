@@ -90,6 +90,7 @@ class Bench:
     self.resume_at = None
     self.enabled = True
     self.accel = 1.0  # the planner's
+    self.tx_delay_us = 0  # OP's frames reach the panda this late every other 40 ms (the car's USB/camera-frame jitter)
     self.car_160 = CAM_REQUEST  # what the car's ECM/BCM last got
     self.car_280 = CAM_MODE
     # what happened
@@ -153,6 +154,8 @@ class Bench:
     cc.hudControl.planAccel = self.accel
     _, sends = self.ci.apply(cc.as_reader(), nanos)
     sent_160 = sent_280 = None
+    if self.tx_delay_us and (self.n // 4) % 2 == 0:
+      lib.set_timer((1_000_000 + self.n * 10_000 + self.tx_delay_us) & 0xFFFFFFFF)
     for addr, dat, bus in sends:
       if addr not in (FSM2, FSM4, BUTTONS):
         continue
@@ -297,6 +300,22 @@ def test_no_resume_gives_up_before_the_panda(bench):
   b.run(0.2)
   assert b.camera_back()
   assert_clean(b)
+
+
+@pytest.mark.parametrize("stage", ["5", "15", "32"])
+def test_ramp_survives_late_frames(bench, stage):
+  # route 75 (P3 at 390.03/436.32): OP stepped every 50 ms from its own increase, the new value went out on the next 20 ms
+  # camera frame and reached the panda 38.6-39.8 ms after the last one; refused twice in a row, the panda's 50 ms gap
+  # ended the window at 2-3 km/h and the camera's stopping bit reached the rolling car (0x30 byte 3 0x08)
+  b = bench(stage=stage)
+  b.tx_delay_us = 1500
+  b.released()
+  rel = b.n
+  b.run(13.)
+  assert_clean(b)
+  if stage != "5":  # P2 tapers from 1 km/h, before the ramp gets there
+    assert max(counts(d) for n, d in b.pa_frames(rel)) == CCP.C1_PA_REQ_MAX
+  assert b.ended_at is not None and max(b.window_speeds()) * 3.6 > 0.5 * (int(stage) - CCP.C1_PA_TAPER_KPH)
 
 
 @pytest.mark.parametrize("stage,cap", [("5", 5), ("15", 15), ("32", 32)])
