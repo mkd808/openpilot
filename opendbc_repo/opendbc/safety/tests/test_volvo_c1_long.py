@@ -1597,3 +1597,203 @@ class TestVolvoC1PullAway(unittest.TestCase):
     self._run(1, expect=True)
     self.assertTrue(self._tx(0x10, resume))  # 200 ms
     self.assertTrue(self._tx(0x10, resume, bus=2))  # relayed to the camera (route 24)
+
+
+ECM4 = 0x28C
+ECM4_CAR = bytes.fromhex("c7be660000001000")  # route 78 at 353.80: the ECM's override bit (byte 1 bit 6) clear
+PEDAL_CAR = bytes.fromhex("809c00b22813f7a0")  # route 78 at 353.08: 0x55 with AccPedal 0
+
+
+def spoof_frame(kind: str, car: bytes, pedal: int = 80) -> bytes:
+  out = bytearray(car)
+  if kind == '28c':
+    out[1] |= 0x40
+  else:
+    out[1] = (out[1] & 0xFC) | (pedal >> 8)
+    out[2] = pedal & 0xFF
+  return bytes(out)
+
+
+class TestVolvoC1PullAwaySpoof(TestVolvoC1PullAway):
+  """The pull-away's override spoof (routes 77/78): from the ECM's release OP may show the camera only (bus 2) the car's
+  0x28C with byte 1 bit 6 set or its 0x55 with a small AccPedal, until the camera clears its stopping bit, 2.0 s or 6 km/h."""
+  def setUp(self, param=C1_PULLAWAY):
+    self.spoof = None  # the spoof OP sends every step ('28c' or '55')
+    self.spoof_ok = []
+    super().setUp(param)
+    self.car[ECM4] = ECM4_CAR
+
+  def _pedal_car(self) -> bytes:
+    return spoof_frame('55', PEDAL_CAR, int(self.gas * 10))
+
+  def _feed(self):
+    lib.safety_rx_hook(packet(packer.make_can_msg('VehicleSpeed1', 0, {'VehicleSpeed': self.kph})))
+    lib.safety_rx_hook(packet((0x55, self._pedal_car(), 0)))
+    for addr, dat in self.car.items():
+      if dat is not None:
+        lib.safety_rx_hook(packet((addr, dat, 0)))
+    for addr, dat in self.cam.items():
+      if dat is not None:
+        lib.safety_rx_hook(packet((addr, dat, 2)))
+    for dat in self.requests:
+      lib.safety_rx_hook(packet((ACC_REQUEST, dat, 2)))
+
+  def _spoof(self, kind: str, bus: int = 2, pedal: int = 80) -> bool:
+    if kind == '28c':
+      return self._tx(ECM4, spoof_frame(kind, ECM4_CAR), bus)
+    return self._tx(0x55, spoof_frame(kind, self._pedal_car(), pedal), bus)
+
+  def _run(self, n=1, expect=None):
+    for _ in range(n):
+      super()._run(1, expect)
+      if self.spoof is not None:
+        self.spoof_ok.append(self._spoof(self.spoof))
+
+  def _released(self, spoof='28c'):
+    """In RELEASE (the ECM left its hold) with OP sending the spoof every step from there."""
+    self._arm()
+    self._run(10, expect=True)
+    self.car[0x145] = ECM3_RELEASED
+    self.spoof = spoof
+    self._run(1, expect=True)
+    self.assertEqual([True], self.spoof_ok)
+
+  def _spoof_ended(self):
+    self.assertFalse(self._spoof('28c'))
+    self.assertFalse(self._spoof('55'))
+    self.assertEqual(2, lib.safety_fwd_hook(0, ECM4))  # the car's own frames reach the camera again
+    self.assertEqual(2, lib.safety_fwd_hook(0, 0x55))
+
+  def test_only_from_the_release_and_only_to_the_camera(self):
+    self._arm()
+    self._run(10, expect=True)
+    for kind in ('28c', '55'):
+      self.assertFalse(self._spoof(kind), kind)  # PREP: the car is still held
+    self.car[0x145] = ECM3_RELEASED
+    self._run(1, expect=True)
+    for state in ('release', 'drive'):
+      for kind in ('28c', '55'):
+        self.assertTrue(self._spoof(kind), (state, kind))
+        self.assertFalse(self._spoof(kind, bus=0), (state, kind))  # never the car's bus, the ECM/BCM/City Safety side
+      self.assertFalse(self._tx(ECM4, ECM4_CAR, 0))
+      self.assertFalse(self._tx(0x55, PEDAL_CAR, 0))
+      self.car[BRAKE_MSGS] = BRAKE_NONE
+      self._run(1, expect=True)
+
+  def test_the_copy_changes_only_its_signal(self):
+    self._released()
+    self.assertFalse(self._tx(ECM4, ECM4_CAR, 2))  # an unchanged copy is not the spoof
+    for i in range(8):
+      for mask in (0x01, 0x80):
+        self.assertFalse(self._tx(ECM4, with_byte(spoof_frame('28c', ECM4_CAR), i, mask), 2), (i, mask))
+    for pedal in (0, 1, 80, 100):
+      self.assertTrue(self._spoof('55', pedal=pedal), pedal)
+    for pedal in (101, 0x3FF):
+      self.assertFalse(self._spoof('55', pedal=pedal), pedal)  # at most 10.0 %
+    for i, mask in ((0, 0x01), (1, 0x04), (1, 0x80), (3, 0x01), (4, 0x01), (5, 0x40), (6, 0x01), (7, 0x01)):
+      self.assertFalse(self._tx(0x55, with_byte(spoof_frame('55', PEDAL_CAR), i, mask), 2), (i, mask))
+
+  def test_needs_a_fresh_car_frame(self):
+    self._released()
+    self.spoof = None
+    self.car[ECM4] = None
+    self._run(6, expect=True)  # 120 ms without the car's 0x28C
+    self.assertFalse(self._spoof('28c'))
+    self.assertTrue(self._spoof('55'))
+
+  def test_forwarding_holds_back_only_the_spoofed_frame(self):
+    self.assertEqual(2, lib.safety_fwd_hook(0, ECM4))
+    self.assertEqual(2, lib.safety_fwd_hook(0, 0x55))
+    self._released('28c')
+    self.assertEqual(-1, lib.safety_fwd_hook(0, ECM4))  # the camera gets OP's copy only
+    self.assertEqual(2, lib.safety_fwd_hook(0, 0x55))
+    self.assertEqual(2, lib.safety_fwd_hook(0, 0x145))
+    self.assertEqual(0, lib.safety_fwd_hook(2, 0x30))  # the camera's frames to the car untouched
+    self.spoof = None
+    self._run(6, expect=True)  # OP stopped sending the copy: the car's frame gets through again
+    self.assertEqual(2, lib.safety_fwd_hook(0, ECM4))
+    self.setUp()
+    self._released('55')
+    self.assertEqual(-1, lib.safety_fwd_hook(0, 0x55))
+    self.assertEqual(2, lib.safety_fwd_hook(0, ECM4))
+
+  def test_two_second_cap(self):
+    self._released()
+    self.car[BRAKE_MSGS] = BRAKE_NONE
+    self._run(100, expect=True)  # 2.00 s after the release
+    self.assertTrue(all(self.spoof_ok), self.spoof_ok)
+    self._run(1, expect=True)
+    self.assertFalse(self.spoof_ok[-1])
+    self._spoof_ended()
+    self._open()  # the window itself goes on (12 s)
+
+  def test_six_kph_cap_latches(self):
+    self._released()
+    self.car[BRAKE_MSGS] = BRAKE_NONE
+    self.kph = 5.9
+    self._run(5, expect=True)
+    self.assertTrue(all(self.spoof_ok))
+    self.kph = 6
+    self._run(1, expect=True)
+    self._spoof_ended()
+    self.kph = 4
+    self._run(10, expect=True)
+    self._spoof_ended()  # once per window
+    self._open()
+
+  def test_every_abort_drops_it_at_once_and_for_the_window(self):
+    cases = {
+      'brake light': (lambda: self.car.update({WHEELSPEED: light(True)}), lambda: self.car.update({WHEELSPEED: light(False)})),
+      'collision warning': (lambda: self.cam.update({FSM0: FSM0_WARNING}), lambda: self.cam.update({FSM0: FSM0_ACTIVE})),
+      'camera flag A': (lambda: self.requests.__setitem__(0, with_flags(PA_REQUEST_1, 1, 0)),
+                        lambda: self.requests.__setitem__(0, PA_REQUEST_1)),
+      'camera flag B': (lambda: self.requests.__setitem__(1, with_flags(PA_REQUEST_0, 0, 1)),
+                        lambda: self.requests.__setitem__(1, PA_REQUEST_0)),
+      'camera FSM3 cancel': (lambda: self.cam.update({FSM3: FSM3_CANCEL}), lambda: self.cam.update({FSM3: FSM3_CLEAN})),
+      'the camera clears its stopping bit': (lambda: setattr(self, 'requests', [with_byte(r, 0, 0x08) for r in self.requests]),
+                                             lambda: setattr(self, 'requests', [PA_REQUEST_1, PA_REQUEST_0])),
+      'gas': (lambda: setattr(self, 'gas', 30), lambda: setattr(self, 'gas', 0)),
+      'no controls': (lambda: lib.set_controls_allowed(False), lambda: lib.set_controls_allowed(True)),
+    }
+    steps = {"the window's own 0x160 stop": 3}  # the window ends on OP's 50 ms gap
+    cases["the window's own 0x160 stop"] = (lambda: setattr(self, 'op', None), lambda: setattr(self, 'op', 6))
+    for phase in ('release', 'drive'):
+      for name, (change, restore) in cases.items():
+        with self.subTest(phase=phase, abort=name):
+          self.setUp()
+          self._released()
+          if phase == 'drive':
+            self.car[BRAKE_MSGS] = BRAKE_NONE
+            self._run(2, expect=True)
+          change()
+          self._run(steps.get(name, 1))
+          self.assertFalse(self.spoof_ok[-1])
+          self._spoof_ended()
+          restore()
+          self._run(5)
+          self._spoof_ended()
+
+  def test_not_without_the_pull_away(self):
+    for param in (C1_BRAKE_TEST, C1_TAKEOVER):
+      self.setUp(param)
+      self.car[0x145] = ECM3_RELEASED
+      self.car[BRAKE_MSGS] = BRAKE_NONE
+      self._run(60)
+      self._spoof_ended()
+
+  def test_a_new_window_allows_it_again(self):
+    self._released()
+    self.car[WHEELSPEED] = light(True)
+    self._run(1)
+    self._spoof_ended()
+    self.op, self.spoof = None, None
+    self.car.update({WHEELSPEED: light(False), BRAKE_MSGS: BRAKE_NONE, 0x145: ECM3_ENGAGED})
+    self.kph = 6
+    self._run(10)
+    self.kph = 0
+    self._run(10)
+    self.car[BRAKE_MSGS] = BRAKE_HOLD
+    self._run(51)
+    lib.set_controls_allowed(True)
+    self.spoof_ok = []
+    self._released()

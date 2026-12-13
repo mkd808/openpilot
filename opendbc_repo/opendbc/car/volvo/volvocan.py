@@ -123,6 +123,19 @@ def create_c1_pullaway_request(packer, stock_fsm2: dict, counts: int):
   return packer.make_can_msg("FSM2", 0, values)
 
 
+def create_c1_pa_spoof(packer, name: str, stock: dict, pedal: int):
+  """Pull-away override spoof (routes 77/78), for the camera only (bus 2): the car's 0x28C (ECM4) with byte 1 bit 6, the ECM's
+  driver-override flag, set; or its 0x55 (PedalandBrake) with AccPedal (byte 1 bits 1-0, byte 2, 0.1 %) = pedal. Every other
+  byte is the car's (volvo_c1.h volvo_c1_pa_spoof_tx_ok)."""
+  values = {k: int(v) for k, v in stock.items() if k.startswith("Byte_")}
+  if name == "ECM4":
+    values["Byte_1"] |= 0x40
+  else:
+    values["Byte_1"] = (values["Byte_1"] & 0xFC) | ((pedal >> 8) & 0x3)
+    values["Byte_2"] = pedal & 0xFF
+  return packer.make_can_msg(name, 2, values)
+
+
 def create_c1_ecm_exit_request(packer, stock_fsm2: dict):
   """ECM-led exit (route 00000060): the camera's own 0x160 (its request, no hydraulic flags in standby) with only its two
   standby markers cleared (byte 2 bit 1, byte 3 bit 7), so the ECM keeps seeing an active camera until it drops ACC itself."""

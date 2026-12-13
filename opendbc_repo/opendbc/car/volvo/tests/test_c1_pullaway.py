@@ -16,6 +16,9 @@ from opendbc.safety.tests.test_volvo_c1 import packet
 lib = libsafety_py.libsafety
 packer = CANPacker("volvo_v40_2017_pt")
 FSM2, FSM4, FSM0, FSM3, ECM3, BRAKE_MSGS, BUTTONS, WHEELSPEED = 0x160, 0x280, 0x30, 0x270, 0x145, 0x1B0, 0x10, 0xF5
+ECM4, PEDAL = 0x28C, 0x55
+ECM4_CAR = bytes.fromhex("c7be660000001000")  # route 78 at 353.80, the override bit (byte 1 bit 6) clear
+CAM_DRIVES = 4.2  # km/h: having seen the driver's override, the camera clears its stopping bit here (routes 77/78)
 
 # route 70 at 470.6 s, the no-lead stock hold (spec §1.1)
 CAM_REQUEST = bytes.fromhex("9800dd5404d001bf")  # stopping bit (byte 0 bit 3) set, request -1
@@ -46,7 +49,12 @@ def counts(dat: bytes) -> int:
 
 
 class Bench:
-  def __init__(self, tmp_path, monkeypatch, stage: str | None = "0", flag=True, param=178, p2=False, p3=False):
+  def __init__(self, tmp_path, monkeypatch, stage: str | None = "0", flag=True, param=178, p2=False, p3=False,
+               spoof: str | None = "off"):
+    spoof_path = tmp_path / "volvo_c1_pa_spoof"
+    if spoof is not None:
+      spoof_path.write_text(spoof)
+    monkeypatch.setattr(CCP, "C1_OP_PULLAWAY_SPOOF_FLAG", str(spoof_path))
     flag_path = tmp_path / "volvo_c1_pullaway"
     if flag:
       flag_path.touch()
@@ -93,7 +101,10 @@ class Bench:
     self.tx_delay_us = 0  # OP's frames reach the panda this late every other 40 ms (the car's USB/camera-frame jitter)
     self.car_160 = CAM_REQUEST  # what the car's ECM/BCM last got
     self.car_280 = CAM_MODE
+    self.cam_follows_override = False  # the camera clears its stopping bit at CAM_DRIVES after seeing the override
+    self.cam_override_n = None  # the last step the camera got a spoofed 0x28C/0x55
     # what happened
+    self.spoofs = []  # (n, addr, bus, dat) OP's accepted override spoof frames
     self.refused = []
     self.op_160 = []  # (n, dat) OP's accepted 0x160s
     self.op_280 = []
@@ -128,6 +139,8 @@ class Bench:
         f.append((ECM3, self.ecm, 0))
       if self.light is not None:
         f.append((WHEELSPEED, self.light, 0))
+    if n % 4 == 0:
+      f.append((ECM4, ECM4_CAR, 0))
     if n % 5 in (0, 2):
       f.append((FSM4, self.cam_mode, 2))
     if n % 3 == 0:
@@ -157,7 +170,7 @@ class Bench:
     if self.tx_delay_us and (self.n // 4) % 2 == 0:
       lib.set_timer((1_000_000 + self.n * 10_000 + self.tx_delay_us) & 0xFFFFFFFF)
     for addr, dat, bus in sends:
-      if addr not in (FSM2, FSM4, BUTTONS):
+      if addr not in (FSM2, FSM4, BUTTONS, ECM4, PEDAL):
         continue
       ok = bool(lib.safety_tx_hook(packet((addr, dat, bus))))
       if not ok:
@@ -169,6 +182,9 @@ class Bench:
       elif addr == FSM4:
         sent_280 = dat
         self.op_280.append((self.n, dat))
+      elif addr in (ECM4, PEDAL):
+        self.spoofs.append((self.n, addr, bus, dat))
+        self.cam_override_n = self.n
       elif dat[7] == 0x20:
         self.resume_sent.append((self.n, bus))
     cam_160 = [d for a, d, b in frames if a == FSM2]
@@ -189,6 +205,10 @@ class Bench:
     self._physics()
 
   def _physics(self):
+    # the camera (routes 77/78): with the override seen within 100 ms it leaves its standstill at ~4.2 km/h and drives itself
+    if (self.cam_follows_override and self.cam_override_n is not None and self.n - self.cam_override_n <= 10 and
+        self.v * 3.6 >= CAM_DRIVES and self.cam_request[0] & 0x08):
+      self.cam_request = bits(CAM_REQUEST, 0, clear=0x08)[:7] + bytes([(CAM_REQUEST[7] & 0x80) | (11 + 64)])
     # ECM: out of its hold 70 ms after a Resume press while ACC is engaged (route 70: +0.07 s)
     if self.resume_at is not None and self.ecm_release_at is None and self.ecm[0] == 0xB9 and self.ecm[7] & 3 == 3:
       self.ecm_release_at = self.resume_at + 7
@@ -499,4 +519,100 @@ def test_one_window_per_stop(bench):
   b.run(0.2)
   b.v, b.hold = 0., True
   b.arm()  # after 6 km/h a new hold may open the next one
+  assert_clean(b)
+
+
+def first(b: Bench, state: str) -> int:
+  return next(n for n, st in b.states if st == state)
+
+
+@pytest.mark.parametrize("text,sel", [(None, "28c"), ("28c", "28c"), ("55\n", "55"), ("OFF", "off"), ("0x28c", "off"), ("", "off")])
+def test_spoof_flag(bench, text, sel):
+  b = bench(spoof=text)
+  assert b.ci.CC._c1_pa_spoof_flag() == sel
+
+
+@pytest.mark.parametrize("spoof,addr", [("28c", ECM4), ("55", PEDAL)])
+def test_spoof_hands_the_car_to_the_camera(bench, spoof, addr):
+  b = bench(stage="15", spoof=spoof)
+  b.cam_follows_override = True
+  b.released()
+  assert b.run(2.5, until=lambda: b.state == "done")
+  release = first(b, "release")
+  assert b.spoofs and all(n >= release for n, *_ in b.spoofs)  # never in PREP
+  assert all(a == addr and bus == 2 for _, a, bus, _ in b.spoofs)  # the camera only
+  if spoof == "28c":
+    assert all(d == bits(ECM4_CAR, 1, set_=0x40) for *_, d in b.spoofs)
+  else:
+    assert all((((d[1] & 3) << 8) | d[2]) == CCP.C1_PA_SPOOF_PEDAL for *_, d in b.spoofs)
+  # the camera cleared its stopping bit within the spoof's bounds, and OP handed it the car at once
+  assert (b.ended_at - release) * 0.01 <= CCP.C1_PA_SPOOF_MAX_FRAMES * 0.01
+  assert CAM_DRIVES <= b.speeds[b.ended_at - 1] * 3.6 < CCP.C1_PA_SPOOF_MAX_KPH
+  assert b.spoofs[-1][0] < b.ended_at
+  b.run(0.5)
+  assert b.camera_back() and b.spoofs[-1][0] < b.ended_at
+  assert_clean(b)
+
+
+def test_spoof_off_sends_none(bench):
+  b = bench(stage="15", spoof="off")
+  b.cam_follows_override = True
+  b.released()
+  b.run(3.)
+  assert not b.spoofs and b.cam_request[0] & 0x08
+  assert_clean(b)
+
+
+def test_spoof_never_in_p1(bench):
+  b = bench(stage="0", spoof="28c")
+  b.released()
+  b.run(2.)
+  assert not b.spoofs
+
+
+@pytest.mark.parametrize("cap", ["time", "speed"])
+def test_spoof_caps(bench, cap):
+  # the camera never clears its stopping bit: the spoof ends on its own bounds and the window carries on
+  b = bench(stage="15", spoof="28c")
+  if cap == "time":
+    b.accel = 0.  # with the planner at 0 the floor keeps +5: the car is still slow at 1.9 s
+  b.released()
+  b.run(3.)
+  release, last = first(b, "release"), b.spoofs[-1][0]
+  assert (last - release) * 0.01 <= CCP.C1_PA_SPOOF_MAX_FRAMES * 0.01
+  assert b.speeds[last - 1] * 3.6 < CCP.C1_PA_SPOOF_MAX_KPH
+  if cap == "time":
+    assert (last - release) * 0.01 > CCP.C1_PA_SPOOF_MAX_FRAMES * 0.01 - 0.05
+  else:
+    assert b.speeds[last] * 3.6 >= CCP.C1_PA_SPOOF_MAX_KPH - 0.1
+  assert not b.ci.CC.c1_pa_spoof_on
+  assert_clean(b)
+
+
+@pytest.mark.parametrize("name", ["brake light", "collision warning", "camera flag A", "gas"])
+def test_spoof_stops_on_an_abort(bench, name):
+  b = bench(stage="15", spoof="28c")
+  b.released()
+  b.run(0.3)
+  assert b.spoofs
+  ABORTS[name](b)
+  assert b.run(0.15, until=lambda: b.state == "done")
+  stop = b.n
+  if name == "gas":
+    b.enabled = False  # as in test_every_abort_ends_the_window_on_both_sides
+  b.run(0.5)
+  assert not any(n > stop for n, *_ in b.spoofs)
+  assert_clean(b)
+
+
+def test_spoof_keeps_the_prep_request_but_never_against_a_braking_planner(bench):
+  b = bench(stage="15", spoof="28c")
+  b.accel = 0.
+  b.released()
+  drive = first(b, "drive")
+  b.run(0.5)
+  assert all(counts(d) >= CCP.C1_PA_PREP_REQ for n, d in b.pa_frames(drive))
+  b.accel = -0.5
+  b.run(0.1)
+  assert counts(b.pa_frames()[-1][1]) == 0
   assert_clean(b)
