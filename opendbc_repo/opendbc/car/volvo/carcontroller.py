@@ -146,6 +146,7 @@ class CarController(CarControllerBase):
     self.c1_pa_spoof_sel = "28c"  # the override spoof's signal from C1_OP_PULLAWAY_SPOOF_FLAG, read with the flags ...
     self.c1_pa_spoof = "off"  # ... and latched when a window opens
     self.c1_pa_spoof_on = False  # sending the spoof now (from the release until a bound fails, once per window)
+    self.c1_pa_spoof_wait = False  # released, but the camera still has a target: the spoof waits for it to clear
     self.c1_pa_release_frame = 0
 
   def update(self, CC, CS, now_nanos):
@@ -1076,7 +1077,7 @@ class CarController(CarControllerBase):
     if state == "done":
       carlog.warning(f"volvo_c1_pullaway end ({why}): v max {self.c1_pa_v_max * 3.6:.1f} km/h, peak request {self.c1_pa_req_peak:+d}")
       self.c1_pa_quiet_until = self.frame + CarControllerParams.C1_PA_QUIET_FRAMES
-      self.c1_pa_spoof_on = False
+      self.c1_pa_spoof_on = self.c1_pa_spoof_wait = False
       self.c1_long_was_active = False  # OP long picks up from the camera's request afterwards
     self.c1_pa_state, self.c1_pa_frame = state, self.frame
 
@@ -1118,7 +1119,7 @@ class CarController(CarControllerBase):
         return []
       self.c1_pa_cap, self.c1_pa_req, self.c1_pa_v_max, self.c1_pa_req_peak = self.c1_pa_stage, CCP.C1_PA_PREP_REQ, 0., CCP.C1_PA_PREP_REQ
       self.c1_pa_resume_frame = None
-      self.c1_pa_spoof, self.c1_pa_spoof_on = self.c1_pa_spoof_sel, False
+      self.c1_pa_spoof, self.c1_pa_spoof_on, self.c1_pa_spoof_wait = self.c1_pa_spoof_sel, False, False
       self._c1_pa_go("prep", CS, f"hold latched {(self.frame - self.c1_pa_hold_frame) * DT_CTRL:.1f} s, spoof {self.c1_pa_spoof}")
     self.c1_pa_v_max = max(self.c1_pa_v_max, CS.out.vEgo)
     since = self.frame - self.c1_pa_frame
@@ -1133,20 +1134,26 @@ class CarController(CarControllerBase):
       elif not self.c1_pa_ecm_hold:
         self._c1_pa_go("release", CS, "the ECM left its hold")
         self.c1_pa_release_frame = self.frame
-        self.c1_pa_spoof_on = self.c1_pa_spoof != "off" and self.c1_pa_cap > 0
+        self.c1_pa_spoof_wait = self.c1_pa_spoof != "off" and self.c1_pa_cap > 0
     if why is None and self.c1_pa_state == "release":
       if not getattr(CS, "c1_brake_hold", False):
         self._c1_pa_go("drive", CS, "the BCM let go")
         self.c1_pa_inc_frame = self.frame
       elif self.frame - self.c1_pa_frame > CCP.C1_PA_RELEASE_MAX_FRAMES:
         why = "no release: the BCM kept its hold"
-    if why is None and self.c1_pa_spoof_on:
+    # never while the camera has a target (0x30 8f), as volvo_c1.h: one left over from the hold may clear just after the
+    # release (route 7a w2: 63 ms), so the spoof waits for that; one that appears once it has started ends it
+    cam_target = bool(getattr(CS, "c1_cam_target", False))
+    if why is None and self.c1_pa_spoof_wait and not cam_target:
+      self.c1_pa_spoof_wait, self.c1_pa_spoof_on = False, True
+    if why is None and (self.c1_pa_spoof_on or self.c1_pa_spoof_wait):
       # the override spoof's own bounds, each inside volvo_c1.h's (its window aborts end it with the window)
       spoof_end = ("the camera cleared its stopping bit" if request_frames and not any(int(f["Byte_0"]) & 0x08 for f in request_frames) else
                    "time" if self.frame - self.c1_pa_release_frame > CCP.C1_PA_SPOOF_MAX_FRAMES else
-                   "speed" if v_kph >= CCP.C1_PA_SPOOF_MAX_KPH else None)
+                   "speed" if v_kph >= CCP.C1_PA_SPOOF_MAX_KPH else
+                   "the camera has a target" if self.c1_pa_spoof_on and cam_target else None)
       if spoof_end is not None:
-        self.c1_pa_spoof_on = False
+        self.c1_pa_spoof_on = self.c1_pa_spoof_wait = False
         carlog.warning(f"volvo_c1_pullaway spoof {self.c1_pa_spoof} end ({spoof_end}) after "
                        f"{(self.frame - self.c1_pa_release_frame) * DT_CTRL:.2f} s at {v_kph:.1f} km/h, request {self.c1_pa_req:+d}")
     if why is None and self.c1_pa_state == "drive":
@@ -1175,6 +1182,8 @@ class CarController(CarControllerBase):
           # waits for the planner. Only a planner braking a moving car in pid drops it
           floor = CCP.C1_PA_PREP_REQ if CC.hudControl.leadVisible else CCP.C1_PA_REQ_MAX
           target = max(target, min(floor, int(req_max)))
+        elif self.c1_pa_spoof_wait and not braking:
+          target = max(target, min(CCP.C1_PA_PREP_REQ, int(req_max)))  # +5 while it waits for the camera's target to clear
         # the panda times its +1 per 40 ms from the first frame that carried the last increase, so the step counts from
         # there too: timed from the increase itself, OP's next one could go out <40 ms after it (the 20 ms camera frames,
         # route 75 at 390.03/436.32: refused twice -> the panda's 50 ms gap ended the window at 2-3 km/h)

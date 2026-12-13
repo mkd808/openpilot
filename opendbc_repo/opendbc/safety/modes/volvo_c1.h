@@ -558,12 +558,15 @@ static bool volvo_c1_pa_open(void) {
 }
 
 static bool volvo_c1_pa_spoof_done = false;  // the override spoof ended in this window (latched until the next PREP)
+static bool volvo_c1_pa_spoof_started = false;  // the override spoof has been allowed in this window (see volvo_c1_cam_target)
+static bool volvo_c1_cam_target = false;  // the camera's last 0x30 has a target (ACCStatusTracking, byte 7 bit 0: 8f, not 8e)
 static uint32_t volvo_c1_pa_release_ts = 0U;  // the window's PREP -> RELEASE (the spoof's clock)
 static void volvo_c1_pa_set(uint8_t state) {
   volvo_c1_pa_state = state;
   volvo_c1_pa_ts = microsecond_timer_get();
   if (state == VOLVO_C1_PA_PREP) {
     volvo_c1_pa_spoof_done = false;
+    volvo_c1_pa_spoof_started = false;
   } else if (state == VOLVO_C1_PA_RELEASE) {
     volvo_c1_pa_release_ts = volvo_c1_pa_ts;
   } else if (state != VOLVO_C1_PA_DRIVE) {
@@ -654,14 +657,21 @@ static bool volvo_c1_pa_spoof_bounds(void) {
          (safety_get_ts_elapsed(microsecond_timer_get(), volvo_c1_pa_release_ts) <= VOLVO_C1_PA_SPOOF_MAX_US);
 }
 
+// Never while the camera has a target (0x30 8f): the override could suppress its braking for it. A target left over from
+// the hold may clear just after the release (route 7a w2: 63 ms; route 79 w1), so the spoof waits for that, its clock still
+// counted from the release; a target that appears once it has started ends it for the window
 static bool volvo_c1_pa_spoof_on(void) {
-  return !volvo_c1_pa_spoof_done && volvo_c1_pa_spoof_bounds();
+  return !volvo_c1_pa_spoof_done && volvo_c1_pa_spoof_bounds() && !volvo_c1_cam_target;
 }
 
 static void volvo_c1_pa_update(void) {
-  if (!volvo_c1_pa_spoof_done && ((volvo_c1_pa_state == VOLVO_C1_PA_RELEASE) || (volvo_c1_pa_state == VOLVO_C1_PA_DRIVE)) &&
-      !volvo_c1_pa_spoof_bounds()) {
-    volvo_c1_pa_spoof_done = true;
+  if (!volvo_c1_pa_spoof_done && ((volvo_c1_pa_state == VOLVO_C1_PA_RELEASE) || (volvo_c1_pa_state == VOLVO_C1_PA_DRIVE))) {
+    if (!volvo_c1_pa_spoof_bounds() || (volvo_c1_cam_target && volvo_c1_pa_spoof_started)) {
+      volvo_c1_pa_spoof_done = true;
+    } else if (!volvo_c1_cam_target) {
+      volvo_c1_pa_spoof_started = true;
+    } else {
+    }
   }
   if (volvo_c1_pa_open()) {
     const uint32_t in_phase = safety_get_ts_elapsed(microsecond_timer_get(), volvo_c1_pa_ts);
@@ -1066,7 +1076,8 @@ static void volvo_c1_rx_hook(const CANPacket_t *msg) {
       volvo_c1_cam_alert = true;
       volvo_c1_cam_alert_ts = microsecond_timer_get();
     }
-    // Signals: ACCStatusOnOff (bit 57), ACCStatusActive (bit 58)
+    // Signals: ACCStatusTracking (bit 56), ACCStatusOnOff (bit 57), ACCStatusActive (bit 58)
+    volvo_c1_cam_target = GET_BIT(msg, 56U);
     acc_main_on = GET_BIT(msg, 57U);
     const bool active = GET_BIT(msg, 58U);
     if (active && acc_main_on && (msg->data[3] == 0U)) {  // capture a clean active 0x30 to replay in the hold (byte4=0)
@@ -1490,6 +1501,8 @@ static safety_config volvo_c1_init(uint16_t param) {
   volvo_c1_pa_state = VOLVO_C1_PA_IDLE;
   volvo_c1_pa_last_req = 0;
   volvo_c1_pa_spoof_done = true;
+  volvo_c1_pa_spoof_started = false;
+  volvo_c1_cam_target = false;
   volvo_c1_cam_frames_clear(&volvo_c1_ecm4_frames);
   volvo_c1_cam_frames_clear(&volvo_c1_pedal_frames);
   volvo_c1_ecm4_sent = false;

@@ -1741,6 +1741,40 @@ class TestVolvoC1PullAwaySpoof(TestVolvoC1PullAway):
     self._spoof_ended()  # once per window
     self._open()
 
+  def test_waits_for_the_cameras_target_to_clear(self):
+    # route 7a w2: the target from the hold (0x30 8f) cleared 63 ms after the release. No spoof until then, not latched off,
+    # and the 2.0 s still counted from the release
+    self._arm()
+    self._run(10, expect=True)
+    self.cam[FSM0] = tracking(FSM0_ACTIVE)
+    self._run(1, expect=True)
+    self.car[0x145] = ECM3_RELEASED
+    self.spoof = '28c'
+    self._run(3, expect=True)
+    self.assertEqual([False] * 3, self.spoof_ok)
+    self.assertEqual(2, lib.safety_fwd_hook(0, ECM4))  # the camera gets the car's own frame meanwhile
+    self.car[BRAKE_MSGS] = BRAKE_NONE
+    self.cam[FSM0] = FSM0_ACTIVE
+    self._run(98, expect=True)  # 2.00 s after the release (as test_two_second_cap: 1 + 100 steps)
+    self.assertTrue(all(self.spoof_ok[3:]), self.spoof_ok)
+    self._run(1, expect=True)
+    self.assertFalse(self.spoof_ok[-1])
+    self._spoof_ended()
+    self._open()
+
+  def test_a_target_once_started_ends_it_for_the_window(self):
+    self._released()
+    self.car[BRAKE_MSGS] = BRAKE_NONE
+    self._run(5, expect=True)
+    self.assertTrue(all(self.spoof_ok))
+    self.cam[FSM0] = tracking(FSM0_ACTIVE)
+    self._run(1, expect=True)
+    self.assertFalse(self.spoof_ok[-1])
+    self.cam[FSM0] = FSM0_ACTIVE
+    self._run(5, expect=True)
+    self._spoof_ended()  # latched, though the target is gone again
+    self._open()
+
   def test_every_abort_drops_it_at_once_and_for_the_window(self):
     cases = {
       'brake light': (lambda: self.car.update({WHEELSPEED: light(True)}), lambda: self.car.update({WHEELSPEED: light(False)})),

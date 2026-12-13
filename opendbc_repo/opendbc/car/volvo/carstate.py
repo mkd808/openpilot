@@ -52,6 +52,7 @@ class CarState(CarStateBase):
     self.c1_c2_hold = False
     self.c1_tko_hold = False  # takeover PoC: OP owns ACC, the camera reports standby (CarControllerParams.C1_OP_TAKEOVER_FLAG)
     self.c1_cam_acc_active = False  # the camera's own ACCStatusActive
+    self.c1_cam_target = False  # the camera's ACCStatusTracking (0x30 byte 7 bit 0): it has a target (8f, not 8e)
     # The stock CCButtons frame as the CEM sent it (bytes 0-6), so a Resume can carry the same bytes a real press does
     self.c1_buttons_stock = None
     self.c1_lka_on = False  # dash LKA switch, CEM0 (0x210) byte 0 bit 2
@@ -198,6 +199,7 @@ class CarState(CarStateBase):
     self.c1_brake_light = bool(cp.vl["wheelspeed0"]["BrakeLight"])
     self.c1_brake_light_frames = [(bool(f["BrakeLight"]), bool(f["BrakeLightInv"])) for f in eucd_all_frames(cp, "wheelspeed0")]
     self.c1_cam_acc_active = bool(cp_cam.vl["FSM0"]["ACCStatusActive"])
+    self.c1_cam_target = bool(cp_cam.vl["FSM0"]["ACCStatusTracking"])
     acc_active = self.c1_cam_acc_active or self.c1_c2_hold or self.c1_tko_hold
     pressure_bits = bool(cp.vl["PedalandBrake"]["BrakePedalActive2"] or cp.vl["PedalandBrake"]["BrakePedalActive"])
     acc_owns_brake = volvo_c1_acc_owns_brake(brake_status, self.c1_brake_hold, acc_active)
