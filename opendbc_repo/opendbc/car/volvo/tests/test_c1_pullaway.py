@@ -13,6 +13,8 @@ from opendbc.car.volvo.volvocan import C1_FSM2_MASK
 from opendbc.safety.tests.libsafety import libsafety_py
 from opendbc.safety.tests.test_volvo_c1 import packet
 
+LongCtrlState = structs.CarControl.Actuators.LongControlState
+
 lib = libsafety_py.libsafety
 packer = CANPacker("volvo_v40_2017_pt")
 FSM2, FSM4, FSM0, FSM3, ECM3, BRAKE_MSGS, BUTTONS, WHEELSPEED = 0x160, 0x280, 0x30, 0x270, 0x145, 0x1B0, 0x10, 0xF5
@@ -98,6 +100,8 @@ class Bench:
     self.resume_at = None
     self.enabled = True
     self.accel = 1.0  # the planner's
+    self.long_state = LongCtrlState.pid  # openpilot's longitudinal controller
+    self.creep_needs_request = False  # route 79: no creep at a request of 0 with no brake pressure, idle torque once >0
     self.tx_delay_us = 0  # OP's frames reach the panda this late every other 40 ms (the car's USB/camera-frame jitter)
     self.car_160 = CAM_REQUEST  # what the car's ECM/BCM last got
     self.car_280 = CAM_MODE
@@ -164,6 +168,7 @@ class Bench:
       self.enabled = False  # openpilot follows the panda's controls (gas, the camera leaving ACC)
     cc = structs.CarControl.new_message(enabled=self.enabled, longActive=self.enabled and not self.gas)
     cc.actuators.accel = self.accel
+    cc.actuators.longControlState = self.long_state
     cc.hudControl.planAccel = self.accel
     _, sends = self.ci.apply(cc.as_reader(), nanos)
     sent_160 = sent_280 = None
@@ -221,7 +226,8 @@ class Bench:
       self.hold = False
     a = 0.
     if not self.hold:
-      a = CREEP if self.v * 3.6 < CREEP_KPH else 0.
+      drive = self.car_280[6] & 3 == 2 and self.car_280[7] > 0
+      a = CREEP if self.v * 3.6 < CREEP_KPH and (drive or not self.creep_needs_request) else 0.
       if self.car_280[6] & 3 == 2:
         a += self.car_280[7] / CCP.C1_TRACTION_GAIN
       a -= 0.05
@@ -612,7 +618,43 @@ def test_spoof_keeps_the_prep_request_but_never_against_a_braking_planner(bench)
   drive = first(b, "drive")
   b.run(0.5)
   assert all(counts(d) >= CCP.C1_PA_PREP_REQ for n, d in b.pa_frames(drive))
+  assert b.run(1., until=lambda: b.v > CCP.C1_PA_SPOOF_BRAKE_V + 0.1)
   b.accel = -0.5
   b.run(0.1)
   assert counts(b.pa_frames()[-1][1]) == 0
+  assert_clean(b)
+
+
+def test_spoof_floor_through_openpilots_stopping_state(bench):
+  # route 79: after the release openpilot stays in stopping (accel -2.0) until the planner's shouldStop flips, 0.5-1.25 s,
+  # and the car doesn't move at a request of 0. The floor must hold +5 through it, so the camera still clears in time
+  b = bench(stage="15", spoof="28c")
+  b.cam_follows_override = True
+  b.creep_needs_request = True
+  b.accel, b.long_state = -2.0, LongCtrlState.stopping
+  b.released()
+  release, drive = first(b, "release"), first(b, "drive")
+  b.run(1.25 - (b.n - release) * 0.01)  # route 79 w5, the slowest
+  assert all(counts(d) >= CCP.C1_PA_PREP_REQ for n, d in b.pa_frames(drive))
+  assert b.v > CCP.C1_PA_SPOOF_BRAKE_V  # moving on the floor alone, while openpilot still says stop
+  assert b.ci.CC.c1_pa_spoof_on and all(counts(d) >= CCP.C1_PA_PREP_REQ for n, d in b.pa_frames(drive))
+  b.accel, b.long_state = 1.0, LongCtrlState.pid
+  assert b.run(1., until=lambda: b.state == "done")
+  assert b.ended_at - release <= CCP.C1_PA_SPOOF_MAX_FRAMES  # "drives itself" inside the spoof's time
+  assert CAM_DRIVES <= b.speeds[b.ended_at - 1] * 3.6 < CCP.C1_PA_SPOOF_MAX_KPH
+  assert_clean(b)
+
+
+@pytest.mark.parametrize("state,v,keeps", [("starting", 0., True), ("stopping", 0.5, True), ("pid", 0., True), ("pid", 0.5, False)])
+def test_spoof_floor_drops_only_for_a_braking_planner_in_pid(bench, state, v, keeps):
+  b = bench(stage="15", spoof="28c")
+  b.creep_needs_request = True
+  b.accel, b.long_state = 0., LongCtrlState.pid
+  b.released()
+  if v:
+    assert b.run(1., until=lambda: b.v > v)
+  b.accel, b.long_state = -0.5, getattr(LongCtrlState, state)
+  b.run(0.05)
+  assert b.ci.CC.c1_pa_spoof_on
+  assert (counts(b.pa_frames()[-1][1]) == CCP.C1_PA_PREP_REQ) == keeps
   assert_clean(b)

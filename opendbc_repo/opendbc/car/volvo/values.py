@@ -219,6 +219,10 @@ class CarControllerParams:
   C1_PA_SPOOF_MAX_FRAMES = int(1.9 / DT_CTRL)  # after the ECM left its hold (panda 2.0 s)
   C1_PA_SPOOF_MAX_KPH = 5.5  # the camera cleared its stopping bit at 4.1-4.3 km/h with the driver's pedal (panda 6.0)
   C1_PA_SPOOF_PEDAL = 80  # 0x55 AccPedal in 0.1 %: 8.0 % (the ECM's flag came on at 0.7-8 %; panda at most 10.0 %)
+  # the spoof's +5 floor drops only for a planner braking a moving car: after the release openpilot's controller sits in
+  # stopping (accel -2.0) until shouldStop flips, 0.5-1.25 s (route 79), and that is no reason to wait
+  C1_PA_SPOOF_BRAKE_V = 0.3  # m/s
+  C1_PA_SPOOF_BRAKE_ACCEL = -0.2  # m/s^2
   C1_PA_STAGES = (0, 5, 15, 32)
   # Every limit sits inside volvo_c1.h's (VOLVO_C1_PA_*), so the panda never has to refuse one of OP's frames: the window opens
   # after a longer hold, OP gives up earlier, ramps slower and ends sooner.
