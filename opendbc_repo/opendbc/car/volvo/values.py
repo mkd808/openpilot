@@ -229,20 +229,20 @@ class CarControllerParams:
   # is bridged (volvo_c1.h fs_standstill_hold). The camera still self-faults ~90 ms after the stop; the bridge keeps the
   # brake-module latch past it. City Safety (CVM, independent module) is unaffected by the FSM state.
   C1_OP_FULLSTOP_HOLD_FLAG = "/data/volvo_c1_fullstop_hold"
-  # Takeover PoC (VolvoSafetyFlags.C1_TAKEOVER): the camera held in standby the whole drive (AEB off). Read at car start
-  # (interface.py) so the panda gets the param; the car controller then keeps the camera cancelled, tells the car ACC is
-  # active, and generates the ACC frames with the active bit set (0x160 byte 0 bit 5, 0x280 active mode/traction).
+  # Takeover PoC (VolvoSafetyFlags.C1_TAKEOVER): the camera held in standby the whole drive (AEB off). RETIRED: no toggle,
+  # its file is deleted at car start (C1_RETIRED_FLAGS) and never read; the code goes in a later commit.
   C1_OP_TAKEOVER_FLAG = "/data/volvo_c1_takeover"
-  # Pull-away test (VolvoSafetyFlags.C1_PULLAWAY, v40_pullaway_spec.md): in a camera-led no-lead stock hold OP clears the
-  # camera's 0x160 stopping bit so a Resume releases the brake module, then ramps a small drive request. Read at car start
-  # (interface.py); ignored while the takeover flag is set (the panda refuses both together).
+  # Pull-away (VolvoSafetyFlags.C1_PULLAWAY, v40_pullaway_spec.md): in a camera-led no-lead stock hold OP clears the
+  # camera's 0x160 stopping bit so a Resume releases the brake module, then ramps a small drive request while it shows the
+  # camera the ECM's override, until the camera clears its own stopping bit (~4.2 km/h) and drives itself. Read at car start
+  # (interface.py).
   C1_OP_PULLAWAY_FLAG = "/data/volvo_c1_pullaway"
-  # The bench stage (v40_pullaway_spec.md §4), the speed cap in km/h as the file's text: 0 = P1 (release only: no drive mode,
-  # the request eases to 0 and the window ends), 5 = P2, 15 = P3, 32 = P4. A missing or unknown value is P1, and turning the
-  # toggle on writes 0, so every test series starts at P1. Latched when a window opens.
+  # The stage (v40_pullaway_spec.md §4), the speed cap in km/h: 0 = P1 (release only), 5 = P2, 15 = P3, 32 = P4. Fixed at P3
+  # since routes 79/7a: the camera takes the car at ~4.2 km/h, and 15 km/h is only the window's cap should it not
+  C1_PA_STAGE = 15
+  # Retired bench stage files (the stage file and the P2/P3 toggles): deleted at car start, never read. The device's stage
+  # file said 0 (P1) under the P3 toggle, so reading it without the toggle would silently fall back to P1
   C1_OP_PULLAWAY_STAGE_FLAG = "/data/volvo_c1_pullaway_kph"
-  # Stage toggles for a drive without a laptop (parked-only rows on the vehicle page): P3 wins over P2, and either one wins
-  # over the stage file. P4 stays file-only until the P2/P3 logs show what the camera's stop bit does while OP drives.
   C1_OP_PULLAWAY_P2_FLAG = "/data/volvo_c1_pullaway_p2"
   C1_OP_PULLAWAY_P3_FLAG = "/data/volvo_c1_pullaway_p3"
   # Override spoof (routes 77/78, handoff §0.06): with no driver override the camera cancels (0x08, "lead vehicle required")
@@ -335,7 +335,11 @@ class CarControllerParams:
   # (the full-stop stages + C3 double logic), independent of the planner's stop detection. It exists to test the latch
   # deterministically: the 3 drives on 2026-12-10 never reached standstill (planner dropped the stop / driver intervened),
   # so the hold never armed. Driver-commanded, so no phantom braking; gas, brake, a lead or another double-tap ends it.
+  # RETIRED: no toggle, deleted at every car start (the tests still use it to reach OP's stop and hold)
   C1_OP_CMD_STOP_FLAG = "/data/volvo_c1_cmd_stop"
+  # the flag files of the retired test toggles, deleted at every car start (interface.py) so none lingers without a switch
+  C1_RETIRED_FLAGS = (C1_OP_TAKEOVER_FLAG, C1_OP_CMD_STOP_FLAG, C1_OP_PULLAWAY_STAGE_FLAG, C1_OP_PULLAWAY_P2_FLAG,
+                      C1_OP_PULLAWAY_P3_FLAG)
   C1_OP_NO_CLAMP_FLAG = "/data/volvo_c1_no_clamp"  # A/B test: disable only the creep clamp (does the firm end-braking make the camera fault?)
   C1_CMD_STOP_DECEL = -1.3  # m/s^2: the commanded decel on the approach (below C1_FULLSTOP_PLAN_SPEED the stop-point logic takes over)
   C1_CMD_STOP_MIN_KPH = 30.

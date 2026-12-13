@@ -33,6 +33,9 @@ HOLD, NO_HOLD = bytes.fromhex("fc00e0000000c000"), bytes.fromhex("fc00a0000000c0
 CEM_BUTTONS = [bytes.fromhex("f9b1906f00008000"), bytes.fromhex("f8b1906f00008000")]
 CREEP = 0.3  # m/s^2 idle creep in D, up to CREEP_KPH
 CREEP_KPH = 6.
+# the retired test toggles' flag files (CarControllerParams.C1_RETIRED_FLAGS)
+RETIRED = ("C1_OP_TAKEOVER_FLAG", "C1_OP_CMD_STOP_FLAG", "C1_OP_PULLAWAY_STAGE_FLAG", "C1_OP_PULLAWAY_P2_FLAG",
+           "C1_OP_PULLAWAY_P3_FLAG")
 BREAKAWAY_REQ = 6  # route 7a: at +5 in drive mode with no brake pressure the car stayed still for 0.8-1.2 s, moving from +6/+7
 
 
@@ -52,8 +55,7 @@ def counts(dat: bytes) -> int:
 
 
 class Bench:
-  def __init__(self, tmp_path, monkeypatch, stage: str | None = "0", flag=True, param=178, p2=False, p3=False,
-               spoof: str | None = "off"):
+  def __init__(self, tmp_path, monkeypatch, stage: str | None = "0", flag=True, param=178, spoof: str | None = "off"):
     spoof_path = tmp_path / "volvo_c1_pa_spoof"
     if spoof is not None:
       spoof_path.write_text(spoof)
@@ -62,15 +64,14 @@ class Bench:
     if flag:
       flag_path.touch()
     if stage is not None:
-      (tmp_path / "volvo_c1_pullaway_kph").write_text(stage)
+      monkeypatch.setattr(CCP, "C1_PA_STAGE", int(stage))  # the bench's stage; on the car always C1_PA_STAGE (15)
     monkeypatch.setattr(CCP, "C1_OP_PULLAWAY_FLAG", str(flag_path))
-    monkeypatch.setattr(CCP, "C1_OP_PULLAWAY_STAGE_FLAG", str(tmp_path / "volvo_c1_pullaway_kph"))
-    for name, on in (("C1_OP_PULLAWAY_P2_FLAG", p2), ("C1_OP_PULLAWAY_P3_FLAG", p3)):
-      monkeypatch.setattr(CCP, name, str(tmp_path / name))
-      if on:
-        (tmp_path / name).touch()
-    for name in ("C1_OP_TAKEOVER_FLAG", "C1_OP_BRAKE_FLAG", "C1_OP_STOP_BRAKE_FLAG", "C1_OP_DEEPEN_FLAG", "C1_OP_FULLSTOP_FLAG",
-                 "C1_OP_C3_FLAG", "C1_OP_FULLSTOP_HOLD_FLAG", "C1_OP_CMD_STOP_FLAG", "C1_OP_NO_CLAMP_FLAG",
+    retired = {name: str(tmp_path / name) for name in RETIRED}
+    for name, path in retired.items():
+      monkeypatch.setattr(CCP, name, path)
+    monkeypatch.setattr(CCP, "C1_RETIRED_FLAGS", tuple(retired.values()))
+    for name in ("C1_OP_BRAKE_FLAG", "C1_OP_STOP_BRAKE_FLAG", "C1_OP_DEEPEN_FLAG", "C1_OP_FULLSTOP_FLAG",
+                 "C1_OP_C3_FLAG", "C1_OP_FULLSTOP_HOLD_FLAG", "C1_OP_NO_CLAMP_FLAG",
                  "C1_OP_EARLY_CANCEL_FLAG", "C1_BRAKE_TEST_FLAG"):
       monkeypatch.setattr(CCP, name, str(tmp_path / name))  # none of the other tests' flag files
     cp = CarInterface.get_non_essential_params(CAR.VOLVO_V40)
@@ -477,22 +478,21 @@ def test_arms_once_the_cameras_flag_b_clears(bench):
   assert_clean(b)
 
 
-def test_unknown_stage_is_p1(bench):
-  b = bench(stage="40")
-  b.released()
-  b.run(2.)
-  assert all(d[6] & 3 != 2 for _, d in b.op_280)
+def test_retired_flag_files_are_deleted_at_car_start_and_never_read(bench, tmp_path):
+  for name in RETIRED:
+    (tmp_path / name).write_text("0")  # the device's stage file said 0 (P1), under the P3 toggle
+  b = bench(stage=None)
+  assert not any((tmp_path / name).exists() for name in RETIRED)  # interface.py at car start
+  assert not b.ci.CP.safetyConfigs[0].safetyParam & VolvoSafetyFlags.C1_TAKEOVER
+  for name in RETIRED:
+    (tmp_path / name).write_text("0")  # written again during the drive: still nothing
+  b.run(1.5)
+  assert b.ci.CC._c1_pullaway_flag() == (True, CCP.C1_PA_STAGE) == (True, 15)
+  assert not b.ci.CC.c1_tko_armed
 
 
-@pytest.mark.parametrize("stage,p2,p3,cap", [("0", True, False, 5), ("0", False, True, 15), ("0", True, True, 15),
-                                             ("32", True, False, 5), ("5", False, False, 5), ("0", False, False, 0)])
-def test_stage_toggles_win_over_the_stage_file(bench, stage, p2, p3, cap):
-  b = bench(stage=stage, p2=p2, p3=p3)
-  assert b.ci.CC._c1_pullaway_flag() == (True, cap)
-
-
-def test_p3_toggle_drives_within_15_kph_over_a_p1_stage_file(bench):
-  b = bench(stage="0", p3=True)
+def test_the_fixed_stage_drives_within_15_kph(bench):
+  b = bench(stage=None)
   b.released()
   b.run(13.)
   v_max = max(b.window_speeds()) * 3.6
@@ -501,8 +501,8 @@ def test_p3_toggle_drives_within_15_kph_over_a_p1_stage_file(bench):
   assert_clean(b)
 
 
-def test_stage_toggles_without_the_pull_away_flag_do_nothing(bench):
-  b = bench(flag=False, p2=True, p3=True)
+def test_no_pull_away_without_its_flag(bench):
+  b = bench(flag=False)
   assert b.ci.CC._c1_pullaway_flag() == (False, 0)
 
 

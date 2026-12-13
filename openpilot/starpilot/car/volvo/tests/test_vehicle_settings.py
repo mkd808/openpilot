@@ -31,6 +31,9 @@ def flags(monkeypatch, tmp_path):
   paths = {}
   for module in FLAG_TOGGLES:
     path = str(tmp_path / module.KEY)
+    if hasattr(module, 'FLAGS'):  # one switch for several files (op_stops_settings)
+      path = tuple(f"{path}_{i}" for i in range(len(module.FLAGS)))
+      monkeypatch.setattr(module.present, '__defaults__', (path,))
     paths[module.KEY] = path
     monkeypatch.setattr(module.enabled, '__defaults__', (path,))
     monkeypatch.setattr(module.apply, '__defaults__', (path,))
@@ -53,8 +56,7 @@ def vehicle_rows(owner, current):
 
 def test_registry_keys_and_questions():
   assert vehicle_settings.KEYS == {
-    'VolvoC1ResumeAssist', 'VolvoC1OpBraking', 'VolvoC1OpStopBraking', 'VolvoC1OpDeepen', 'VolvoC1OpFullStop', 'VolvoC1Takeover',
-    'VolvoC1PullAway', 'VolvoC1PullAwayP2', 'VolvoC1PullAwayP3', 'VolvoC1FullStopHold', 'VolvoC1CmdStop', 'VolvoC1EarlyCancel', 'VolvoNvmeStorage'}
+    'VolvoC1ResumeAssist', 'VolvoC1PullAway', 'VolvoC1OpBraking', 'VolvoC1OpStopBraking', 'VolvoC1OpStops', 'VolvoNvmeStorage'}
   assert vehicle_settings.KEYS <= VEHICLE_BOOL_KEYS
   for key in vehicle_settings.KEYS:
     on = confirmation_question(SimpleNamespace(key=key, value='On'))
@@ -89,7 +91,7 @@ def test_every_flag_toggle_round_trips_through_the_vehicle_page(flags, tmp_path)
 @needs_params
 def test_no_volvo_rows_without_alpha_long_or_on_other_cars(flags, tmp_path):
   owner, current = owner_for(tmp_path, v40_params(alpha=False))
-  assert not ({'VolvoC1CmdStop', 'VolvoC1EarlyCancel'} & set(vehicle_rows(owner, current)))
+  assert not ({'VolvoC1PullAway', 'VolvoC1OpStops'} & set(vehicle_rows(owner, current)))
   from opendbc.car.toyota.interface import CarInterface as ToyotaInterface
   from opendbc.car.toyota.values import CAR as TOYOTA
   from opendbc.car import gen_empty_fingerprint

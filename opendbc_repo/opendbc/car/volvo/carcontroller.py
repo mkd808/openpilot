@@ -399,11 +399,14 @@ class CarController(CarControllerBase):
       self.c1_deepen_armed = os.path.exists(CCP.C1_OP_DEEPEN_FLAG)
       self.c1_fs_armed = os.path.exists(CCP.C1_OP_FULLSTOP_FLAG)
       self.c1_c3_armed = os.path.exists(CCP.C1_OP_C3_FLAG)
-      self.c1_tko_armed = os.path.exists(CCP.C1_OP_TAKEOVER_FLAG)
+      self.c1_tko_armed = False  # the takeover (AEB off) is retired: never armed (C1_RETIRED_FLAGS)
       self.c1_fs_hold_armed = os.path.exists(CCP.C1_OP_FULLSTOP_HOLD_FLAG)
+      # retired too, but only its switch: its file goes at every car start (C1_RETIRED_FLAGS); the tests still use it to
+      # reach OP's stop and hold
       self.c1_cmd_stop_enabled = os.path.exists(CCP.C1_OP_CMD_STOP_FLAG)
       self.c1_no_clamp = os.path.exists(CCP.C1_OP_NO_CLAMP_FLAG)
-      self.c1_early_cancel_armed = os.path.exists(CCP.C1_OP_EARLY_CANCEL_FLAG)
+      # never the hold without the early Cancel: one switch sets both (op_stops_settings), and a stale file can't split them
+      self.c1_early_cancel_armed = os.path.exists(CCP.C1_OP_EARLY_CANCEL_FLAG) or self.c1_fs_hold_armed
       self.c1_ob_check_frame = self.frame
     self.c1_ob_stop = False
     if not (CC.longActive and not CS.out.gasPressed and not CS.out.brakePressed and not cam_brakes):
@@ -1225,22 +1228,11 @@ class CarController(CarControllerBase):
 
   @staticmethod
   def _c1_pullaway_flag():
-    """(armed, the stage's speed cap) from the flag files: the P3 toggle, else the P2 toggle, else the stage file, where an
-    unknown stage is P1 (0, release only)."""
+    """(armed, the stage's speed cap): the flag file, at the fixed C1_PA_STAGE (the retired stage files aren't read)."""
     CCP = CarControllerParams
     if not os.path.exists(CCP.C1_OP_PULLAWAY_FLAG):
       return False, 0
-    if os.path.exists(CCP.C1_OP_PULLAWAY_P3_FLAG):
-      return True, 15
-    if os.path.exists(CCP.C1_OP_PULLAWAY_P2_FLAG):
-      return True, 5
-    try:
-      with open(CCP.C1_OP_PULLAWAY_STAGE_FLAG) as f:
-        text = f.read().strip()
-    except OSError:
-      text = ""
-    stage = int(text) if text.isdigit() else 0
-    return True, stage if stage in CCP.C1_PA_STAGES else 0
+    return True, CCP.C1_PA_STAGE
 
   def _c1_resync(self, CC, CS, can_sends):
     """eucd_p3: after a scoped stop drives off, re-engage the camera's ACC above C1_RESYNC_SPEED with a Set burst, so OP
