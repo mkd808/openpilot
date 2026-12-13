@@ -679,3 +679,38 @@ def test_spoof_with_a_lead_keeps_prep_and_waits_for_the_planner(bench):
   b.run(0.5)
   assert counts(b.pa_frames()[-1][1]) > CCP.C1_PA_PREP_REQ and b.v > 0.
   assert_clean(b)
+
+
+def test_spoof_waits_for_the_cameras_target_to_clear(bench):
+  # route 7a w2: the target from the hold (0x30 8f) cleared 63 ms after the release; the spoof starts then, both sides
+  b = bench(stage="15", spoof="28c")
+  b.cam_follows_override = True
+  b.creep_needs_request = True
+  b.arm()
+  b.fsm0 = CAM_ACTIVE[:7] + bytes([CAM_ACTIVE[7] | 0x01])
+  b.run(0.5)
+  b.press_resume()
+  assert b.run(0.5, until=lambda: b.state == "release")
+  release = b.n
+  b.run(0.06)
+  assert not b.spoofs and not b.ci.CC.c1_pa_spoof_on and b.ci.CC.c1_pa_spoof_wait
+  b.fsm0 = CAM_ACTIVE
+  assert b.run(1.9, until=lambda: b.state == "done")
+  assert b.spoofs[0][0] - release >= 6
+  assert b.ended_at - release <= CCP.C1_PA_SPOOF_MAX_FRAMES and b.cam_request[0] & 0x08 == 0  # it drives itself
+  assert_clean(b)
+
+
+def test_spoof_ends_on_a_target_once_started(bench):
+  b = bench(stage="15", spoof="28c")
+  b.creep_needs_request = True
+  b.released()
+  b.run(0.2)
+  assert b.spoofs and b.ci.CC.c1_pa_spoof_on
+  b.fsm0 = CAM_ACTIVE[:7] + bytes([CAM_ACTIVE[7] | 0x01])
+  b.run(0.05)
+  stop = b.n
+  b.fsm0 = CAM_ACTIVE
+  b.run(0.5)
+  assert not b.ci.CC.c1_pa_spoof_on and not any(n > stop for n, *_ in b.spoofs)  # latched for the window
+  assert_clean(b)
