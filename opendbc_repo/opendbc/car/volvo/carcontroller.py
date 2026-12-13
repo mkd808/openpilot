@@ -117,7 +117,7 @@ class CarController(CarControllerBase):
     self.c1_pa_cap = 0
     self.c1_pa_req = 0  # OP's request in counts of 0.08 m/s^2
     self.c1_pa_sent_req = 0  # the request of OP's last 0x160 (the panda bounds the traction by it)
-    self.c1_pa_inc_frame = 0  # the frame of the last request increase
+    self.c1_pa_inc_frame = 0  # the frame of the last request increase (P2-P4: the first 0x160 that carried it)
     self.c1_pa_quiet_until = -1  # no 0x160/0x280 from OP until then, so the panda's window closes (C1_PA_QUIET_FRAMES)
     self.c1_pa_hold_frame = None  # the stock hold's rising edge
     self.c1_pa_light_frame = None  # the last 0x0F5 with the brake light on (or implausible)
@@ -1066,8 +1066,11 @@ class CarController(CarControllerBase):
         end_kph = self.c1_pa_cap - CCP.C1_PA_TAPER_KPH
         req_max = float(np.interp(v_kph, [0.5 * end_kph, end_kph], [CCP.C1_PA_REQ_MAX, 0.]))
         target = int(min(max(CC.actuators.accel / 0.08 + 1e-6, 0.), req_max))
-        if target > self.c1_pa_req and step:
-          self.c1_pa_req, self.c1_pa_inc_frame = self.c1_pa_req + 1, self.frame
+        # the panda times its +1 per 40 ms from the first frame that carried the last increase, so the step counts from
+        # there too: timed from the increase itself, OP's next one could go out <40 ms after it (the 20 ms camera frames,
+        # route 75 at 390.03/436.32: refused twice -> the panda's 50 ms gap ended the window at 2-3 km/h)
+        if target > self.c1_pa_req and step and self.c1_pa_sent_req == self.c1_pa_req:
+          self.c1_pa_req += 1
         elif target < self.c1_pa_req:
           self.c1_pa_req = target
         if v_kph >= min(self.c1_pa_cap, CCP.C1_PA_MAX_KPH) or (v_kph >= end_kph and self.c1_pa_req == 0):
@@ -1080,6 +1083,8 @@ class CarController(CarControllerBase):
     self.c1_pa_req_peak = max(self.c1_pa_req_peak, self.c1_pa_req)
     sends = [create_c1_pullaway_request(self.packer, f, self.c1_pa_req) for f in request_frames]
     if request_frames:
+      if self.c1_pa_state == "drive" and self.c1_pa_req > self.c1_pa_sent_req:
+        self.c1_pa_inc_frame = self.frame
       self.c1_pa_sent_req = self.c1_pa_req
     drive = self.c1_pa_state == "drive" and self.c1_pa_cap > 0
     accel = min(self.c1_pa_req, self.c1_pa_sent_req) * 0.08
