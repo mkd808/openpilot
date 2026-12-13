@@ -1,12 +1,12 @@
 # StarPilot
-## Volvo V40 (`c1v40`) — OpenPilot Longitudinal & Stop-and-Go Progress
+## Volvo V40 (`c1v40`) — OpenPilot Longitudinal & Stop-and-Go Progress (Try at your own risk, no warranty)
 
-**Overall Progress: `95%` Ready**
+**Overall Progress: `97%` Ready**
 
-`[███████████████████████████████████████████████░░░] 95%`
+`[████████████████████████████████████████████████░░] 97%`
 
-* **Branch:** `c1v40` (`46fbd13f89`) — Rebased on StarPilot 7.1.0
-* **Panda Firmware:** `DEV-64586335-Pf38f504f-DEBUG`
+* **Branch:** `c1v40` (`ea49ecfa9e`) — Rebased on StarPilot 7.1.0
+* **Panda Firmware:** `DEV-a366a83d`
 * **Safety Mode & Param:** `VOLVO` / `178` (`C1 + LONG + BRAKE_TEST + PULLAWAY`) with Always-On-Lateral (`alternativeExperience: 32`)
 * **ACC Health:** Zero ignition-cycle lockouts across road tests
 
@@ -18,38 +18,30 @@
 | **2. ECM Lockout Trap** | ✅ **CLEARED** | Eliminate ignition-cycle ACC faults | `+0.3 s` Early ECM Cancel beats the ECM's `2.6 s` `b9` lockout timer |
 | **3. StarPilot 7.1.0 Port (`c1v40`)** | ✅ **CLEARED** | Rebased onto `c1v40` & daily drivable | Unified V40 UI registry + ARM-built Panda firmware, `pandad`, and `aol.py` (`param 178`) |
 | **4. P1/P2 Release & Ramp Timing** | ✅ **CLEARED** | Release `BrakeHold` & step acceleration cleanly | **15/15 releases (`18–40 ms`)** + TX-timed ramp jitter fix (`58–63 ms` steps) |
-| **5. P4 Camera Override Bridge** | 🎯 **IN PROGRESS** | Bypass `0.53 m` watchdog & hand over at `~4.2 km/h` | **Armed (`28c` / `P3`)** — camera-only Bus 2 forward mask (`0x28C` b1 bit 6 / `0x55`, capped `≤ 2.0 s` / `≤ 6.0 km/h`) |
-| **6. Hands-Free Stop & Go** | 🔒 **NEXT** | Autonomous red-light stop & green-light go | Planner stop + automatic green-light pull-away + consolidated daily-driver UI |
+| **5. Camera Override Bridge (`0x28C`)** | ✅ **CLEARED** | Bypass `0.53 m` watchdog & hand over at `~4.1 km/h` | **3/3 hands-off passes in Route `7a`** via Bus 2 `0x28C` b1 bit 6 mask (`≤ 2.0 s` / `≤ 6.0 km/h`), now upgraded with immediate `+5 -> +12` launch ramp + `0x30 8f` target guard (`DEV-a366a83d`) |
+| **6. Daily-Driver UI & Auto Green-Light** | 🎯 **IN PROGRESS** | Clean 6-switch UI + autonomous green-light go | UI consolidated (`3c20db2136`); **green-light shadow logger (`ea49ecfa9e`) active** — validating ~20 real lights against `qcamera` before enabling actuation |
 
-
-### Current Toggle Setup (`P3` Testing)
-
-> **Important:** Do **not** toggle **Pull-away from a hold (test)** OFF and ON before your `P2` drive—doing so resets `/data/volvo_c1_pullaway_kph` back to `0` (`P1`).
+### Current Daily-Driver Toggle Setup (`c1v40` @ `ea49ecfa9e`)
 
 | Toggle | Current State | Purpose |
 | :--- | :---: | :--- |
 | **Alpha Longitudinal** | **ON** | Enables openpilot longitudinal control (`param 178`). |
-| **Resume Assist** | **ON** | Auto-resumes behind departing lead cars (automatically yields while pull-away is armed). |
-| **OP Braking (behind a lead)** | **ON** | Smooth deceleration behind radar leads above 20 km/h. |
-| **OP Braking for stops (test)** | **ON** | Slows for stop signs and red lights via StarPilot's planner. |
-| **OP brakes harder than ACC (test)** | **ON** | Allows firmer braking (up to `-2.0 m/s²`) when required. |
-| **OP full stop (test)** | **ON** | Brings the vehicle to a complete `0 km/h` standstill. |
-| **OP full stop HOLD — AEB on (test)** | **ON** | Bridges standstill holds while keeping City Safety / AEB active. |
-| **Early ECM Cancel after the hold (test)** | **ON** | Sends virtual `Cancel` `+0.3 s` after latch so the ECM exits cleanly before its `2.6 s` `b9` lockout timer. |
-| **Pull-away from a hold (test)** | **ON** (`P3: 12 km/h`) | Clears `0x160` stopping bit (`b0 bit3`) and ramps acceleration up to `5 km/h` on `Resume` with no lead ahead. |
-| **Commanded stop — LKA double-tap (test)** | **OFF** *(optional)* | Deterministic manual stop trigger; keep OFF during `P3` open-lot testing to avoid accidental triggers. |
-| **ACC takeover — AEB OFF (test)** | **OFF** *(locked)* | Obsolete whole-drive takeover; mutually exclusive with pull-away. |
+| **Resume Assist** | **ON** | Auto-resumes behind departing lead cars (yields automatically while no-lead pull-away is armed). |
+| **Pull-away with no car ahead** | **ON** (`15 km/h` / `28c`) | Releases `BrakeHold` on `Resume` and bridges `0 → ~4.1 km/h` via Bus 2 `0x28C` mask until stock ACC takes over (`volvo_pullaway_shadow` logs green-light readiness). |
+| **OP Braking** | **ON** | Smooth deceleration behind radar leads above 20 km/h. |
+| **OP Braking for stops** | **ON** | Slows for stop signs and red lights via StarPilot's planner. |
+| **OP stops and holds at a stop** | **ON** | Unified stop-and-go stack: full stop + AEB-active hold + coupled Early ECM Cancel (`+0.3 s`) + firmer braking authority. |
+| **NVMe** | **OFF** *(optional)* | Logs routes to internal storage when disabled to reduce heat and power draw. |
 
-### Next Steps (`P3` → `P4` → Daily-Driver Consolidation)
+### Final Steps (`97% → 100%`)
 
-1. **Run `P3` (`12 km/h` Open-Lot Test):**
-   * On a level stretch with **≥ 30 m clear ahead** (`0x30 8e`), hold brake + press `Set` at `0 km/h` → release brake → wait **≥ 3 s** for `PREP` to arm → press `Resume` → let the car accelerate up to `5 km/h` → brake to a stop (repeat 3 times, rolling `> 6 km/h` between attempts to re-arm).
-   * Inspect `rlog` to verify whether the camera clears its raw `0x160` `stop` bit while rolling.
-2. **Step Up to `P3` (`15 km/h`) & `P4` (`32 km/h`):**
-   * Bump `/data/volvo_c1_pullaway_kph` to `15` then `32` once handback behavior is verified.
-3. **Wire Autonomous Green-Light Trigger & Consolidate UI:**
-   * Connect green-light / planner departure (`departureAlertKind == 1`) to trigger pull-away automatically without pressing `Resume`.
-   * Collapse the 9 individual test toggles down into two clean switches (**OP Stop-and-Go** + **Resume Assist & Green-Light Auto-Go**) and remove `ACC takeover — AEB OFF`.
+1. **Verify Immediate `+5 -> +12` Launch Ramp (`3×` Hands-Off `Resume`):**
+   * Confirm the updated launch ramp (`416702a3a1`) cuts release-to-clear time from `1.5–1.9 s` down to `~1.0–1.2 s` with generous margin.
+2. **Collect ~20 Real Traffic Lights in Shadow Mode (`volvo_pullaway_shadow`):**
+   * Drive normally through daily traffic lights while `VolvoPullawayAuto` logs `would_go` events; review against `qcamera` to confirm zero false positives at give-ways or stop signs.
+3. **Flip Green-Light Actuation ON (`100%` Hands-Free Stop & Go):**
+   * Enable automatic `Resume` dispatch on verified green lights so red-light stops and green-light launches run completely hands- and feet-free.
+
 
 
 ---
