@@ -31,6 +31,7 @@ from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.lateral_controller_factory import create_lateral_controller
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
 from openpilot.selfdrive.controls.lib.volvo_resume_shadow import ResumeAssistFlag, VolvoResumeShadow
+from openpilot.selfdrive.controls.lib.volvo_pullaway_shadow import VolvoPullawayShadow
 from openpilot.selfdrive.controls.lib.volvo_stop_shadow import VolvoStopShadow
 from openpilot.selfdrive.controls.lib import volvo_stop_braking, volvo_signals
 from openpilot.starpilot.model_geometry import standstill_clear_horizon
@@ -150,6 +151,8 @@ class Controls:
     self.volvo_full_stop_flag = ResumeAssistFlag(VolvoCCP.C1_OP_FULLSTOP_FLAG)
     # Step 5 shadow (see volvo_stop_shadow.py): where the model would stop for a light or a sign, logged only
     self.volvo_stop_shadow = VolvoStopShadow() if volvo_v40 else None
+    # Green-light pull-away shadow (see volvo_pullaway_shadow.py): when an automatic pull-away would go, logged only
+    self.volvo_pullaway_shadow = VolvoPullawayShadow() if volvo_v40 else None
 
     services = [
       'lateralDelay',
@@ -919,6 +922,26 @@ class Controls:
       cloudlog.exception("volvo_stop_shadow failed, disabled")
       self.volvo_stop_shadow = None
 
+  def update_volvo_pullaway_shadow(self, CS):
+    try:
+      name = 'starpilotLongitudinalPlan'
+      fresh = self.sm.seen[name] and time.monotonic() - self.sm.recv_time[name] < 0.25
+      lead = self.sm['radarState'].leadOne if self.sm.seen['radarState'] else None
+      lead_present = bool(lead is not None and lead.present)
+      dms = self.sm['driverMonitoringState']
+      resume_pressed = any(be.type == car.CarState.ButtonEvent.Type.resumeCruise and be.pressed for be in CS.buttonEvents)
+      for event in self.volvo_pullaway_shadow.update(time.monotonic(), bool(CS.standstill and CS.cruiseState.enabled),
+                                                     bool(fresh and self.sm[name].departureAlertKind == 1), lead_present,
+                                                     float(lead.dRel) if lead_present else 0., bool(CS.brakePressed),
+                                                     bool(CS.gasPressed), not dms.isDistracted, resume_pressed,
+                                                     bool(CS.cruiseState.enabled)):
+        event['radar'] = bool(lead_present and lead.radar)
+        cloudlog.info("volvo_pullaway_shadow " + json.dumps(event))
+    except Exception:
+      # logging only: a bug here must never disturb the controls loop
+      cloudlog.exception("volvo_pullaway_shadow failed, disabled")
+      self.volvo_pullaway_shadow = None
+
   def update_volvo_resume(self, CC, CS):
     # V40: OP's planner does not drive, so its shouldStop says nothing about stock ACC. Resume only on the radar-based
     # request, and only with the flag file on. The car side and volvo_c1.h gate it again.
@@ -967,6 +990,8 @@ class Controls:
       self.update_volvo_resume(CC, CS)
     if getattr(self, 'volvo_stop_shadow', None) is not None:
       self.update_volvo_stop_shadow(CS)
+    if getattr(self, 'volvo_pullaway_shadow', None) is not None:
+      self.update_volvo_pullaway_shadow(CS)
 
     hudControl = CC.hudControl
     hudControl.setSpeed = float(CS.vCruiseCluster * CV.KPH_TO_MS)
