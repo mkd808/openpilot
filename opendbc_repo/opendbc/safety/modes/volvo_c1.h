@@ -1,5 +1,11 @@
 #pragma once
 #include "opendbc/safety/declarations.h"
+// The V40 powertrain bus is bus 0 and its forward-camera bus is bus 2; bus 1 is unused by this port.
+// 7.1.2 names them VOLVO_C1_PT_BUS / VOLVO_C1_CAM_BUS. The C1 code here still uses VOLVO_MAIN_BUS / VOLVO_PARTY_BUS,
+// which volvo_cma.h (included after this file) redefines as exactly `0U` / `2U`. Keep both, and keep these literal:
+// a different token sequence (even VOLVO_C1_PT_BUS) is a redefinition error under -Werror.
+#define VOLVO_C1_PT_BUS 0U  // powertrain bus
+#define VOLVO_C1_CAM_BUS 2U  // forward-camera bus
 #define VOLVO_C1_BUTTONS 0x10U
 #define VOLVO_C1_FSM_0 0x30U
 #define VOLVO_C1_FSM_1 0xD0U
@@ -18,12 +24,7 @@
 #define VOLVO_C1_PARAM_TAKEOVER 64U  // PoC, with BRAKE_TEST: the camera held in standby the whole drive (AEB OFF), OP owns ACC
 #define VOLVO_C1_PARAM_PULLAWAY 128U  // test, with BRAKE_TEST and not TAKEOVER: OP's drive-off from a camera-led no-lead hold
 #define VOLVO_C1_BRAKE_LIGHT 0xF5U  // wheelspeed0: byte 3 bit 7 = BrakeLight, bit 6 its inverse
-// The V40 powertrain bus is bus 0 and its forward-camera bus is bus 2; bus 1 is unused by this port.
-// 7.1.2 names them VOLVO_C1_PT_BUS / VOLVO_C1_CAM_BUS. The C1 code here still uses VOLVO_MAIN_BUS / VOLVO_PARTY_BUS,
-// which volvo_cma.h (included after this file) redefines as exactly `0U` / `2U`. Keep both, and keep these literal:
-// a different token sequence (even VOLVO_C1_PT_BUS) is a redefinition error under -Werror.
-#define VOLVO_C1_PT_BUS 0U  // powertrain bus
-#define VOLVO_C1_CAM_BUS 2U  // forward-camera bus
+#define VOLVO_C1_ECM4 0x28CU  // ECM4: byte 1 bit 6 = the ECM's driver override (pedal demand above ACC's, routes 77/78)
 #define VOLVO_MAIN_BUS 0U
 #define VOLVO_PARTY_BUS 2U
 #define VOLVO_C1_ANGLE_DEG_TO_CAN 22.753128F
@@ -556,9 +557,19 @@ static bool volvo_c1_pa_open(void) {
          (volvo_c1_pa_state == VOLVO_C1_PA_DRIVE);
 }
 
+static bool volvo_c1_pa_spoof_done = false;  // the override spoof ended in this window (latched until the next PREP)
+static uint32_t volvo_c1_pa_release_ts = 0U;  // the window's PREP -> RELEASE (the spoof's clock)
 static void volvo_c1_pa_set(uint8_t state) {
   volvo_c1_pa_state = state;
   volvo_c1_pa_ts = microsecond_timer_get();
+  if (state == VOLVO_C1_PA_PREP) {
+    volvo_c1_pa_spoof_done = false;
+  } else if (state == VOLVO_C1_PA_RELEASE) {
+    volvo_c1_pa_release_ts = volvo_c1_pa_ts;
+  } else if (state != VOLVO_C1_PA_DRIVE) {
+    volvo_c1_pa_spoof_done = true;
+  } else {
+  }
 }
 
 static bool volvo_c1_kph_at_least(float kph) {
@@ -613,7 +624,45 @@ static void volvo_c1_pa_end(void) {
   volvo_c1_op_mode_sent = false;
 }
 
+// Override spoof (routes 77/78): with its stopping bit set and no driver override, the camera cancels (0x30 byte 3 0x08,
+// "Below 30 km/h, lead vehicle required") once the car has rolled ~0.5 m; with the driver's pedal it clears its own
+// stopping bit at ~4.2 km/h and drives on to the set speed. So from the ECM's release OP may show the CAMERA ONLY (bus 2)
+// the ECM's 0x28C with the override bit set or its 0x55 with a small pedal, every other byte the car's own frame from the
+// last 100 ms. The car (bus 0) never sees a modified frame. Once per window, until the camera clears its stopping bit,
+// VOLVO_C1_PA_SPOOF_MAX_US after the release or VOLVO_C1_PA_SPOOF_MAX_KPH, and off for good on any failed condition.
+#define VOLVO_C1_PA_SPOOF_MAX_US 2000000U
+#define VOLVO_C1_PA_SPOOF_MAX_KPH 6.0f
+#define VOLVO_C1_PA_SPOOF_PEDAL_MAX 100U  // 10.0 % (0x55 AccPedal, 0.1 %)
+static VolvoC1CamFrames volvo_c1_ecm4_frames;
+static VolvoC1CamFrames volvo_c1_pedal_frames;
+static bool volvo_c1_ecm4_sent = false;
+static uint32_t volvo_c1_ecm4_ts = 0U;
+static bool volvo_c1_pedal_sent = false;
+static uint32_t volvo_c1_pedal_ts = 0U;
+
+// the camera's latest 0x160 is fresh and has its stopping bit (byte 0 bit 3)
+static bool volvo_c1_cam_stopping(void) {
+  const uint8_t last = (volvo_c1_cam_request.index + VOLVO_C1_CAM_FRAMES - 1U) % VOLVO_C1_CAM_FRAMES;
+  return volvo_c1_cam_frame_fresh(&volvo_c1_cam_request, last) && ((volvo_c1_cam_request.data[last][0] & 0x08U) != 0U);
+}
+
+// every bound but the latch: released (RELEASE or DRIVE), the camera still stopping and calm, no warning, no brake light
+static bool volvo_c1_pa_spoof_bounds(void) {
+  const bool released = (volvo_c1_pa_state == VOLVO_C1_PA_RELEASE) || (volvo_c1_pa_state == VOLVO_C1_PA_DRIVE);
+  return volvo_c1_pullaway && released && volvo_c1_cam_stopping() && !volvo_c1_cam_hydraulic() && volvo_c1_pa_cam_calm() &&
+         !volvo_c1_cam_alert_active() && !volvo_c1_brake_light_recent() && !volvo_c1_kph_at_least(VOLVO_C1_PA_SPOOF_MAX_KPH) &&
+         (safety_get_ts_elapsed(microsecond_timer_get(), volvo_c1_pa_release_ts) <= VOLVO_C1_PA_SPOOF_MAX_US);
+}
+
+static bool volvo_c1_pa_spoof_on(void) {
+  return !volvo_c1_pa_spoof_done && volvo_c1_pa_spoof_bounds();
+}
+
 static void volvo_c1_pa_update(void) {
+  if (!volvo_c1_pa_spoof_done && ((volvo_c1_pa_state == VOLVO_C1_PA_RELEASE) || (volvo_c1_pa_state == VOLVO_C1_PA_DRIVE)) &&
+      !volvo_c1_pa_spoof_bounds()) {
+    volvo_c1_pa_spoof_done = true;
+  }
   if (volvo_c1_pa_open()) {
     const uint32_t in_phase = safety_get_ts_elapsed(microsecond_timer_get(), volvo_c1_pa_ts);
     const bool prep = volvo_c1_pa_state == VOLVO_C1_PA_PREP;
@@ -688,6 +737,33 @@ static bool volvo_c1_pa_mode_ok(const CANPacket_t *msg) {
     }
   }
   return ok;
+}
+
+// The override spoof's copy for the camera (bus 2 only): one of the car's 0x28C from the last 100 ms with only byte 1 bit 6
+// set, or one of its 0x55 with only AccPedal (byte 1 bits 1-0, byte 2) replaced by at most VOLVO_C1_PA_SPOOF_PEDAL_MAX
+static bool volvo_c1_pa_spoof_tx_ok(const CANPacket_t *msg) {
+  const bool ecm4 = msg->addr == VOLVO_C1_ECM4;
+  const VolvoC1CamFrames *frames = ecm4 ? &volvo_c1_ecm4_frames : &volvo_c1_pedal_frames;
+  const unsigned int pedal = (((unsigned int)msg->data[1] & 0x3U) << 8U) | (unsigned int)msg->data[2];
+  bool ok = false;
+  for (uint8_t i = 0U; (msg->bus == VOLVO_PARTY_BUS) && volvo_c1_pa_spoof_on() && (i < VOLVO_C1_CAM_FRAMES); i++) {
+    if (volvo_c1_cam_frame_fresh(frames, i)) {
+      const uint8_t *car = frames->data[i];
+      bool same = true;
+      for (uint8_t byte = 0U; byte < 8U; byte++) {
+        if (ecm4) {
+          same = same && (msg->data[byte] == ((byte == 1U) ? (uint8_t)(car[1] | 0x40U) : car[byte]));
+        } else if (byte == 1U) {
+          same = same && ((msg->data[1] & 0xFCU) == (car[1] & 0xFCU));
+        } else if (byte != 2U) {
+          same = same && (msg->data[byte] == car[byte]);
+        } else {
+        }
+      }
+      ok = ok || same;
+    }
+  }
+  return ok && (ecm4 || (pedal <= VOLVO_C1_PA_SPOOF_PEDAL_MAX));
 }
 
 // Ends the hold for good (and the controls with it, the camera being in standby) once a condition fails
@@ -949,6 +1025,9 @@ static void volvo_c1_rx_hook(const CANPacket_t *msg) {
     if (msg->addr == VOLVO_C1_PEDAL_AND_BRAKE) {
       const unsigned int gas_raw = (((unsigned int)msg->data[1] & 0x3U) << 8U) | (unsigned int)msg->data[2];
       gas_pressed = gas_raw > 50U;  // DBC factor 0.1: greater than 5 percent
+      if (volvo_c1_pullaway && (GET_LEN(msg) == 8U)) {
+        volvo_c1_cam_frames_store(&volvo_c1_pedal_frames, msg);  // the override spoof's template
+      }
       volvo_c1_pressure_bits = GET_BIT(msg, 24U) || GET_BIT(msg, 38U);
       volvo_c1_update_brake_pressed();
     }
@@ -1051,6 +1130,9 @@ static void volvo_c1_optional_rx(const CANPacket_t *msg) {
       }
       if (msg->addr == VOLVO_C1_ECM7) {
         volvo_c1_cam_frames_store(&volvo_c1_ecm7_frames, msg);
+      }
+      if (volvo_c1_pullaway && (msg->addr == VOLVO_C1_ECM4)) {
+        volvo_c1_cam_frames_store(&volvo_c1_ecm4_frames, msg);
       }
       if (msg->addr == VOLVO_C1_ECM3) {
         volvo_c1_cam_frames_store(&volvo_c1_ecm3_frames, msg);
@@ -1347,6 +1429,18 @@ static bool volvo_c1_tx_hook(const CANPacket_t *msg) {
       volvo_c1_op_mode_ts = microsecond_timer_get();
     }
   }
+  if ((msg->addr == VOLVO_C1_ECM4) || (msg->addr == VOLVO_C1_PEDAL_AND_BRAKE)) {
+    // the override spoof, to the camera only (the TX list has no bus 0 entry for either)
+    tx &= (msg->bus == VOLVO_PARTY_BUS) && volvo_c1_long_allowed() && volvo_c1_pa_spoof_tx_ok(msg);
+    if (tx && (msg->addr == VOLVO_C1_ECM4)) {
+      volvo_c1_ecm4_sent = true;
+      volvo_c1_ecm4_ts = microsecond_timer_get();
+    }
+    if (tx && (msg->addr == VOLVO_C1_PEDAL_AND_BRAKE)) {
+      volvo_c1_pedal_sent = true;
+      volvo_c1_pedal_ts = microsecond_timer_get();
+    }
+  }
   return tx;
 }
 
@@ -1376,12 +1470,17 @@ static bool volvo_c1_fwd_hook(int bus_num, int addr) {
   const bool fsm5_masked = ((unsigned int)bus_num == VOLVO_PARTY_BUS) && ((unsigned int)addr == VOLVO_C1_FSM_5) &&
                            volvo_c1_brake_test && volvo_c1_fsm5_mask_on() &&
                            volvo_c1_recent(volvo_c1_fsm5_sent, volvo_c1_fsm5_ts, VOLVO_C1_FSM5_MAX_GAP_US);
+  // the override spoof: the car's own 0x28C/0x55 held back from the camera only while the spoof is on and OP sends that
+  // frame's copy, so the real one gets through again the moment any bound fails
+  const bool spoofed = ((unsigned int)bus_num == VOLVO_MAIN_BUS) && volvo_c1_pa_spoof_on() &&
+                       ((((unsigned int)addr == VOLVO_C1_ECM4) && volvo_c1_recent(volvo_c1_ecm4_sent, volvo_c1_ecm4_ts, VOLVO_C1_OP_FRAME_MAX_GAP_US * 2U)) ||
+                        (((unsigned int)addr == VOLVO_C1_PEDAL_AND_BRAKE) && volvo_c1_recent(volvo_c1_pedal_sent, volvo_c1_pedal_ts, VOLVO_C1_OP_FRAME_MAX_GAP_US)));
   if (volvo_c1_cam_alert_active() && ((op_sends && ((unsigned int)bus_num == VOLVO_PARTY_BUS)) || relayed_brake || relayed_fsm0)) {
     return false;  // the collision warning lockout: the camera's frames and the car's 0x1B0 always get through
   }
   // in the ECM-led exit OP's 0x160/0x280 keep the camera's standby frames off the car without controls
   return (((unsigned int)bus_num == VOLVO_PARTY_BUS) && op_sends && (volvo_c1_long_allowed() || volvo_c1_ecm_exit_on())) ||
-         relayed_brake || relayed_fsm0 || relayed_buttons || c3_ecm || fsm3_masked || fsm5_masked;
+         relayed_brake || relayed_fsm0 || relayed_buttons || c3_ecm || fsm3_masked || fsm5_masked || spoofed;
 }
 static safety_config volvo_c1_init(uint16_t param) {
   volvo_c1_long = GET_FLAG(param, VOLVO_C1_PARAM_LONG);
@@ -1390,6 +1489,11 @@ static safety_config volvo_c1_init(uint16_t param) {
   volvo_c1_pullaway = volvo_c1_brake_test && GET_FLAG(param, VOLVO_C1_PARAM_PULLAWAY) && !volvo_c1_takeover;
   volvo_c1_pa_state = VOLVO_C1_PA_IDLE;
   volvo_c1_pa_last_req = 0;
+  volvo_c1_pa_spoof_done = true;
+  volvo_c1_cam_frames_clear(&volvo_c1_ecm4_frames);
+  volvo_c1_cam_frames_clear(&volvo_c1_pedal_frames);
+  volvo_c1_ecm4_sent = false;
+  volvo_c1_pedal_sent = false;
   volvo_c1_brake_light_seen = false;
   volvo_c1_brake_light_on = false;
   volvo_c1_cam_clean_raw = false;
@@ -1471,6 +1575,8 @@ static safety_config volvo_c1_init(uint16_t param) {
     {VOLVO_C1_ECM3, VOLVO_PARTY_BUS, 8, .check_relay = false},
     {VOLVO_C1_FSM_3, VOLVO_MAIN_BUS, 8, .check_relay = false},
     {VOLVO_C1_FSM_5, VOLVO_MAIN_BUS, 8, .check_relay = false},
+    {VOLVO_C1_ECM4, VOLVO_PARTY_BUS, 8, .check_relay = false},
+    {VOLVO_C1_PEDAL_AND_BRAKE, VOLVO_PARTY_BUS, 8, .check_relay = false},
   };
   static RxCheck volvo_c1_rx_checks[] = {
     {.msg = {{VOLVO_C1_PSCM_1, VOLVO_MAIN_BUS, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},

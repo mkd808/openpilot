@@ -64,6 +64,8 @@ class CarState(CarStateBase):
     self.c1_ecm_acc_frames = []  # the ECM's ACC and ECM7 frames since the last update (C3)
     self.c1_ecm7_frames = []
     self.c1_ecm3_frames = []  # the ECM's ECM3 (0x145) frames since the last update (C3: hides the standstill-hold flag)
+    self.c1_ecm4_frames = []  # the ECM's 0x28C and 0x55 frames since the last update (the pull-away's override spoof)
+    self.c1_pedal_frames = []
     self.c1_fsm3_frames = []  # every camera FSM3 (0x270) since the last update (the FSM3 cancel mask)
     self.c1_fsm5_frames = []  # every camera FSM5 (0x355) since the last update (the FSM5 active replay)
     self.c1_acc_brake_age = C1_ACC_BRAKE_GRACE_FRAMES + 1  # frames since ACC last owned the brake
@@ -264,6 +266,8 @@ class CarState(CarStateBase):
       self.c1_ecm_acc_frames = eucd_all_frames(cp, "ACC")  # C3 (CarControllerParams.C1_OP_C3_FLAG)
       self.c1_ecm7_frames = eucd_all_frames(cp, "ECM7")
       self.c1_ecm3_frames = eucd_all_frames(cp, "ECM3")
+      self.c1_ecm4_frames = eucd_all_frames(cp, "ECM4")  # the pull-away's override spoof (C1_OP_PULLAWAY_SPOOF_FLAG)
+      self.c1_pedal_frames = eucd_all_frames(cp, "PedalandBrake")
       self.c1_fsm3_frames = eucd_all_frames(cp_cam, "FSM3")
       self.c1_fsm5_frames = eucd_all_frames(cp_cam, "FSM5")
 
@@ -311,6 +315,7 @@ class CarState(CarStateBase):
           ("ACC", 17),
           ("ECM7", float("nan")),  # C3 only: optional, it never invalidates CAN
           ("ECM3", float("nan")),  # C3 only: hides the standstill-hold flag (0x145 byte0); never invalidates CAN
+          ("ECM4", float("nan")),  # the pull-away's override spoof (0x28C byte 1 bit 6); never invalidates CAN
           ("MiscCarInfo", 25),
           ("CEM0", 40),
           ("wheelspeed0", float("nan")),  # the brake light only (early ECM hand-back): optional, never invalidates CAN

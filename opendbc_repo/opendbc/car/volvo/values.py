@@ -245,6 +245,16 @@ class CarControllerParams:
   # over the stage file. P4 stays file-only until the P2/P3 logs show what the camera's stop bit does while OP drives.
   C1_OP_PULLAWAY_P2_FLAG = "/data/volvo_c1_pullaway_p2"
   C1_OP_PULLAWAY_P3_FLAG = "/data/volvo_c1_pullaway_p3"
+  # Override spoof (routes 77/78, handoff §0.06): with no driver override the camera cancels (0x08, "lead vehicle required")
+  # after ~0.5 m rolled under its stopping bit; with the pedal it clears that bit at ~4.2 km/h and drives itself. From the
+  # release OP shows the camera only (bus 2) the ECM's override: the file's text picks the signal for the A/B bench test,
+  # "28c" (0x28C byte 1 bit 6, the ECM's flag) or "55" (0x55 AccPedal at C1_PA_SPOOF_PEDAL), "off" none. Missing = "28c".
+  # Latched when a window opens; any change needs no firmware build (volvo_c1.h allows either).
+  C1_OP_PULLAWAY_SPOOF_FLAG = "/data/volvo_c1_pa_spoof"
+  C1_PA_SPOOFS = ("28c", "55", "off")
+  C1_PA_SPOOF_MAX_FRAMES = int(1.9 / DT_CTRL)  # after the ECM left its hold (panda 2.0 s)
+  C1_PA_SPOOF_MAX_KPH = 5.5  # the camera cleared its stopping bit at 4.1-4.3 km/h with the driver's pedal (panda 6.0)
+  C1_PA_SPOOF_PEDAL = 80  # 0x55 AccPedal in 0.1 %: 8.0 % (the ECM's flag came on at 0.7-8 %; panda at most 10.0 %)
   C1_PA_STAGES = (0, 5, 15, 32)
   # Every limit sits inside volvo_c1.h's (VOLVO_C1_PA_*), so the panda never has to refuse one of OP's frames: the window opens
   # after a longer hold, OP gives up earlier, ramps slower and ends sooner.
