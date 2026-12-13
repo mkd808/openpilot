@@ -1721,6 +1721,7 @@ def tko_step(drive, standby=True, **kwargs):
                     request=kwargs.pop("request", FSM2_STANDBY), **kwargs)
 
 
+@pytest.mark.skip(reason="the takeover (AEB off) is retired: never armed; deleted with its code")
 def test_scoped_takeover_at_a_low_speed_stop(takeover_flags):
   # eucd_p3: scoped arms while the camera is still active, approaching a stop below 25 km/h, then cancels it
   drive = Drive(param=50 | 64)
@@ -1745,6 +1746,7 @@ def test_scoped_takeover_not_above_25_kmh(takeover_flags):
   assert not [d for a, d, b in drive.cancels if b == 2 and d[7] == 0x10]
 
 
+@pytest.mark.skip(reason="the takeover (AEB off) is retired: never armed; deleted with its code")
 def test_takeover_brakes_and_stops(takeover_flags):
   drive = Drive(param=50 | 64)
   tko_step(drive, standby=False, v_ego=6., accel=-1.5, stop_braking=True, stop_decel=1.5)
@@ -1761,6 +1763,7 @@ def test_takeover_off_leaves_it_alone(fullstop_flags):
   assert not drive.cc.c1_tko_armed and not (out[FSM2][0] & 0x20)
 
 
+@pytest.mark.skip(reason="the takeover (AEB off) is retired: never armed; deleted with its code")
 def test_takeover_enters_the_hold_not_the_handoff(takeover_flags):
   # with the camera standby, OP owns braking and the standstill enters the hold (stopping bit), not the handoff
   drive = Drive(param=50 | 64)
@@ -1776,6 +1779,7 @@ def test_takeover_enters_the_hold_not_the_handoff(takeover_flags):
   assert drive.cc.c1_fs_stage == 3 and not drive.cc.c1_handoff  # the hold path, not stage 5
 
 
+@pytest.mark.skip(reason="the takeover (AEB off) is retired: never armed; deleted with its code")
 def test_resync_sends_set_above_30_after_a_scoped_stop(takeover_flags):
   # eucd_p3: after a scoped stop drives off, OP sends the camera a Set above 30 km/h to re-engage it
   drive = Drive(param=50 | 64)
@@ -1800,6 +1804,7 @@ def test_resync_sends_set_above_30_after_a_scoped_stop(takeover_flags):
   assert drive.cc.c1_resync_frame is None
 
 
+@pytest.mark.skip(reason="the takeover (AEB off) is retired: never armed; deleted with its code")
 def test_takeover_replays_captured_active_template(takeover_flags):
   # eucd_p3: in the standby hold OP replays the camera's captured ACTIVE 0x160 (byte 0 0xb0) not the standby one (0x90)
   drive = Drive(param=50 | 64)
@@ -2328,6 +2333,22 @@ def test_early_cancel_gives_up_while_the_ecm_keeps_acc(early_cancel_flag):
     tick(ecm3=ECM3_ENGAGED_60, **EC_HOLD)
     sent += bool(car_cancels(drive))
   assert sent == CCP.C1_EARLY_CANCEL_MAX_FRAMES and drive.cc.c1_ec_done  # ends by latch +0.8 s, before the camera's ~1.2 s
+
+
+def test_full_stop_hold_always_brings_the_early_cancel(monkeypatch):
+  # one switch sets both (op_stops_settings), and the hold without its early Cancel is never armed, even from a stale file
+  import opendbc.car.volvo.carcontroller as carcontroller
+  flags = (CarControllerParams.C1_OP_CMD_STOP_FLAG, CarControllerParams.C1_OP_FULLSTOP_HOLD_FLAG)  # no early-Cancel file
+  monkeypatch.setattr(carcontroller.os.path, "exists", lambda path: path in flags)
+  drive = Drive(param=50)
+  tick = clock(drive)
+  stopped_for_the_latch(drive, tick)
+  assert drive.cc.c1_fs_hold_armed and drive.cc.c1_early_cancel_armed
+  sent = 0
+  for _ in range(CarControllerParams.C1_EARLY_CANCEL_DELAY_FRAMES + 20):
+    tick(ecm3=ECM3_ENGAGED_60, **EC_HOLD)
+    sent += bool(car_cancels(drive))
+  assert sent
 
 
 def test_no_early_cancel_after_the_drivers_brake_light(early_cancel_flag):

@@ -59,12 +59,15 @@ class CarInterface(CarInterfaceBase):
     if c1 and alpha_long:
       # brake-test branch: panda also allows OP's own light braking, used only by the button-triggered test
       safety_param |= VolvoSafetyFlags.C1_LONG.value | VolvoSafetyFlags.C1_BRAKE_TEST.value
-      # takeover PoC: the panda holds the camera in standby the whole drive (AEB off). Read at start, so the toggle
-      # takes effect on the next drive (CarControllerParams.C1_OP_TAKEOVER_FLAG).
+      # the retired test toggles' files go at every car start (C1_RETIRED_FLAGS: the takeover, AEB off, is never set again)
       import os as _os
-      if _os.path.exists(CarControllerParams.C1_OP_TAKEOVER_FLAG):
-        safety_param |= VolvoSafetyFlags.C1_TAKEOVER.value
-      elif _os.path.exists(CarControllerParams.C1_OP_PULLAWAY_FLAG):
+      for path in CarControllerParams.C1_RETIRED_FLAGS:
+        try:
+          _os.remove(path)
+        except OSError:
+          pass
+      # pull-away: read at start, so the toggle takes effect on the next drive (CarControllerParams.C1_OP_PULLAWAY_FLAG)
+      if _os.path.exists(CarControllerParams.C1_OP_PULLAWAY_FLAG):
         safety_param |= VolvoSafetyFlags.C1_PULLAWAY.value
     if candidate == CAR.POLESTAR_2:
       safety_param |= VolvoSafetyFlags.LCA2_MOD15.value
