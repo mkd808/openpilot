@@ -1,12 +1,12 @@
 # StarPilot
 ## Volvo V40 (`c1v40`) — OpenPilot Longitudinal & Stop-and-Go Progress
 
-**Overall Progress: `92%` Ready**
+**Overall Progress: `95%` Ready**
 
-`[██████████████████████████████████████████████░░░░] 92%`
+`[███████████████████████████████████████████████░░░] 95%`
 
-* **Branch:** `c1v40` (`32aea18a50`) — Rebased on StarPilot 7.1.0
-* **Panda Firmware:** `DEV-41619449-Pf38f504f-DEBUG`
+* **Branch:** `c1v40` (`46fbd13f89`) — Rebased on StarPilot 7.1.0
+* **Panda Firmware:** `DEV-64586335-Pf38f504f-DEBUG`
 * **Safety Mode & Param:** `VOLVO` / `178` (`C1 + LONG + BRAKE_TEST + PULLAWAY`) with Always-On-Lateral (`alternativeExperience: 32`)
 * **ACC Health:** Zero ignition-cycle lockouts across road tests
 
@@ -17,8 +17,8 @@
 | **1. Full Stop & AEB Hold** | ✅ **CLEARED** | Stop smoothly to `0 km/h` with City Safety ON | 5-signal CAN masking stack (`0x30`, `0x160`, `0x280`, `0x270`, `0x355`) |
 | **2. ECM Lockout Trap** | ✅ **CLEARED** | Eliminate ignition-cycle ACC faults | `+0.3 s` Early ECM Cancel beats the ECM's `2.6 s` `b9` lockout timer |
 | **3. StarPilot 7.1.0 Port (`c1v40`)** | ✅ **CLEARED** | Rebased onto `c1v40` & daily drivable | Unified V40 UI registry + ARM-built Panda firmware, `pandad`, and `aol.py` (`param 178`) |
-| **4. P1 Release Bench Test** | ✅ **CLEARED** | Release `BrakeHold` on `Resume` (no lead) | **9/9 releases in Routes 74–75 (`28–40 ms` after `a1`)** by clearing `0x160` stopping bit |
-| **5. P2–P4 Speed Ramps** | 🎯 **IN PROGRESS** | Smooth launch `5 → 15 → 32 km/h` | **P2 (`5 km/h`) passed**; TX-timed ramp jitter fix deployed (`32aea18a50`), **P3 (`15 km/h`) armed next** |
+| **4. P1/P2 Release & Ramp Timing** | ✅ **CLEARED** | Release `BrakeHold` & step acceleration cleanly | **15/15 releases (`18–40 ms`)** + TX-timed ramp jitter fix (`58–63 ms` steps) |
+| **5. P4 Camera Override Bridge** | 🎯 **IN PROGRESS** | Bypass `0.53 m` watchdog & hand over at `~4.2 km/h` | **Armed (`28c` / `P3`)** — camera-only Bus 2 forward mask (`0x28C` b1 bit 6 / `0x55`, capped `≤ 2.0 s` / `≤ 6.0 km/h`) |
 | **6. Hands-Free Stop & Go** | 🔒 **NEXT** | Autonomous red-light stop & green-light go | Planner stop + automatic green-light pull-away + consolidated daily-driver UI |
 
 
