@@ -1167,11 +1167,14 @@ class CarController(CarControllerBase):
         braking = (CC.actuators.longControlState not in (LongCtrlState.stopping, LongCtrlState.starting) and
                    CS.out.vEgo > CCP.C1_PA_SPOOF_BRAKE_V and CC.actuators.accel < CCP.C1_PA_SPOOF_BRAKE_ACCEL)
         if self.c1_pa_spoof_on and not braking:
-          # while the spoof runs keep the PREP request rather than wait for the planner's accel to rise, so the car is past
-          # the camera's ~4.2 km/h within the spoof's 2 s. Also through openpilot's stopping/starting states: their accel
-          # (-2.0) held the request at 0 for 0.5-1.25 s after the release in route 79 and ran out the spoof's time in 2 of 6.
-          # Only a planner braking a moving car in pid drops it
-          target = max(target, min(CCP.C1_PA_PREP_REQ, int(req_max)))
+          # while the spoof runs don't wait for the planner's accel to rise, so the car is past the camera's ~4.2 km/h
+          # within the spoof's 2 s. Also not through openpilot's stopping/starting states: their accel (-2.0) held the
+          # request at 0 for 0.5-1.25 s after the release in route 79 (2 of 6 ran out of time). Holding +5 instead wasn't
+          # enough: the car doesn't move at +5 (route 7a: still for 0.8-1.2 s, moving only from +6/+7 once the planner
+          # rose; w2 cleared at 1.86 s). So it ramps from the release, unless openpilot sees a lead: then it keeps +5 and
+          # waits for the planner. Only a planner braking a moving car in pid drops it
+          floor = CCP.C1_PA_PREP_REQ if CC.hudControl.leadVisible else CCP.C1_PA_REQ_MAX
+          target = max(target, min(floor, int(req_max)))
         # the panda times its +1 per 40 ms from the first frame that carried the last increase, so the step counts from
         # there too: timed from the increase itself, OP's next one could go out <40 ms after it (the 20 ms camera frames,
         # route 75 at 390.03/436.32: refused twice -> the panda's 50 ms gap ended the window at 2-3 km/h)

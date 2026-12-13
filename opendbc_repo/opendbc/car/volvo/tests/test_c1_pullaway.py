@@ -33,6 +33,7 @@ HOLD, NO_HOLD = bytes.fromhex("fc00e0000000c000"), bytes.fromhex("fc00a0000000c0
 CEM_BUTTONS = [bytes.fromhex("f9b1906f00008000"), bytes.fromhex("f8b1906f00008000")]
 CREEP = 0.3  # m/s^2 idle creep in D, up to CREEP_KPH
 CREEP_KPH = 6.
+BREAKAWAY_REQ = 6  # route 7a: at +5 in drive mode with no brake pressure the car stayed still for 0.8-1.2 s, moving from +6/+7
 
 
 def bits(dat: bytes, i: int, set_: int = 0, clear: int = 0) -> bytes:
@@ -101,7 +102,8 @@ class Bench:
     self.enabled = True
     self.accel = 1.0  # the planner's
     self.long_state = LongCtrlState.pid  # openpilot's longitudinal controller
-    self.creep_needs_request = False  # route 79: no creep at a request of 0 with no brake pressure, idle torque once >0
+    self.creep_needs_request = False  # routes 79/7a: from a standstill the car moves only once its 0x160 asks BREAKAWAY_REQ
+    self.lead_visible = False  # openpilot's planner has a lead
     self.tx_delay_us = 0  # OP's frames reach the panda this late every other 40 ms (the car's USB/camera-frame jitter)
     self.car_160 = CAM_REQUEST  # what the car's ECM/BCM last got
     self.car_280 = CAM_MODE
@@ -170,6 +172,7 @@ class Bench:
     cc.actuators.accel = self.accel
     cc.actuators.longControlState = self.long_state
     cc.hudControl.planAccel = self.accel
+    cc.hudControl.leadVisible = self.lead_visible
     _, sends = self.ci.apply(cc.as_reader(), nanos)
     sent_160 = sent_280 = None
     if self.tx_delay_us and (self.n // 4) % 2 == 0:
@@ -231,6 +234,8 @@ class Bench:
       if self.car_280[6] & 3 == 2:
         a += self.car_280[7] / CCP.C1_TRACTION_GAIN
       a -= 0.05
+      if self.creep_needs_request and self.v < 0.01 and counts(self.car_160) < BREAKAWAY_REQ:
+        a = 0.
       if self.brake:
         a -= 3.
     self.v = max(0., self.v + a * 0.01)
@@ -581,7 +586,7 @@ def test_spoof_caps(bench, cap):
   # the camera never clears its stopping bit: the spoof ends on its own bounds and the window carries on
   b = bench(stage="15", spoof="28c")
   if cap == "time":
-    b.accel = 0.  # with the planner at 0 the floor keeps +5: the car is still slow at 1.9 s
+    b.accel, b.lead_visible = 0., True  # with a lead and the planner at 0 the floor keeps +5: the car is still slow at 1.9 s
   b.released()
   b.run(3.)
   release, last = first(b, "release"), b.spoofs[-1][0]
@@ -625,26 +630,6 @@ def test_spoof_keeps_the_prep_request_but_never_against_a_braking_planner(bench)
   assert_clean(b)
 
 
-def test_spoof_floor_through_openpilots_stopping_state(bench):
-  # route 79: after the release openpilot stays in stopping (accel -2.0) until the planner's shouldStop flips, 0.5-1.25 s,
-  # and the car doesn't move at a request of 0. The floor must hold +5 through it, so the camera still clears in time
-  b = bench(stage="15", spoof="28c")
-  b.cam_follows_override = True
-  b.creep_needs_request = True
-  b.accel, b.long_state = -2.0, LongCtrlState.stopping
-  b.released()
-  release, drive = first(b, "release"), first(b, "drive")
-  b.run(1.25 - (b.n - release) * 0.01)  # route 79 w5, the slowest
-  assert all(counts(d) >= CCP.C1_PA_PREP_REQ for n, d in b.pa_frames(drive))
-  assert b.v > CCP.C1_PA_SPOOF_BRAKE_V  # moving on the floor alone, while openpilot still says stop
-  assert b.ci.CC.c1_pa_spoof_on and all(counts(d) >= CCP.C1_PA_PREP_REQ for n, d in b.pa_frames(drive))
-  b.accel, b.long_state = 1.0, LongCtrlState.pid
-  assert b.run(1., until=lambda: b.state == "done")
-  assert b.ended_at - release <= CCP.C1_PA_SPOOF_MAX_FRAMES  # "drives itself" inside the spoof's time
-  assert CAM_DRIVES <= b.speeds[b.ended_at - 1] * 3.6 < CCP.C1_PA_SPOOF_MAX_KPH
-  assert_clean(b)
-
-
 @pytest.mark.parametrize("state,v,keeps", [("starting", 0., True), ("stopping", 0.5, True), ("pid", 0., True), ("pid", 0.5, False)])
 def test_spoof_floor_drops_only_for_a_braking_planner_in_pid(bench, state, v, keeps):
   b = bench(stage="15", spoof="28c")
@@ -656,5 +641,41 @@ def test_spoof_floor_drops_only_for_a_braking_planner_in_pid(bench, state, v, ke
   b.accel, b.long_state = -0.5, getattr(LongCtrlState, state)
   b.run(0.05)
   assert b.ci.CC.c1_pa_spoof_on
-  assert (counts(b.pa_frames()[-1][1]) == CCP.C1_PA_PREP_REQ) == keeps
+  assert (counts(b.pa_frames()[-1][1]) >= CCP.C1_PA_PREP_REQ) == keeps
+  assert_clean(b)
+
+
+def test_spoof_ramps_from_the_release_while_openpilot_still_says_stop(bench):
+  # routes 79/7a: after the release openpilot stays in stopping (-2.0) until the planner's shouldStop flips, 0.5-1.25 s,
+  # and the car doesn't move at +5 (7a w2: the camera cleared at 1.86 s of the 1.9). Ramping from the release, the car
+  # moves at once and the camera clears early
+  b = bench(stage="15", spoof="28c")
+  b.cam_follows_override = True
+  b.creep_needs_request = True
+  b.accel, b.long_state = -2.0, LongCtrlState.stopping
+  b.released()
+  release, drive = first(b, "release"), first(b, "drive")
+  assert b.run(1.25, until=lambda: b.state == "done")  # route 79 w5, the slowest: openpilot never left stopping
+  moving = next(i for i, v in enumerate(b.speeds) if v > 0.01) + 1
+  assert (moving - drive) * 0.01 <= 0.2
+  assert (b.ended_at - release) * 0.01 <= 1.2  # "drives itself", 0.7 s inside the spoof's time
+  assert CAM_DRIVES <= b.speeds[b.ended_at - 1] * 3.6 < CCP.C1_PA_SPOOF_MAX_KPH
+  frames = b.pa_frames(drive)
+  assert max(counts(d) for _, d in frames) == CCP.C1_PA_REQ_MAX
+  assert_clean(b)  # every +1 inside the panda's 40 ms
+
+
+def test_spoof_with_a_lead_keeps_prep_and_waits_for_the_planner(bench):
+  b = bench(stage="15", spoof="28c")
+  b.creep_needs_request = True
+  b.lead_visible = True
+  b.accel, b.long_state = -2.0, LongCtrlState.stopping
+  b.released()
+  drive = first(b, "drive")
+  b.run(0.8)
+  assert all(counts(d) == CCP.C1_PA_PREP_REQ for _, d in b.pa_frames(drive))
+  assert b.v < 0.01  # route 7a: no motion at +5
+  b.accel, b.long_state = 1.0, LongCtrlState.pid  # the planner rises: the ramp follows it
+  b.run(0.5)
+  assert counts(b.pa_frames()[-1][1]) > CCP.C1_PA_PREP_REQ and b.v > 0.
   assert_clean(b)
