@@ -1,11 +1,11 @@
 # StarPilot
 ## Volvo V40 (`c1v40`) — OpenPilot Longitudinal & Stop-and-Go Progress
 
-**Overall Progress: `91%` Ready**
+**Overall Progress: `92%` Ready**
 
-`[█████████████████████████████████████████████░░░░░] 91%`
+`[██████████████████████████████████████████████░░░░] 92%`
 
-* **Branch:** `c1v40` (`3eecbc4f90`) — Rebased on StarPilot 7.1.0
+* **Branch:** `c1v40` (`32aea18a50`) — Rebased on StarPilot 7.1.0
 * **Panda Firmware:** `DEV-41619449-Pf38f504f-DEBUG`
 * **Safety Mode & Param:** `VOLVO` / `178` (`C1 + LONG + BRAKE_TEST + PULLAWAY`) with Always-On-Lateral (`alternativeExperience: 32`)
 * **ACC Health:** Zero ignition-cycle lockouts across road tests
@@ -17,11 +17,12 @@
 | **1. Full Stop & AEB Hold** | ✅ **CLEARED** | Stop smoothly to `0 km/h` with City Safety ON | 5-signal CAN masking stack (`0x30`, `0x160`, `0x280`, `0x270`, `0x355`) |
 | **2. ECM Lockout Trap** | ✅ **CLEARED** | Eliminate ignition-cycle ACC faults | `+0.3 s` Early ECM Cancel beats the ECM's `2.6 s` `b9` lockout timer |
 | **3. StarPilot 7.1.0 Port (`c1v40`)** | ✅ **CLEARED** | Rebased onto `c1v40` & daily drivable | Unified V40 UI registry + ARM-built Panda firmware, `pandad`, and `aol.py` (`param 178`) |
-| **4. P1 Release Bench Test** | ✅ **CLEARED** | Release `BrakeHold` on `Resume` (no lead) | **4/4 releases in Route 74 (`82–110 ms`)** by clearing `0x160` stopping bit (`b0 bit3`) before `Resume` |
-| **5. P2–P4 Speed Ramps** | 🎯 **IN PROGRESS** | Smooth launch `5 → 15 → 32 km/h` | **Armed at `P2 (5 km/h)`** — measuring camera `stop` bit behavior while rolling below 30 km/h |
+| **4. P1 Release Bench Test** | ✅ **CLEARED** | Release `BrakeHold` on `Resume` (no lead) | **9/9 releases in Routes 74–75 (`28–40 ms` after `a1`)** by clearing `0x160` stopping bit |
+| **5. P2–P4 Speed Ramps** | 🎯 **IN PROGRESS** | Smooth launch `5 → 15 → 32 km/h` | **P2 (`5 km/h`) passed**; TX-timed ramp jitter fix deployed (`32aea18a50`), **P3 (`15 km/h`) armed next** |
 | **6. Hands-Free Stop & Go** | 🔒 **NEXT** | Autonomous red-light stop & green-light go | Planner stop + automatic green-light pull-away + consolidated daily-driver UI |
 
-### Current Toggle Setup (`P2` Testing)
+
+### Current Toggle Setup (`P3` Testing)
 
 > **Important:** Do **not** toggle **Pull-away from a hold (test)** OFF and ON before your `P2` drive—doing so resets `/data/volvo_c1_pullaway_kph` back to `0` (`P1`).
 
@@ -35,13 +36,13 @@
 | **OP full stop (test)** | **ON** | Brings the vehicle to a complete `0 km/h` standstill. |
 | **OP full stop HOLD — AEB on (test)** | **ON** | Bridges standstill holds while keeping City Safety / AEB active. |
 | **Early ECM Cancel after the hold (test)** | **ON** | Sends virtual `Cancel` `+0.3 s` after latch so the ECM exits cleanly before its `2.6 s` `b9` lockout timer. |
-| **Pull-away from a hold (test)** | **ON** (`P2: 5 km/h`) | Clears `0x160` stopping bit (`b0 bit3`) and ramps acceleration up to `5 km/h` on `Resume` with no lead ahead. |
-| **Commanded stop — LKA double-tap (test)** | **OFF** *(optional)* | Deterministic manual stop trigger; keep OFF during `P2` open-lot testing to avoid accidental triggers. |
+| **Pull-away from a hold (test)** | **ON** (`P3: 12 km/h`) | Clears `0x160` stopping bit (`b0 bit3`) and ramps acceleration up to `5 km/h` on `Resume` with no lead ahead. |
+| **Commanded stop — LKA double-tap (test)** | **OFF** *(optional)* | Deterministic manual stop trigger; keep OFF during `P3` open-lot testing to avoid accidental triggers. |
 | **ACC takeover — AEB OFF (test)** | **OFF** *(locked)* | Obsolete whole-drive takeover; mutually exclusive with pull-away. |
 
-### Next Steps (`P2` → `P4` → Daily-Driver Consolidation)
+### Next Steps (`P3` → `P4` → Daily-Driver Consolidation)
 
-1. **Run `P2` (`5 km/h` Open-Lot Test):**
+1. **Run `P3` (`12 km/h` Open-Lot Test):**
    * On a level stretch with **≥ 30 m clear ahead** (`0x30 8e`), hold brake + press `Set` at `0 km/h` → release brake → wait **≥ 3 s** for `PREP` to arm → press `Resume` → let the car accelerate up to `5 km/h` → brake to a stop (repeat 3 times, rolling `> 6 km/h` between attempts to re-arm).
    * Inspect `rlog` to verify whether the camera clears its raw `0x160` `stop` bit while rolling.
 2. **Step Up to `P3` (`15 km/h`) & `P4` (`32 km/h`):**
