@@ -3,8 +3,8 @@ from collections import deque
 
 import numpy as np
 
-from opendbc.can.packer import CANPacker
-from opendbc.car import Bus, DT_CTRL
+from opendbc.can import CANPacker
+from opendbc.car import DT_CTRL, Bus, structs
 from opendbc.car.carlog import carlog
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.lateral import apply_std_steer_angle_limits
@@ -18,6 +18,8 @@ from opendbc.car.volvo.volvocan import (c1_next_long_mode, create_c1_acc_mode, c
                                         create_c1_pscm_message, create_c1_resume, create_c1_steering_control)
 from opendbc.car.volvo.volvocan import (create_lca_message, create_pscm_message, create_lca_3_message, create_lca_2_message,
                                         create_lca_4_message, create_lca_5_message, create_pscm_related_message)
+
+LongCtrlState = structs.CarControl.Actuators.LongControlState
 
 
 class CarController(CarControllerBase):
@@ -1162,9 +1164,13 @@ class CarController(CarControllerBase):
         end_kph = self.c1_pa_cap - CCP.C1_PA_TAPER_KPH
         req_max = float(np.interp(v_kph, [0.5 * end_kph, end_kph], [CCP.C1_PA_REQ_MAX, 0.]))
         target = int(min(max(CC.actuators.accel / 0.08 + 1e-6, 0.), req_max))
-        if self.c1_pa_spoof_on and CC.actuators.accel >= 0.:
-          # while the spoof runs keep the PREP request rather than wait ~0.5-0.8 s for the planner's accel to rise (routes
-          # 77/78), so the car is past the camera's ~4.2 km/h within the spoof's 2 s; never against a braking planner
+        braking = (CC.actuators.longControlState not in (LongCtrlState.stopping, LongCtrlState.starting) and
+                   CS.out.vEgo > CCP.C1_PA_SPOOF_BRAKE_V and CC.actuators.accel < CCP.C1_PA_SPOOF_BRAKE_ACCEL)
+        if self.c1_pa_spoof_on and not braking:
+          # while the spoof runs keep the PREP request rather than wait for the planner's accel to rise, so the car is past
+          # the camera's ~4.2 km/h within the spoof's 2 s. Also through openpilot's stopping/starting states: their accel
+          # (-2.0) held the request at 0 for 0.5-1.25 s after the release in route 79 and ran out the spoof's time in 2 of 6.
+          # Only a planner braking a moving car in pid drops it
           target = max(target, min(CCP.C1_PA_PREP_REQ, int(req_max)))
         # the panda times its +1 per 40 ms from the first frame that carried the last increase, so the step counts from
         # there too: timed from the increase itself, OP's next one could go out <40 ms after it (the 20 ms camera frames,
