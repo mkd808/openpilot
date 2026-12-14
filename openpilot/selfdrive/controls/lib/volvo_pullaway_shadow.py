@@ -30,6 +30,13 @@ class _Hold:
   resume_t: float | None = None
 
 
+def driver_attentive(dms) -> bool:
+  """driverMonitoringState -> attentive: a face seen and not distracted. visionPolicyState.isDistracted alone is False
+  whenever no face is detected (policy.py needs faceProb > 0.7 for it), so a hidden or missing face must not count."""
+  vision = dms.visionPolicyState
+  return bool(vision.faceDetected and not vision.isDistracted)
+
+
 def _rel(t: float | None, since: float | None) -> float | None:
   return None if t is None or since is None else round(t - since, 2)
 

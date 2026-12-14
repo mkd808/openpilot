@@ -31,7 +31,7 @@ from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.lateral_controller_factory import create_lateral_controller
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
 from openpilot.selfdrive.controls.lib.volvo_resume_shadow import ResumeAssistFlag, VolvoResumeShadow
-from openpilot.selfdrive.controls.lib.volvo_pullaway_shadow import VolvoPullawayShadow
+from openpilot.selfdrive.controls.lib.volvo_pullaway_shadow import VolvoPullawayShadow, driver_attentive
 from openpilot.selfdrive.controls.lib.volvo_stop_shadow import VolvoStopShadow
 from openpilot.selfdrive.controls.lib import volvo_stop_braking, volvo_signals
 from openpilot.starpilot.model_geometry import standstill_clear_horizon
@@ -933,7 +933,7 @@ class Controls:
       for event in self.volvo_pullaway_shadow.update(time.monotonic(), bool(CS.standstill and CS.cruiseState.enabled),
                                                      bool(fresh and self.sm[name].departureAlertKind == 1), lead_present,
                                                      float(lead.dRel) if lead_present else 0., bool(CS.brakePressed),
-                                                     bool(CS.gasPressed), not dms.isDistracted, resume_pressed,
+                                                     bool(CS.gasPressed), driver_attentive(dms), resume_pressed,
                                                      bool(CS.cruiseState.enabled)):
         event['radar'] = bool(lead_present and lead.radar)
         cloudlog.info("volvo_pullaway_shadow " + json.dumps(event))

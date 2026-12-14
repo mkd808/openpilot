@@ -73,3 +73,19 @@ def test_once_per_hold_and_reset_by_the_next():
 def test_acc_off_ends_the_hold():
   events, shadow = run(n(1.) + n(GREEN_S, green=True) + [step(holding=False, acc=False)])
   assert by(events, "hold_end")[0]["outcome"] == "acc_off" and not shadow.would_go
+
+
+def _dms(face, distracted):
+  from openpilot.cereal import log
+  dms = log.DriverMonitoringState.new_message()
+  dms.visionPolicyState.faceDetected = face
+  dms.visionPolicyState.isDistracted = distracted
+  return dms
+
+
+def test_driver_attentive_reads_the_real_schema():
+  # route 7b: controlsd read dms.isDistracted, which driverMonitoringState doesn't have, and the shadow disabled itself
+  from openpilot.selfdrive.controls.lib.volvo_pullaway_shadow import driver_attentive
+  assert driver_attentive(_dms(True, False))
+  assert not driver_attentive(_dms(True, True))
+  assert not driver_attentive(_dms(False, False))  # no face: isDistracted stays False, but that isn't attentive
