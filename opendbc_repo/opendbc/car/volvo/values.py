@@ -252,7 +252,7 @@ class CarControllerParams:
   # Latched when a window opens; any change needs no firmware build (volvo_c1.h allows either).
   C1_OP_PULLAWAY_SPOOF_FLAG = "/data/volvo_c1_pa_spoof"
   C1_PA_SPOOFS = ("28c", "55", "off")
-  C1_PA_SPOOF_MAX_FRAMES = int(1.9 / DT_CTRL)  # after the ECM left its hold (panda 2.0 s)
+  C1_PA_SPOOF_MAX_FRAMES = int(2.4 / DT_CTRL)  # after the ECM left its hold (panda 2.5 s); route 7b cleared at up to 1.86 s
   C1_PA_SPOOF_MAX_KPH = 5.5  # the camera cleared its stopping bit at 4.1-4.3 km/h with the driver's pedal (panda 6.0)
   C1_PA_SPOOF_PEDAL = 80  # 0x55 AccPedal in 0.1 %: 8.0 % (the ECM's flag came on at 0.7-8 %; panda at most 10.0 %)
   # the spoof's ramp from the release drops only for a planner braking a moving car: after the release openpilot's
@@ -266,7 +266,7 @@ class CarControllerParams:
   C1_PA_PREP_REQ = 5  # counts of 0.08 m/s^2: +0.40, the camera's own before its release in route 6d (panda: exactly this)
   C1_PA_REQ_MAX = 12  # +0.96 m/s^2 (panda 12)
   C1_PA_REQ_STEP_FRAMES = 5  # +1 count at most every 50 ms (panda 40 ms)
-  C1_PA_PREP_MAX_FRAMES = int(19. / DT_CTRL)  # no Resume within this: give up (panda 20 s)
+  C1_PA_PREP_MAX_FRAMES = int(119. / DT_CTRL)  # no Resume within this: give up (panda 120 s; Sydney reds ~90 s average)
   C1_PA_RELEASE_MAX_FRAMES = int(0.9 / DT_CTRL)  # the ECM left its hold, the BCM didn't let go: H1 failed (panda 1.0 s)
   C1_PA_DRIVE_MAX_FRAMES = int(11. / DT_CTRL)  # panda 12 s
   C1_PA_P1_FRAMES = int(1.5 / DT_CTRL)  # P1: the window ends this long after the release ...
@@ -298,6 +298,10 @@ class CarControllerParams:
   # after a release (route 0000003f).
   C1_FULLSTOP_PLAN_SPEED = 20 * CV.KPH_TO_MS
   C1_FULLSTOP_MIN_WANT = -0.1
+  # ... except below C1_FULLSTOP_COMMIT_SPEED, where hudControl.stopDecel is the committed stop (volvo_stop_braking.COMMIT_V:
+  # a distance that only shrinks, 6 m margin, no 0.8 floor) and the planner can't ease it: route 7b at 512/636 s the
+  # planner went positive at 5-7 km/h and OP let go 9-15 m before the line
+  C1_FULLSTOP_COMMIT_SPEED = 15 * CV.KPH_TO_MS
   # C3 (its own flag file, a car park test): instead of the Cancel the camera sees the ECM's ACC state as off from OP's
   # stopping frames on (0x2C5 SpeedTargetACC 0, 0x2B5 byte 4 bit 0 clear; routes 00000041/42 active vs standby), as the
   # V60 port shows its camera ACC off, so it may take the stop as the driver's instead of faulting. Then the C2 hold.

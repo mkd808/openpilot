@@ -85,3 +85,55 @@ def test_full_stop_aims_5_m_closer():
   d = sb.StopDecel()
   assert d.update(1, True, v, horizon, full_stop=True) == pytest.approx(full)
   assert d.update(2, True, v, horizon) == pytest.approx(handoff)
+
+
+def _commit(sd, horizons, v, dt_ns=10_000_000, t0=0):
+  out = []
+  for i, h in enumerate(horizons):
+    out.append(sd.update(t0 + i * dt_ns, True, v, h, full_stop=True))
+  return out
+
+
+def test_commit_below_15_only_shrinks():
+  # route 7b at 512 s: the horizon receded 22 -> 43 m at 5 km/h while the line stayed put
+  sd = sb.StopDecel()
+  v = 5. / 3.6
+  first = _commit(sd, [30.], v)[0]
+  d0 = sd.commit_m
+  assert abs(d0 - (30. - sb.FULL_STOP_MARGIN_M - v * sb.BRAKE_DELAY_S)) < 1e-6
+  later = _commit(sd, [43.] * 100, v, t0=10_000_000)[-1]  # 1 s at 5 km/h, the horizon receding
+  assert sd.commit_m < d0 - 1.3 and later >= first and later >= sb.COMMIT_FLOOR
+
+
+def test_commit_follows_a_nearer_horizon():
+  sd = sb.StopDecel()
+  _commit(sd, [30.], 3.)
+  _commit(sd, [15.], 3., t0=10_000_000)
+  assert sd.commit_m <= 15. - sb.FULL_STOP_MARGIN_M - 3. * sb.BRAKE_DELAY_S
+
+
+def test_commit_floor_and_cap():
+  sd = sb.StopDecel()
+  assert _commit(sd, [200.], 1.)[0] == sb.COMMIT_FLOOR  # far away: at least the floor
+  sd = sb.StopDecel()
+  assert _commit(sd, [7.5], 4.)[0] == sb.COMMIT_MAX  # nearly there: capped
+
+
+def test_no_commit_above_15_without_full_stop_or_after_the_stop():
+  sd = sb.StopDecel()
+  sd.update(0, True, 20. / 3.6, 40., full_stop=True)
+  assert sd.commit_m is None
+  sd.update(0, True, 10. / 3.6, 40., full_stop=False)
+  assert sd.commit_m is None
+  sd.update(0, True, 10. / 3.6, 40., full_stop=True)
+  assert sd.commit_m is not None
+  sd.update(10_000_000, False, 10. / 3.6, 40., full_stop=True)
+  assert sd.commit_m is None and sd.value == 0.
+
+
+def test_commit_without_a_horizon_starts_from_the_last_decel():
+  sd = sb.StopDecel()
+  sd.update(0, True, 20. / 3.6, 40., full_stop=True)
+  v = 14. / 3.6
+  sd.update(10_000_000, True, v, None, full_stop=True)
+  assert sd.commit_m is not None and sd.commit_m > 0.
