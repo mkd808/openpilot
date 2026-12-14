@@ -3,15 +3,16 @@ from openpilot.selfdrive.controls.lib.volvo_pullaway_shadow import GO_DELAY_S, G
 DT = 0.05
 
 
-def step(holding=True, green=False, lead=False, lead_d=50., brake=False, gas=False, attentive=True, resume=False, acc=True):
-  return (holding, green, lead, lead_d, brake, gas, attentive, resume, acc)
+def step(holding=True, green=False, lead=False, lead_d=50., brake=False, gas=False, attentive=True, resume=False, acc=True,
+         model=False):
+  return (holding, green, lead, lead_d, brake, gas, attentive, resume, acc, model)
 
 
 def run(steps):
   shadow = VolvoPullawayShadow()
   out = []
   for i, s in enumerate(steps):
-    for ev in shadow.update(i * DT, *s):
+    for ev in shadow.update(i * DT, *s[:-1], model_stop=s[-1]):
       out.append((round(i * DT, 2), ev))
   return out, shadow
 
@@ -89,3 +90,26 @@ def test_driver_attentive_reads_the_real_schema():
   assert driver_attentive(_dms(True, False))
   assert not driver_attentive(_dms(True, True))
   assert not driver_attentive(_dms(False, False))  # no face: isDistracted stays False, but that isn't attentive
+
+
+def test_model_release_logged_even_when_the_driver_resumes_first():
+  # route 7b hold 1: the model held its stop for the whole red, cleared 0.4 s before the driver's Resume, no advisory
+  steps = n(19., model=True) + n(0.4) + n(0.5, resume=True) + [step(holding=False)]
+  events, _ = run(steps)
+  rel = by(events, "model_release")
+  assert len(rel) == 1 and rel[0]["hold_s"] == 19.0 and not rel[0]["resume_before"] and not rel[0]["green_before"]
+  end = by(events, "hold_end")[0]
+  assert end["model_release_s"] == 19.0 and end["resume_after_model_release_s"] == 0.4 and end["green_s"] is None
+
+
+def test_model_release_once_with_flickers_counted_and_green_timed_against_it():
+  steps = n(2., model=True) + n(0.2) + n(0.1, model=True) + n(0.3) + n(1.0, green=True) + n(GREEN_S) + [step(holding=False)]
+  events, _ = run(steps)
+  assert len(by(events, "model_release")) == 1
+  end = by(events, "hold_end")[0]
+  assert end["model_flickers"] == 1 and end["green_after_model_release_s"] == 0.6
+
+
+def test_no_model_release_without_a_model_stop_first():
+  events, _ = run(n(2.) + [step(holding=False)])
+  assert not by(events, "model_release") and by(events, "hold_end")[0]["model_release_s"] is None
