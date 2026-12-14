@@ -10,6 +10,9 @@ Events (dicts, the caller logs them):
   green      the advisory came up in a hold: hold_s since the hold began, the lead it saw
   would_go   GO_DELAY_S after it, still held with no lead within LEAD_CLEAR_M, no pedal, the driver attentive (once a hold)
   no_go      the advisory's 3 s passed without a would_go, with the last reasons it was blocked
+  model_release  the driving model's raw stop (modelV2.action.shouldStop) cleared in the hold for the first time, set
+             before: the timing the advisory is built on, logged even if the driver's Resume comes first (route 7b hold 1:
+             the model cleared 0.4 s before the Resume, so no advisory fired). Re-sets after it count as flickers
   hold_end   how the hold ended (driver_resume / driver_gas / acc_off / moved) and the timings against green and would_go
 """
 from dataclasses import dataclass, field
@@ -28,6 +31,10 @@ class _Hold:
   no_go_logged: bool = False
   blocked: list = field(default_factory=list)
   resume_t: float | None = None
+  model_stop_seen: bool = False
+  model_stop: bool = False
+  model_release_t: float | None = None
+  model_flickers: int = 0
 
 
 def driver_attentive(dms) -> bool:
@@ -51,7 +58,7 @@ class VolvoPullawayShadow:
     return self.hold is not None and self.hold.would_go_t is not None
 
   def update(self, t: float, holding: bool, green: bool, lead_present: bool, lead_d: float, brake: bool, gas: bool,
-             attentive: bool, resume_pressed: bool, acc_enabled: bool) -> list[dict]:
+             attentive: bool, resume_pressed: bool, acc_enabled: bool, model_stop: bool = False) -> list[dict]:
     events: list[dict] = []
     hold = self.hold
     if hold is None:
@@ -66,12 +73,25 @@ class VolvoPullawayShadow:
         events.append({"ev": "hold_end", "hold_s": round(t - hold.t0, 2), "outcome": outcome,
                        "green_s": _rel(hold.green_t, hold.t0), "would_go_s": _rel(hold.would_go_t, hold.t0),
                        "resume_after_green_s": _rel(hold.resume_t, hold.green_t),
-                       "resume_after_would_go_s": _rel(hold.resume_t, hold.would_go_t)})
+                       "resume_after_would_go_s": _rel(hold.resume_t, hold.would_go_t),
+                       "model_release_s": _rel(hold.model_release_t, hold.t0), "model_flickers": hold.model_flickers,
+                       "green_after_model_release_s": _rel(hold.green_t, hold.model_release_t),
+                       "resume_after_model_release_s": _rel(hold.resume_t, hold.model_release_t)})
       self.hold = None
       return events
 
     if resume_pressed and hold.resume_t is None:
       hold.resume_t = t
+    if model_stop:
+      if hold.model_release_t is not None and not hold.model_stop:
+        hold.model_flickers += 1
+      hold.model_stop_seen = True
+    elif hold.model_stop and hold.model_release_t is None:
+      hold.model_release_t = t
+      events.append({"ev": "model_release", "hold_s": round(t - hold.t0, 2), "lead": bool(lead_present),
+                     "lead_d": round(lead_d, 1) if lead_present else None, "green_before": hold.green_t is not None,
+                     "resume_before": hold.resume_t is not None})
+    hold.model_stop = model_stop
     lead_near = lead_present and lead_d < LEAD_CLEAR_M
     if green and hold.green_t is None:
       hold.green_t = t
