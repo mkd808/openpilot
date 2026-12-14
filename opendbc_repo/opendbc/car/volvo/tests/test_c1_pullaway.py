@@ -326,8 +326,8 @@ def test_p1_driver_brakes_on_the_creep(bench):
 def test_no_resume_gives_up_before_the_panda(bench):
   b = bench()
   b.arm()
-  assert b.run(19.5, until=lambda: b.state == "done")
-  assert 18.9 < b.n * 0.01 - 1.2 < 19.2
+  assert b.run(119.5, until=lambda: b.state == "done")
+  assert 118.9 < b.n * 0.01 - 1.2 < 119.2
   assert b.hold and b.v == 0.  # no release without the Resume (H1's other half)
   b.run(0.2)
   assert b.camera_back()
@@ -678,6 +678,29 @@ def test_spoof_with_a_lead_keeps_prep_and_waits_for_the_planner(bench):
   b.accel, b.long_state = 1.0, LongCtrlState.pid  # the planner rises: the ramp follows it
   b.run(0.5)
   assert counts(b.pa_frames()[-1][1]) > CCP.C1_PA_PREP_REQ and b.v > 0.
+  assert_clean(b)
+
+
+def test_a_lead_flicker_in_prep_keeps_the_window(bench):
+  # route 7b holds 2/3 (262.82, 351.88): a lead flickering in and out of the camera's view (0x30 8e<->8f) toggled its
+  # stopping bit while the car was held; OP ended the window at 0.0 km/h, and the driver's Resume after the lead left found
+  # none. Now the window stays in PREP through the flicker and the Resume still pulls away
+  b = bench(stage="15", spoof="28c")
+  b.cam_follows_override = True
+  b.creep_needs_request = True
+  b.arm()
+  for _ in range(3):
+    b.fsm0 = CAM_ACTIVE[:7] + bytes([CAM_ACTIVE[7] | 0x01])
+    b.cam_request = bits(CAM_REQUEST, 0, clear=0x08)
+    b.run(0.4)
+    assert b.state == "prep" and b.window_open()
+    b.fsm0, b.cam_request = CAM_ACTIVE, CAM_REQUEST
+    b.run(0.6)
+    assert b.state == "prep" and b.window_open()
+  b.press_resume()
+  assert b.run(0.5, until=lambda: b.state == "drive"), b.state
+  assert b.run(2.5, until=lambda: b.state == "done")
+  assert b.cam_request[0] & 0x08 == 0 and b.v > 0.  # the camera cleared its stopping bit and drives
   assert_clean(b)
 
 

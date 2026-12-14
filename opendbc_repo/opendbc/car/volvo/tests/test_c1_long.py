@@ -1357,13 +1357,46 @@ def test_no_full_stop_behind_a_lead_or_without_its_toggle(stop_flag):
 
 
 def test_full_stop_ends_on_the_planner(fullstop_flags):
-  # below 20 km/h the planner's braking (the model's stop point), the flags kept on even when it barely brakes
+  # 15-20 km/h the planner's braking (the model's stop point), the flags kept on even when it barely brakes
   drive = Drive(param=50)
   stop_brake(drive, 200, v_ego=6.)
-  out = stop_brake(drive, 300, v_ego=4., accel=-0.2, stop_decel=1.5)
+  out = stop_brake(drive, 300, v_ego=5., accel=-0.2, stop_decel=1.5)
   assert drive.cc.c1_ob_active and braking(out) and -9 < fs_bits(out)[3] < 0  # not the -0.8 floor or the stop decel
-  out = stop_brake(drive, 300, v_ego=4., accel=-1.2, stop_decel=0.5)
+  out = stop_brake(drive, 300, v_ego=5., accel=-1.2, stop_decel=0.5)
   assert fs_bits(out)[3] <= -12  # firmer when the planner is
+
+
+@pytest.mark.parametrize("accel", [0.5, -0.05])
+def test_full_stop_committed_below_15(fullstop_flags, accel):
+  # route 7b at 512/636 s: at 5-7 km/h the planner went positive and OP let go 9-15 m before the line. Below 15 km/h the
+  # committed stop decel (hudControl.stopDecel) holds, whatever the planner says
+  drive = Drive(param=50)
+  stop_brake(drive, 200, v_ego=6.)
+  out = stop_brake(drive, 300, v_ego=1.6, accel=accel, stop_decel=0.5)
+  assert drive.cc.c1_fs_stage == 1 and drive.cc.c1_ob_active and braking(out)
+  assert fs_bits(out)[3] <= -6  # -0.5 m/s^2 = -6 counts, not the planner's
+  out = stop_brake(drive, 300, v_ego=1.6, accel=-1.2, stop_decel=0.5)
+  assert fs_bits(out)[3] <= -14  # the planner wins when it is firmer
+
+
+def test_a_lead_never_ends_the_stop(fullstop_flags):
+  # route 77 at 496: a car crossing the intersection (radar only, 0.7 s) dropped OP's stop and the handoff cancelled ACC
+  # at 8.5 km/h. The stop carries on (the planner, braking for the lead, and the stop: the firmer) with no handoff
+  drive = Drive(param=50)
+  stop_brake(drive, 200, v_ego=6.)
+  assert drive.cc.c1_fs_stage == 1
+  out = stop_brake(drive, 70, v_ego=2.4, lead=True, accel=-1.8)
+  assert drive.cc.c1_fs_stage == 1 and not drive.cc.c1_handoff and not drive.cancels and braking(out)
+  assert fs_bits(out)[3] <= -20  # the lead's firmer braking gets through
+  out = stop_brake(drive, 300, v_ego=2.4, lead=False)
+  assert drive.cc.c1_fs_stage == 1 and not drive.cc.c1_handoff and not drive.cancels
+
+
+def test_the_camera_braking_still_takes_the_stop_over(fullstop_flags):
+  drive = Drive(param=50)
+  stop_brake(drive, 200, v_ego=6.)
+  stop_brake(drive, 5, v_ego=3., lead=True, request=FSM2_BRAKE, mode=FSM4_BRAKE[0])
+  assert drive.cc.c1_fs_stage == 0
 
 
 def test_without_full_stop_the_stop_floor_stays(stop_flag):

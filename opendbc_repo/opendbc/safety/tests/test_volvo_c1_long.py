@@ -1534,9 +1534,9 @@ class TestVolvoC1PullAway(unittest.TestCase):
     self._ended()  # moving in PREP
     self.setUp()
     self._arm()
-    self._run(995, expect=True)
+    self._run(5995, expect=True)
     self._run(6)
-    self._ended()  # PREP 20 s without a Resume
+    self._ended()  # PREP 120 s without a Resume
     self.setUp()
     self._arm()
     self.car[0x145] = ECM3_RELEASED
@@ -1548,6 +1548,22 @@ class TestVolvoC1PullAway(unittest.TestCase):
     self._run(595, expect=True)
     self._run(6)
     self._ended()  # DRIVE 12 s
+
+  def test_prep_survives_a_stop_bit_flicker(self):
+    # route 7b holds 2/3: a lead flickering in the camera's view (0x30 8e<->8f) toggles its stopping bit in the hold. PREP
+    # stays open through it (still held, the ECM's hold flag up) and the Resume still releases
+    self._arm()
+    for _ in range(3):
+      self.cam[FSM0] = tracking(FSM0_ACTIVE)
+      self.requests = [with_byte(r, 0, 0x08) for r in (PA_REQUEST_1, PA_REQUEST_0)]
+      self._run(20, expect=True)
+      self._open()
+      self.cam[FSM0] = FSM0_ACTIVE
+      self.requests = [PA_REQUEST_1, PA_REQUEST_0]
+      self._run(30, expect=True)
+      self._open()
+    self._release()
+    self.assertTrue(self._tx(ACC_MODE, with_mode(PA_MODE, 2, 8)))  # DRIVE
 
   def test_camera_frames_through_at_once_on_the_end(self):
     self._drive()
@@ -1616,7 +1632,7 @@ def spoof_frame(kind: str, car: bytes, pedal: int = 80) -> bytes:
 
 class TestVolvoC1PullAwaySpoof(TestVolvoC1PullAway):
   """The pull-away's override spoof (routes 77/78): from the ECM's release OP may show the camera only (bus 2) the car's
-  0x28C with byte 1 bit 6 set or its 0x55 with a small AccPedal, until the camera clears its stopping bit, 2.0 s or 6 km/h."""
+  0x28C with byte 1 bit 6 set or its 0x55 with a small AccPedal, until the camera clears its stopping bit, 2.5 s or 6 km/h."""
   def setUp(self, param=C1_PULLAWAY):
     self.spoof = None  # the spoof OP sends every step ('28c' or '55')
     self.spoof_ok = []
@@ -1717,10 +1733,10 @@ class TestVolvoC1PullAwaySpoof(TestVolvoC1PullAway):
     self.assertEqual(-1, lib.safety_fwd_hook(0, 0x55))
     self.assertEqual(2, lib.safety_fwd_hook(0, ECM4))
 
-  def test_two_second_cap(self):
+  def test_spoof_time_cap(self):
     self._released()
     self.car[BRAKE_MSGS] = BRAKE_NONE
-    self._run(100, expect=True)  # 2.00 s after the release
+    self._run(125, expect=True)  # 2.50 s after the release
     self.assertTrue(all(self.spoof_ok), self.spoof_ok)
     self._run(1, expect=True)
     self.assertFalse(self.spoof_ok[-1])
@@ -1743,7 +1759,7 @@ class TestVolvoC1PullAwaySpoof(TestVolvoC1PullAway):
 
   def test_waits_for_the_cameras_target_to_clear(self):
     # route 7a w2: the target from the hold (0x30 8f) cleared 63 ms after the release. No spoof until then, not latched off,
-    # and the 2.0 s still counted from the release
+    # and the 2.5 s still counted from the release
     self._arm()
     self._run(10, expect=True)
     self.cam[FSM0] = tracking(FSM0_ACTIVE)
@@ -1755,7 +1771,7 @@ class TestVolvoC1PullAwaySpoof(TestVolvoC1PullAway):
     self.assertEqual(2, lib.safety_fwd_hook(0, ECM4))  # the camera gets the car's own frame meanwhile
     self.car[BRAKE_MSGS] = BRAKE_NONE
     self.cam[FSM0] = FSM0_ACTIVE
-    self._run(98, expect=True)  # 2.00 s after the release (as test_two_second_cap: 1 + 100 steps)
+    self._run(123, expect=True)  # 2.50 s after the release (as test_spoof_time_cap: 1 + 125 steps)
     self.assertTrue(all(self.spoof_ok[3:]), self.spoof_ok)
     self._run(1, expect=True)
     self.assertFalse(self.spoof_ok[-1])

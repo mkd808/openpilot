@@ -62,6 +62,7 @@ class CarController(CarControllerBase):
     self.c1_c2 = False  # Phase C2: the camera is in standby and OP holds (C1_FULLSTOP_HOLD, or C3)
     self.c1_c3_armed = False  # C3: the camera shown the ECM's ACC state off (C1_OP_C3_FLAG)
     self.c1_tko_armed = False  # takeover armed (C1_OP_TAKEOVER_FLAG)
+    self.c1_fs_lead_seen = False  # a lead appeared during this stop (logged once; it doesn't end the stop)
     self.c1_fs_hold_armed = False  # AEB-on hold armed (C1_OP_FULLSTOP_HOLD_FLAG): standstill hold, camera stays active on the approach
     self.c1_tko_scoped = False  # eucd_p3: the camera in standby only for the low-speed stop (AEB on above C1_SCOPED_ENTER_SPEED)
     self.c1_lt_max_bstat = 0  # v40aeb0 latch test: max 0x1B0 BrakeStatus seen during a full-stop/takeover hold attempt
@@ -513,6 +514,8 @@ class CarController(CarControllerBase):
                      f"camera_standby(c2)={self.c1_c2} takeover={self.c1_tko_armed}")
       self.c1_lt_max_bstat, self.c1_lt_latched = 0, False
     self.c1_fs_stage, self.c1_fs_frame = stage, self.frame
+    if stage in (0, 1):
+      self.c1_fs_lead_seen = False
     if stage == 3:  # a new standstill: the early ECM hand-back starts over
       self.c1_ec_latch_frame, self.c1_ec_frame, self.c1_ec_done, self.c1_ec_brake_light = None, None, False, False
     if (stage == 3 and self._c1_hold_mode()) or (stage == 2 and self.c1_c3_armed):
@@ -565,8 +568,14 @@ class CarController(CarControllerBase):
         if stopped:
           self._c1_fs_go(3, CS, "standstill")
         return
-      if cam_hydraulic or CC.hudControl.leadVisible or not self.c1_ob_active:
-        self._c1_fs_go(0, CS, "the camera brakes" if cam_hydraulic else "lead" if CC.hudControl.leadVisible else "stop gone")
+      if CC.hudControl.leadVisible and not self.c1_fs_lead_seen:
+        # a lead never ends the stop (route 77 at 496: a car crossing the intersection, radar only, 0.7 s, dropped the stop
+        # to 0 and the handoff cancelled ACC at 8.5 km/h): OP's want is the firmer of the planner's (which brakes for the
+        # lead) and the stop's, the handoff needs stage 0, and the camera braking for it still takes the stop over below
+        self.c1_fs_lead_seen = True
+        carlog.warning(f"volvo_c1_fullstop lead during the stop at {v * 3.6:.1f} km/h: the stop carries on")
+      if cam_hydraulic or not self.c1_ob_active:
+        self._c1_fs_go(0, CS, "the camera brakes" if cam_hydraulic else "stop gone")
       elif s == 1 and v < CCP.C1_FULLSTOP_BIT_SPEED:
         self._c1_fs_go(2, CS, "stopping")
       elif s == 2 and stopped:
@@ -716,6 +725,8 @@ class CarController(CarControllerBase):
     fs_planner = self.c1_fs_stage >= 1 and self.c1_ob_stop and CS.out.vEgo < CCP.C1_FULLSTOP_PLAN_SPEED
     if op_brake_ok and fs_planner:
       op_want = min(op_want, CCP.C1_FULLSTOP_MIN_WANT)  # the model's stop point (C1_FULLSTOP_PLAN_SPEED)
+      if CS.out.vEgo < CCP.C1_FULLSTOP_COMMIT_SPEED and stop_decel > 0.:
+        op_want = min(op_want, -stop_decel)  # committed to the stop (C1_FULLSTOP_COMMIT_SPEED)
     elif op_brake_ok and self.c1_ob_stop:
       op_want = min(op_want, -max(stop_decel, CCP.C1_OP_STOP_BRAKE_FLOOR))
     # a stopped lead: at least the steady decel to the FSM's approach speed, while the plan agrees
@@ -1054,8 +1065,9 @@ class CarController(CarControllerBase):
     if why is None and self.c1_pa_state == "prep":
       if not CS.out.standstill:
         why = "moving before the release"
-      elif request_frames and not any(int(f["Byte_0"]) & 0x08 for f in request_frames):
-        why = "the camera cleared its stopping bit (it drives itself)"
+      # a clear while still held (the ECM's hold flag up) is a lead flickering in and out of the camera's view, not the
+      # camera driving off: route 7b holds 2/3 ended the window that way at 0.0 km/h, and the driver's Resume after the
+      # lead left then found no window (the camera, without a target, keeps the car). volvo_c1.h never ended PREP on it
       elif since > CCP.C1_PA_PREP_MAX_FRAMES:
         why = "no Resume"
       elif not self.c1_pa_ecm_hold:

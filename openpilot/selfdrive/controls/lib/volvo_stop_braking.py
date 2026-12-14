@@ -73,20 +73,53 @@ def signal_stop_decel(v_ego: float, signal_m: float) -> float:
   return v_ego ** 2 / (2. * max(signal_m - SIGNAL_SETBACK_M - v_ego * BRAKE_DELAY_S, MIN_STOP_DISTANCE_M))
 
 
+# Committing to a full stop (OP full stop only): below COMMIT_V the stop distance may only shrink, d = min(d - travelled,
+# horizon - margin - delay), and the decel is v^2 / 2d, never gentler than COMMIT_FLOOR (the automatic's idle creep, ~0.3
+# m/s^2 from a standstill on route 69) nor firmer than COMMIT_MAX. Route 7b at 512/636 s: braking harder than asked (the
+# brake module's pressure lag) the car slowed to 5-7 km/h 9-15 m before the line, the model's horizon receded, stopDecel
+# fell to 0.01-0.14, the planner went positive, OP let go and the car sped up again (a camera cancel at 512, the driver
+# at 636). Same on routes 78 at 412 and 69 at 277/316. The commit lasts while the stop signal does.
+COMMIT_V = 15. / 3.6  # m/s
+COMMIT_FLOOR = 0.3  # m/s^2
+COMMIT_MAX = 2.0  # m/s^2
+COMMIT_MIN_M = 1.0
+COMMIT_MAX_GAP_NS = 500_000_000  # a longer gap between updates doesn't count as travel
+
+
 class StopDecel:
   """The steady decel for the current stop, held briefly when the model's horizon is missing; 0 outside a stop. With a
-  mapped light ahead, the firmer of the model's and the map's."""
+  mapped light ahead, the firmer of the model's and the map's. In a full stop below COMMIT_V, the committed one."""
   def __init__(self):
     self.value = 0.
     self.at_ns = 0
+    self.commit_m: float | None = None
+    self.commit_ns = 0
 
   def update(self, now_ns: int, stop_braking: bool, v_ego: float, horizon_m: float | None, signal_m: float = 0.,
              full_stop: bool = False) -> float:
     if not stop_braking:
-      self.value, self.at_ns = 0., 0
+      self.value, self.at_ns, self.commit_m = 0., 0, None
       return 0.
     margin = FULL_STOP_MARGIN_M if full_stop else STOP_LINE_MARGIN_M
     decel = max(stop_decel(v_ego, horizon_m, margin), signal_stop_decel(v_ego, signal_m))
+    if full_stop and v_ego < COMMIT_V:
+      room = None if horizon_m is None else horizon_m - margin - max(v_ego, 0.) * BRAKE_DELAY_S
+      if self.commit_m is None:
+        if room is None and self.value > 0. and v_ego > 0.:
+          room = v_ego ** 2 / (2. * self.value)  # no horizon at the moment: the distance the last decel stops in
+        self.commit_m = room
+      else:
+        gap = now_ns - self.commit_ns
+        if 0 < gap <= COMMIT_MAX_GAP_NS:
+          self.commit_m -= max(v_ego, 0.) * gap / 1e9
+        if room is not None:
+          self.commit_m = min(self.commit_m, room)
+      self.commit_ns = now_ns
+      if self.commit_m is not None:
+        committed = max(v_ego, 0.) ** 2 / (2. * max(self.commit_m, COMMIT_MIN_M))
+        decel = max(decel, min(max(committed, COMMIT_FLOOR), COMMIT_MAX))
+    else:
+      self.commit_m = None
     if decel > 0.:
       self.value, self.at_ns = decel, now_ns
     elif now_ns - self.at_ns > HOLD_NS:

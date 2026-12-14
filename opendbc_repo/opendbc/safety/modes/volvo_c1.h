@@ -533,7 +533,7 @@ static bool volvo_c1_ecm_exit_on(void) {
 // braking or leaving ACC, the ECM dropping ACC, OP's frames stopping or the caps end the window (DONE) and the camera's own
 // frames reach the car again at once. One window per stop: DONE lasts until the car has done VOLVO_C1_PA_REARM_KPH.
 #define VOLVO_C1_PA_HOLD_MIN_US 1000000U  // latched hold before arming
-#define VOLVO_C1_PA_PREP_MAX_US 20000000U  // PREP without a Resume
+#define VOLVO_C1_PA_PREP_MAX_US 120000000U  // PREP without a Resume (long reds; the stock hold and its 240 s limit are the car's)
 #define VOLVO_C1_PA_RELEASE_MAX_US 1000000U  // ECM a1 -> BrakeHold 0 (stock: 20-42 ms)
 #define VOLVO_C1_PA_DRIVE_MAX_US 12000000U
 #define VOLVO_C1_PA_PREP_REQ 5  // +0.40 m/s^2, the camera's own in route 6d before its release
@@ -627,7 +627,7 @@ static void volvo_c1_pa_end(void) {
 // the ECM's 0x28C with the override bit set or its 0x55 with a small pedal, every other byte the car's own frame from the
 // last 100 ms. The car (bus 0) never sees a modified frame. Once per window, until the camera clears its stopping bit,
 // VOLVO_C1_PA_SPOOF_MAX_US after the release or VOLVO_C1_PA_SPOOF_MAX_KPH, and off for good on any failed condition.
-#define VOLVO_C1_PA_SPOOF_MAX_US 2000000U
+#define VOLVO_C1_PA_SPOOF_MAX_US 2500000U  // route 7b: the camera cleared at up to 1.86 s, the powertrain needs 0.8-1.1 s to move
 #define VOLVO_C1_PA_SPOOF_MAX_KPH 6.0f
 #define VOLVO_C1_PA_SPOOF_PEDAL_MAX 100U  // 10.0 % (0x55 AccPedal, 0.1 %)
 static VolvoC1CamFrames volvo_c1_ecm4_frames;
