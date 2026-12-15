@@ -9,12 +9,14 @@ from openpilot.starpilot.car.volvo import (
   op_stop_braking_settings,
   op_stops_settings,
   resume_assist_settings,
+  stop_sign_2s_settings,
 )
 
 # Display order on the vehicle page: stop and go first (a car ahead, then none), then braking and stops
 MODULES = (
   resume_assist_settings,
   op_pullaway_settings,
+  stop_sign_2s_settings,
   op_braking_settings,
   op_stop_braking_settings,
   op_stops_settings,
@@ -40,6 +42,10 @@ QUESTIONS = {
     "Turn on Volvo V40 pull-away? In a stock ACC hold with no car ahead your Resume press releases the brake hold and " +
     "the car pulls away; stock ACC takes over at about 4 km/h and accelerates to your set speed. Takes effect next drive.",
     "Turn off pull-away? Resume in a hold with no car ahead does nothing again, as in stock. Takes effect next drive."),
+  stop_sign_2s_settings.KEY: (
+    "Turn on the stop-sign 2 s auto-resume shadow? At a stop sign, after the hold latches, StarPilot only LOGS whether it " +
+    "would pull away 2 s later and what would stop it. Nothing is sent to the car.",
+    "Turn off the stop-sign 2 s auto-resume shadow? It stops logging."),
   op_stops_settings.KEY: (
     "Turn on Volvo V40 'OP stops and holds'? At a stop with no car ahead OP stops and holds the car with City " +
     "Safety on, then presses Cancel so ACC can be set again: the hold lets go, keep your foot on the brake. OP may also " +

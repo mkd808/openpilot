@@ -7,7 +7,7 @@ import pytest
 
 from opendbc.car.volvo.interface import CarInterface
 from opendbc.car.volvo.values import CAR
-from openpilot.starpilot.car.volvo import nvme_storage_settings, vehicle_settings
+from openpilot.starpilot.car.volvo import nvme_storage_settings, op_pullaway_settings, stop_sign_2s_settings, vehicle_settings
 from openpilot.starpilot.ui.vehicle_bool import VEHICLE_BOOL_KEYS, confirmation_question
 
 try:  # libparams_c is built for the device; on a dev machine without it only the registry test runs
@@ -56,7 +56,8 @@ def vehicle_rows(owner, current):
 
 def test_registry_keys_and_questions():
   assert vehicle_settings.KEYS == {
-    'VolvoC1ResumeAssist', 'VolvoC1PullAway', 'VolvoC1OpBraking', 'VolvoC1OpStopBraking', 'VolvoC1OpStops', 'VolvoNvmeStorage'}
+    'VolvoC1ResumeAssist', 'VolvoC1PullAway', 'VolvoC1StopSign2sShadow', 'VolvoC1OpBraking', 'VolvoC1OpStopBraking',
+    'VolvoC1OpStops', 'VolvoNvmeStorage'}
   assert vehicle_settings.KEYS <= VEHICLE_BOOL_KEYS
   for key in vehicle_settings.KEYS:
     on = confirmation_question(SimpleNamespace(key=key, value='On'))
@@ -70,6 +71,8 @@ def test_every_flag_toggle_round_trips_through_the_vehicle_page(flags, tmp_path)
   rows = vehicle_rows(owner, current)
   assert {m.KEY for m in FLAG_TOGGLES} <= set(rows)
   for module in FLAG_TOGGLES:
+    if module is stop_sign_2s_settings:  # a sub-toggle of the pull-away: On needs it on
+      open(flags[op_pullaway_settings.KEY], 'a').close()
     row = vehicle_rows(owner, current)[module.KEY]
     assert row.available and row.value == 'Off'
     request = row_change(row)
