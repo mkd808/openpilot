@@ -1,4 +1,5 @@
 import os
+import time
 from collections import deque
 import numpy as np
 from opendbc.can import CANPacker
@@ -108,6 +109,9 @@ class CarController(CarControllerBase):
     self.c1_ec_frame = None  # the frame OP's early Cancel began, None while it doesn't press
     self.c1_ec_done = False  # once per stop: pressed, skipped or timed out
     self.c1_ec_brake_light = False  # the driver's brake light came on in this stop's standstill
+    self.c1_fs_lead_stop = False  # OP's lead (not the camera's target) was there as this stop reached the standstill
+    self.c1_tb_frame = None  # the "tap the brake" alert's start, None while it is off (C1_TAP_BRAKE_ALERT_FILE)
+    self._c1_tap_brake_file(False)  # a stale file from a crashed card must not show the alert
     self.c1_lka_prev = False  # previous dash LKA switch state, for the double-tap edge detector
     self.c1_lka_edge_frame = None
     # Pull-away from a camera-led no-lead hold (C1_OP_PULLAWAY_FLAG): the panda allows it only with the C1_PULLAWAY flag
@@ -500,7 +504,41 @@ class CarController(CarControllerBase):
                      f"{(self.frame - self.c1_ec_latch_frame) * DT_CTRL:.2f} s after the latch")
       self.c1_ec_frame, self.c1_ec_done = None, True
       return
+    if self.c1_tb_frame is None and (self.c1_fs_lead_stop or since >= CCP.C1_EARLY_CANCEL_ALERT_FRAMES):
+      # route 7c at 398.3 s: the ECM ignored the Cancel (a lead at the hold) and went b9 at latch +2.58 s. The driver's
+      # brake light is the hand-back that still works: ask for it now, while it can still beat the b9
+      lead = " (a lead at the hold)" if self.c1_fs_lead_stop else ""
+      carlog.warning(f"volvo_c1_tap_brake start {(self.frame - self.c1_ec_latch_frame) * DT_CTRL:.2f} s after the latch, " +
+                     f"{since * DT_CTRL:.2f} s into the Cancel{lead}")
+      self.c1_tb_frame = self.frame
+      self._c1_tap_brake_file(True)
     self._c1_cancel(CS, sends)
+
+  def _c1_tap_brake(self, CC, CS) -> None:
+    """The "tap the brake" alert (C1_TAP_BRAKE_ALERT_FILE), raised by _c1_early_cancel: on until the ECM drops ACC, the
+    driver's brake (light or pedal), the gas, or C1_TAP_BRAKE_MAX_FRAMES (by then the ECM's b9 has come or not)."""
+    if self.c1_tb_frame is None:
+      return
+    why = ("the ECM dropped ACC" if not self.c1_ecm_engaged else
+           "the brake" if getattr(CS, "c1_brake_light", False) or CS.out.brakePressed else
+           "the gas" if CS.out.gasPressed else
+           "timeout" if self.frame - self.c1_tb_frame >= CarControllerParams.C1_TAP_BRAKE_MAX_FRAMES else None)
+    if why is not None:
+      carlog.warning(f"volvo_c1_tap_brake end ({why}) after {(self.frame - self.c1_tb_frame) * DT_CTRL:.2f} s")
+      self.c1_tb_frame = None
+      self._c1_tap_brake_file(False)
+
+  @staticmethod
+  def _c1_tap_brake_file(on: bool) -> None:
+    path = CarControllerParams.C1_TAP_BRAKE_ALERT_FILE
+    try:
+      if on:
+        with open(path, "w") as f:
+          f.write(f"{time.monotonic():.3f}")  # CLOCK_MONOTONIC is system-wide: selfdrived ages it against its own
+      else:
+        os.remove(path)
+    except OSError:
+      pass  # already gone, or no /dev/shm (a Mac test run): the carlog still has it
 
   def _c1_hold_mode(self) -> bool:
     return (CarControllerParams.C1_FULLSTOP_HOLD or self.c1_fs_hold_armed or self.c1_c3_armed or
@@ -515,7 +553,7 @@ class CarController(CarControllerBase):
       self.c1_lt_max_bstat, self.c1_lt_latched = 0, False
     self.c1_fs_stage, self.c1_fs_frame = stage, self.frame
     if stage in (0, 1):
-      self.c1_fs_lead_seen = False
+      self.c1_fs_lead_seen = self.c1_fs_lead_stop = False
     if stage == 3:  # a new standstill: the early ECM hand-back starts over
       self.c1_ec_latch_frame, self.c1_ec_frame, self.c1_ec_done, self.c1_ec_brake_light = None, None, False, False
     if (stage == 3 and self._c1_hold_mode()) or (stage == 2 and self.c1_c3_armed):
@@ -579,7 +617,20 @@ class CarController(CarControllerBase):
       elif s == 1 and v < CCP.C1_FULLSTOP_BIT_SPEED:
         self._c1_fs_go(2, CS, "stopping")
       elif s == 2 and stopped:
+        cam_target = any(int(f["ACCStatusTracking"]) for f in getattr(CS, "c1_fsm0_frames", []))
+        if cam_target and getattr(CS, "c1_cam_acc_active", False):
+          # the camera has its own target: its stock lead-gated hold is a clean one (its Resume and lead drive-off work),
+          # unlike OP's hold, whose Cancel the ECM ignored with a lead there (route 7c at 398.3 s): the standstill is the
+          # camera's (cam_owns at a standstill), no OP latch, no early Cancel
+          self._c1_fs_go(0, CS, "standstill behind the camera's target: the camera holds")
+          return
         hold = self._c1_hold_mode()
+        if hold and CC.hudControl.leadVisible:
+          # OP's lead only (route 7c at 397.4 s: radar 21 m at a stop sign, the camera without a target): the camera would
+          # cancel this stop as one it didn't make, so there's no clean hand-back; OP holds, and with the Cancel's start the
+          # driver gets "tap the brake" (_c1_early_cancel), the hand-back the ECM still takes
+          self.c1_fs_lead_stop = True
+          carlog.warning("volvo_c1_fullstop lead at the standstill (OP's, not the camera's): OP holds, tap the brake from the Cancel")
         self._c1_fs_go(3 if hold else 5, CS, "standstill" if hold else "standstill: hand over")
       return
     if s in (3, 4):
@@ -613,6 +664,7 @@ class CarController(CarControllerBase):
       self.c1_ecm_engaged, self.c1_ecm3_frame = (int(ecm3[-1]["Byte_7"]) & 0x3) == 0x3, self.frame
     elif self.c1_ecm3_frame is None or self.frame - self.c1_ecm3_frame > CCP.C1_ECM3_MAX_AGE_FRAMES:
       self.c1_ecm_engaged = False
+    self._c1_tap_brake(CC, CS)
     request_frames, mode_frames = CS.c1_stock_acc_request_frames, CS.c1_stock_acc_mode_frames
     cam_active = getattr(CS, "c1_cam_acc_active", False)
     pa_sends = self._c1_pullaway(CC, CS, request_frames, mode_frames)
@@ -827,6 +879,13 @@ class CarController(CarControllerBase):
           # a full stop never lets go: the brake module ignored the re-apply after a release (route 0000003f at 161.7 s
           # and 240 s, 10-12 km/h: no pressure again, the car crawled at 8.5 km/h); the request eases instead
           released = False
+          # ... but never past C1_FULLSTOP_REQUEST_MAX: route 7c at 304.1 s the ease reached +0.08, brake mode and the
+          # flags went all the same, and the module ignored their return (13-9 km/h coasting to the line)
+          goal = min(goal, CCP.C1_FULLSTOP_REQUEST_MAX)
+          if not self.c1_ob_deep and self.c1_want > CCP.C1_FULLSTOP_REQUEST_MIN:
+            # the stop's own request no deeper than C1_FULLSTOP_REQUEST_MIN: route 7c at 392-397 s -1.6 built the
+            # pressure ~35/s to -3.3 m/s^2, 25 m short. The planner wanting more (a lead) or a deep stop still gets it
+            goal = max(goal, CCP.C1_FULLSTOP_REQUEST_MIN)
         if released and not self.c1_ob_release:
           carlog.warning(f"volvo_c1_op_brake overshoot release at {CS.out.aEgo:+.2f} m/s^2, target {target:+.2f}")
         self.c1_ob_release = released

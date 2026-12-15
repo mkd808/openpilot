@@ -129,3 +129,17 @@ def test_hold_brake_alert_only_when_stopped():
   assert hold_brake_alert(0., True)  # stopped at the line: "Hold the Brake"
   assert not hold_brake_alert(10 / 3.6, True)  # still rolling: BRAKE!
   assert not hold_brake_alert(0., False)
+
+
+def test_tap_brake_alert_follows_the_car_sides_file(tmp_path):
+  from openpilot.selfdrive.selfdrived.volvo_brake_gap import TAP_BRAKE_MAX_AGE_S, TapBrakeAlert
+  path = tmp_path / "volvo_c1_tap_brake"
+  alert = TapBrakeAlert(str(path))
+  assert not alert.active(100.)  # no file: no alert
+  path.write_text("100.000")  # the car side's start, CLOCK_MONOTONIC
+  assert alert.active(100.) and alert.active(100. + TAP_BRAKE_MAX_AGE_S - 0.1)
+  assert not alert.active(100. + TAP_BRAKE_MAX_AGE_S + 0.1)  # a stale file (a crashed card) never shows it
+  path.write_text("")
+  assert not alert.active(100.)  # half-written
+  path.unlink()
+  assert not alert.active(100.)

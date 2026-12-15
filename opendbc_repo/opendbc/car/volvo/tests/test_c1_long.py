@@ -1415,6 +1415,39 @@ def test_full_stop_keeps_braking_through_an_overshoot(fullstop_flags):
     assert braking(out) and not drive.cc.c1_ob_release
 
 
+def test_full_stop_overshoot_ease_never_leaves_brake_mode(fullstop_flags):
+  # route 7c at 304.1 s, a stop sign at 16.5 km/h (above the 15 km/h commit): braking at -2.2 for the planner's ~0, the
+  # ease lifted the request to +0.08 > C1_BRAKE_EXIT, brake mode and the flags went, and the brake module ignored their
+  # return 0.66 s later. The request stays at or below C1_FULLSTOP_REQUEST_MAX, so the flags never drop
+  drive = Drive(param=50)
+  stop_brake(drive, 200, v_ego=6.)
+  assert drive.cc.c1_fs_stage == 1
+  drive.cc.c1_ob_pressure = True  # the brake module's pressure is up (0x1B0), so the request follows the overshoot ease
+  for accel in (-0.24, -0.14, -0.02, 0.07, 0.19):
+    for _ in range(25):
+      out = stop_brake(drive, 1, v_ego=4.6, a_ego=-2.2, accel=accel, stop_decel=0.6)
+      assert braking(out), accel
+      assert fs_bits(out)[3] <= -1 and drive.cc.c1_accel <= CarControllerParams.C1_FULLSTOP_REQUEST_MAX + 1e-6, accel
+
+
+def test_full_stop_request_capped_for_the_stop_itself(fullstop_flags):
+  # route 7c at 392-394 s: 36 km/h, the stop's request reached -1.6 (the planner -0.5..-1.0, stopDecel 1.35): the pressure
+  # built ~35/s to -3.3 m/s^2 and the car stopped 25 m short. The stop's own request stops at C1_FULLSTOP_REQUEST_MIN
+  drive = Drive(param=50)
+  out = stop_brake(drive, 300, v_ego=10., accel=-0.6, stop_decel=1.35)
+  assert drive.cc.c1_fs_stage == 1 and braking(out) and not drive.cc.c1_ob_deep
+  assert fs_bits(out)[3] >= round(CarControllerParams.C1_FULLSTOP_REQUEST_MIN / 0.08)  # -1.0 = -12 counts, not -20
+
+
+@pytest.mark.parametrize("kwargs", [dict(accel=-1.6, stop_decel=1.0),  # the planner wants more (a lead): it gets it
+                                    dict(accel=-0.6, stop_decel=1.8)])  # a deep stop (stopDecel > 1.5)
+def test_full_stop_request_cap_lets_real_need_through(fullstop_flags, kwargs):
+  drive = Drive(param=50)
+  out = stop_brake(drive, 300, v_ego=10., **kwargs)
+  assert drive.cc.c1_fs_stage == 1 and braking(out)
+  assert fs_bits(out)[3] < round(CarControllerParams.C1_FULLSTOP_REQUEST_MIN / 0.08)
+
+
 def test_overshoot_still_releases_without_full_stop(stop_flag):
   drive = Drive(param=50)
   stop_brake(drive, 200, v_ego=6.)
@@ -2432,4 +2465,112 @@ def test_early_cancel_starts_over_at_the_next_standstill(early_cancel_flag):
   assert drive.cc.c1_ec_frame is not None
   drive.cc._c1_fs_go(3, SimpleNamespace(out=SimpleNamespace(vEgo=0.)), "standstill")
   assert drive.cc.c1_ec_latch_frame is None and drive.cc.c1_ec_frame is None and not drive.cc.c1_ec_done
+
+
+# "Tap the brake" (route 7c at 398.3 s): the ECM ignored the early Cancel with a lead at the hold and locked ACC out at b9
+@pytest.fixture
+def tap_brake_file(tmp_path, monkeypatch):
+  path = tmp_path / "volvo_c1_tap_brake"
+  monkeypatch.setattr(CarControllerParams, "C1_TAP_BRAKE_ALERT_FILE", str(path))
+  return path
+
+
+def test_tap_brake_when_the_ecm_ignores_the_cancel(early_cancel_flag, tap_brake_file):
+  CCP = CarControllerParams
+  drive = Drive(param=50)
+  tick = clock(drive)
+  stopped_for_the_latch(drive, tick)
+  on = []
+  for _ in range(CCP.C1_EARLY_CANCEL_DELAY_FRAMES + CCP.C1_EARLY_CANCEL_MAX_FRAMES + 50):
+    tick(ecm3=ECM3_ENGAGED_60, **EC_HOLD)
+    on.append(tap_brake_file.exists())
+  first = on.index(True)
+  assert first == CCP.C1_EARLY_CANCEL_DELAY_FRAMES + CCP.C1_EARLY_CANCEL_ALERT_FRAMES  # latch +0.5 s, not the +0.8 timeout
+  assert all(on[first:])  # still on after the Cancel gave up: the brake light is what's left
+  tick(ecm3=ECM3_ENGAGED_60, brake_light=True, **EC_HOLD)
+  assert not tap_brake_file.exists() and drive.cc.c1_tb_frame is None
+
+
+def test_tap_brake_ends_when_the_ecm_drops(early_cancel_flag, tap_brake_file):
+  CCP = CarControllerParams
+  drive = Drive(param=50)
+  tick = clock(drive)
+  stopped_for_the_latch(drive, tick)
+  for _ in range(CCP.C1_EARLY_CANCEL_DELAY_FRAMES + CCP.C1_EARLY_CANCEL_ALERT_FRAMES + 1):
+    tick(ecm3=ECM3_ENGAGED_60, **EC_HOLD)
+  assert tap_brake_file.exists()
+  for _ in range(3):
+    tick(ecm3=ECM3_DROPPED_60, **EC_HOLD)
+  assert not tap_brake_file.exists()
+
+
+def test_no_tap_brake_when_the_cancel_works(early_cancel_flag, tap_brake_file):
+  # routes 69/7b/7d: the ECM dropped ACC 0.04-0.09 s into the Cancel
+  drive = Drive(param=50)
+  tick = clock(drive)
+  stopped_for_the_latch(drive, tick)
+  for i in range(CarControllerParams.C1_EARLY_CANCEL_DELAY_FRAMES + 300):
+    tick(ecm3=ECM3_ENGAGED_60 if i < CarControllerParams.C1_EARLY_CANCEL_DELAY_FRAMES + 8 else ECM3_DROPPED_60, **EC_HOLD)
+    assert not tap_brake_file.exists() and drive.cc.c1_tb_frame is None
+
+
+def test_tap_brake_gives_up_after_the_b9(early_cancel_flag, tap_brake_file):
+  CCP = CarControllerParams
+  drive = Drive(param=50)
+  tick = clock(drive)
+  stopped_for_the_latch(drive, tick)
+  for _ in range(CCP.C1_EARLY_CANCEL_DELAY_FRAMES + CCP.C1_EARLY_CANCEL_ALERT_FRAMES + CCP.C1_TAP_BRAKE_MAX_FRAMES + 5):
+    tick(ecm3=ECM3_ENGAGED_60, **EC_HOLD)
+  assert not tap_brake_file.exists()
+
+
+def test_lead_at_the_standstill_taps_the_brake_from_the_cancel(monkeypatch, tap_brake_file):
+  # route 7c at 397.4 s, a stop sign: OP's radar lead at 21 m (the camera active, without a target) as OP's stop reached
+  # 0 km/h. OP still holds (the camera would cancel a stop it didn't make), and the alert starts with the Cancel
+  import opendbc.car.volvo.carcontroller as carcontroller
+  CCP = CarControllerParams
+  flags = (CCP.C1_OP_STOP_BRAKE_FLAG, CCP.C1_OP_FULLSTOP_FLAG, CCP.C1_OP_EARLY_CANCEL_FLAG)
+  monkeypatch.setattr(carcontroller.os.path, "exists", lambda path: path in flags)
+  monkeypatch.setattr(CCP, "C1_FULLSTOP_HOLD", True)
+  drive = Drive(param=50)
+  t = [1_000_000]
+
+  def tick(frames, **kwargs):
+    for _ in range(frames):
+      t[0] += 10_000
+      lib.set_timer(t[0])
+      stop_brake(drive, 1, ecm=True, ecm3=ECM3_ENGAGED_60, **kwargs)
+  tick(200, v_ego=6.)
+  tick(20, v_ego=0.5, lead=True)
+  assert drive.cc.c1_fs_stage == 2
+  tick(1, standstill=True, lead=True)
+  assert drive.cc.c1_fs_stage == 3 and drive.cc.c1_fs_lead_stop
+  on, cancels = [], []
+  for _ in range(CCP.C1_EARLY_CANCEL_DELAY_FRAMES + 5):
+    tick(1, standstill=True, lead=True, brake_hold=True)
+    on.append(tap_brake_file.exists())
+    cancels.append(bool(car_cancels(drive)))
+  assert cancels.index(True) == on.index(True)  # from the Cancel's first frame, not 0.2 s into it
+  assert on.index(True) == CCP.C1_EARLY_CANCEL_DELAY_FRAMES
+
+
+FSM0_ACTIVE_TARGET = bytes.fromhex("b1906f000000638f")  # FSM0_ACTIVE with ACCStatusTracking (byte 7 bit 0): a target
+
+
+def test_camera_target_at_the_standstill_is_the_cameras_hold(fullstop_flags):
+  # the camera has its own target as OP's stop reaches 0 km/h: its stock lead-gated hold, no OP latch or early Cancel
+  drive = Drive(param=50)
+  stop_brake(drive, 200, v_ego=6.)
+  stop_brake(drive, 20, v_ego=0.5)
+  assert drive.cc.c1_fs_stage == 2
+  stop_brake(drive, 1, standstill=True, lead=True, fsm0=FSM0_ACTIVE_TARGET)
+  assert drive.cc.c1_fs_stage == 0 and not drive.c2_hold and not drive.cancels
+  out = stop_brake(drive, 5, standstill=True, lead=True, fsm0=FSM0_ACTIVE_TARGET)
+  assert out[FSM2] == FSM2_DRIVE and drive.cc.c1_fs_stage == 0  # the camera's own frames at the standstill
+
+
+def test_no_lead_at_the_standstill_is_ops_hold(fullstop_flags):
+  drive = Drive(param=50)
+  to_hold(drive)
+  assert not drive.cc.c1_fs_lead_stop
 

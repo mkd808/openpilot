@@ -15,6 +15,7 @@ The warning fires when, for HOLD_S:
 Replayed over routes 0f, 10, 12, 13 and 16 it fires once: route 16 at 126.0 s, 58 m from the stopped car and about
 3.5 s before the driver braked.
 """
+import os
 
 WANT_BELOW = -0.8  # m/s^2, OP's desired accel
 WANT_MARGIN = 0.3  # m/s^2: OP wants this much more than the accel that went out (step 2b: OP may brake to ~-1.0 itself)
@@ -73,6 +74,29 @@ FULL_STOP_NO_HOLD_S = 2.0
 # Stopped at the line, the handoff is "hold the brake", not a collision warning: shown this long (selfdrived)
 HOLD_BRAKE_ALERT_S = 3.0
 HOLD_BRAKE_EVENT_TYPE = 'volvoHoldBrake'
+
+
+# OP's hold at a standstill: the ECM ignored OP's early Cancel (route 7c at 398.3 s, a lead at the hold) and its b9 at the
+# latch +2.6 s would refuse Set for the drive. The car side (carcontroller._c1_tap_brake) keeps a file while the driver
+# should tap the brake (the brake light makes the ECM drop ACC 0.55-0.59 s later), holding the alert's start in
+# CLOCK_MONOTONIC (system-wide). Older than TAP_BRAKE_MAX_AGE_S it is a crashed card's file.
+TAP_BRAKE_EVENT_TYPE = 'volvoTapBrake'
+TAP_BRAKE_MAX_AGE_S = 3.0
+
+
+class TapBrakeAlert:
+  def __init__(self, path: str):
+    self.path = path
+
+  def active(self, now: float) -> bool:
+    if not os.path.exists(self.path):
+      return False
+    try:
+      with open(self.path) as f:
+        start = float(f.read())
+    except (OSError, ValueError):
+      return False
+    return 0. <= now - start < TAP_BRAKE_MAX_AGE_S
 
 
 def hold_brake_alert(v_ego: float, handoff: bool) -> bool:

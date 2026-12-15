@@ -32,7 +32,8 @@ from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 from openpilot.selfdrive.selfdrived.events import Events, ET, Alert, EngagementAlert, Priority as AlertPriority
 from openpilot.selfdrive.selfdrived.bookmarks import BookmarkCounter
 from openpilot.selfdrive.selfdrived.volvo_brake_gap import (BrakeGapWarning, StopHandoffAlert, HOLD_BRAKE_ALERT_S,
-                                                            HOLD_BRAKE_EVENT_TYPE, hold_brake_alert)
+                                                            HOLD_BRAKE_EVENT_TYPE, TAP_BRAKE_EVENT_TYPE, TapBrakeAlert,
+                                                            hold_brake_alert)
 from openpilot.starpilot.bookmark_state import BookmarkCheckpoint
 from openpilot.starpilot.longitudinal.enhanced_stop_alert import HoldAlertState, EVENT_TYPE as FORCE_STOP_HOLD
 from openpilot.selfdrive.selfdrived.helpers import (ExcessiveActuationCheck, jetlink_in_control, jetlink_lost_alert,
@@ -127,6 +128,7 @@ class SelfdriveD:
     self.volvo_full_stop_flag = ResumeAssistFlag(VolvoCCP.C1_OP_FULLSTOP_FLAG)
     self.volvo_full_stop_hold = VolvoCCP.C1_FULLSTOP_HOLD
     self.volvo_c3_flag = ResumeAssistFlag(VolvoCCP.C1_OP_C3_FLAG)
+    self.volvo_tap_brake = TapBrakeAlert(VolvoCCP.C1_TAP_BRAKE_ALERT_FILE) if volvo_v40_long else None
     self.ordinary_axis_ack_required = axis_policy_for(self.CP).ordinary_axis_ack_required
     self.aol_cruise_main_required = axis_policy_for(self.CP).cruise_main_required
     self.axis_transport_required = self.aol_replay or self.ordinary_axis_ack_required
@@ -1431,6 +1433,16 @@ class SelfdriveD:
       alerts.append(alert)
     else:
       clear_event_types.add(HOLD_BRAKE_EVENT_TYPE)
+    tap_brake = getattr(self, 'volvo_tap_brake', None)
+    if tap_brake is not None and tap_brake.active(time.monotonic()):
+      # V40 OP hold: the ECM ignored OP's Cancel (route 7c, a lead at the hold); a brake tap now beats its lockout
+      alert = Alert("TAP THE BRAKE NOW", "ECM kept ACC: lockout in 2 s", log.SelfdriveState.AlertStatus.critical,
+                    log.SelfdriveState.AlertSize.full, AlertPriority.HIGH, car.CarControl.HUDControl.VisualAlert.brakePressed,
+                    log.SelfdriveState.AudibleAlert.warningImmediate, 0.)
+      alert.alert_type, alert.event_type = "volvoTapBrake/warning", TAP_BRAKE_EVENT_TYPE
+      alerts.append(alert)
+    else:
+      clear_event_types.add(TAP_BRAKE_EVENT_TYPE)
     from openpilot.starpilot.car.gm.radar_recovery import EVENT_TYPE as RADAR_RECOVERY_EVENT, RecoveryNotification
     if not hasattr(self, 'radar_recovery_notification'):
       self.radar_recovery_notification = RecoveryNotification()
