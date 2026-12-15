@@ -112,6 +112,11 @@ class CarController(CarControllerBase):
     self.c1_fs_lead_stop = False  # OP's lead (not the camera's target) was there as this stop reached the standstill
     self.c1_tb_frame = None  # the "tap the brake" alert's start, None while it is off (C1_TAP_BRAKE_ALERT_FILE)
     self._c1_tap_brake_file(False)  # a stale file from a crashed card must not show the alert
+    self.c1_op_stop_on = False  # C1_OP_STOP_FILE is up (OP's own stop, _c1_fullstop stage 1 on)
+    self._c1_alert_file(CarControllerParams.C1_OP_STOP_FILE, False)
+    self.c1_pg_resume_frame = None  # a Resume outside a window, still held: "press gas" once it lasts C1_PRESS_GAS_DELAY_FRAMES
+    self.c1_pg_frame = None  # the "press gas to move" cue's start, None while it is off (C1_PRESS_GAS_ALERT_FILE)
+    self._c1_alert_file(CarControllerParams.C1_PRESS_GAS_ALERT_FILE, False)
     self.c1_lka_prev = False  # previous dash LKA switch state, for the double-tap edge detector
     self.c1_lka_edge_frame = None
     # Pull-away from a camera-led no-lead hold (C1_OP_PULLAWAY_FLAG): the panda allows it only with the C1_PULLAWAY flag
@@ -528,9 +533,49 @@ class CarController(CarControllerBase):
       self.c1_tb_frame = None
       self._c1_tap_brake_file(False)
 
+  def _c1_press_gas(self, CC, CS) -> None:
+    """The "press gas to move" cue (C1_PRESS_GAS_ALERT_FILE, route 7f at 465.5 s): the driver's Resume at a standstill in a
+    hold with no pull-away window open, and the BCM still holding C1_PRESS_GAS_DELAY_FRAMES later (the camera's stopping bit
+    keeps it: a no-lead stock Resume never drives off). The window's own gate is unchanged (it never arms while the camera
+    has hydraulic flag B). On until the gas, motion, the hold's end or C1_PRESS_GAS_MAX_FRAMES."""
+    CCP = CarControllerParams
+    hold = bool(getattr(CS, "c1_brake_hold", False))
+    pressed = self._c1_resume_pressed(CS)
+    moving = CS.out.vEgo > CCP.C1_PRESS_GAS_MOVING
+    if self.c1_pg_frame is not None:
+      why = ("the gas" if CS.out.gasPressed else "moving" if moving else "the hold ended" if not hold else
+             "timeout" if self.frame - self.c1_pg_frame >= CCP.C1_PRESS_GAS_MAX_FRAMES else None)
+      if why is not None:
+        carlog.warning(f"volvo_c1_press_gas end ({why}) after {(self.frame - self.c1_pg_frame) * DT_CTRL:.2f} s")
+        self.c1_pg_frame = None
+        self._c1_alert_file(CCP.C1_PRESS_GAS_ALERT_FILE, False)
+      return
+    window = self.c1_pa_state in ("prep", "release", "drive")
+    if pressed and CC.enabled and CS.out.standstill and hold and not window:
+      self.c1_pg_resume_frame = self.frame
+    if self.c1_pg_resume_frame is None:
+      return
+    if CS.out.gasPressed or moving or not hold or window:
+      self.c1_pg_resume_frame = None  # it let go (stock, with the camera's target) or the driver went
+    elif self.frame - self.c1_pg_resume_frame >= CCP.C1_PRESS_GAS_DELAY_FRAMES:
+      carlog.warning(f"volvo_c1_press_gas start: Resume {(self.frame - self.c1_pg_resume_frame) * DT_CTRL:.2f} s ago, the hold "
+                     f"still latched, no pull-away window (state {self.c1_pa_state})")
+      self.c1_pg_resume_frame, self.c1_pg_frame = None, self.frame
+      self._c1_alert_file(CCP.C1_PRESS_GAS_ALERT_FILE, True)
+
+  @staticmethod
+  def _c1_resume_pressed(CS) -> bool:
+    # the driver's Resume press (CarState's edge). Not c1_button_frames: those carry only C1_BUTTON_STOCK_SIGNALS, without
+    # ACCResumeBtn (route 7f: the pull-away's "Resume ... ago" was never logged)
+    return any(be.pressed and be.type == structs.CarState.ButtonEvent.Type.resumeCruise for be in CS.out.buttonEvents)
+
   @staticmethod
   def _c1_tap_brake_file(on: bool) -> None:
-    path = CarControllerParams.C1_TAP_BRAKE_ALERT_FILE
+    CarController._c1_alert_file(CarControllerParams.C1_TAP_BRAKE_ALERT_FILE, on)
+
+  @staticmethod
+  def _c1_alert_file(path: str, on: bool) -> None:
+    """A /dev/shm file selfdrived (another process) shows an alert by: it holds the start in CLOCK_MONOTONIC."""
     try:
       if on:
         with open(path, "w") as f:
@@ -552,6 +597,9 @@ class CarController(CarControllerBase):
                      f"camera_standby(c2)={self.c1_c2} takeover={self.c1_tko_armed}")
       self.c1_lt_max_bstat, self.c1_lt_latched = 0, False
     self.c1_fs_stage, self.c1_fs_frame = stage, self.frame
+    if bool(stage) != self.c1_op_stop_on:  # OP's own stop, for selfdrived's "Hold the Brake" (C1_OP_STOP_FILE)
+      self.c1_op_stop_on = bool(stage)
+      self._c1_alert_file(CarControllerParams.C1_OP_STOP_FILE, self.c1_op_stop_on)
     if stage in (0, 1):
       self.c1_fs_lead_seen = self.c1_fs_lead_stop = False
     if stage == 3:  # a new standstill: the early ECM hand-back starts over
@@ -665,6 +713,7 @@ class CarController(CarControllerBase):
     elif self.c1_ecm3_frame is None or self.frame - self.c1_ecm3_frame > CCP.C1_ECM3_MAX_AGE_FRAMES:
       self.c1_ecm_engaged = False
     self._c1_tap_brake(CC, CS)
+    self._c1_press_gas(CC, CS)
     request_frames, mode_frames = CS.c1_stock_acc_request_frames, CS.c1_stock_acc_mode_frames
     cam_active = getattr(CS, "c1_cam_acc_active", False)
     pa_sends = self._c1_pullaway(CC, CS, request_frames, mode_frames)
@@ -1044,7 +1093,7 @@ class CarController(CarControllerBase):
       self.c1_pa_hold_frame = None
     elif self.c1_pa_hold_frame is None:
       self.c1_pa_hold_frame = self.frame
-    if any(f.get("ACCResumeBtn") for f in getattr(CS, "c1_button_frames", [])):
+    if self._c1_resume_pressed(CS):
       self.c1_pa_resume_frame = self.frame
 
   def _c1_pa_fresh(self, rx) -> bool:

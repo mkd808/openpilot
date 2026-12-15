@@ -33,7 +33,8 @@ from openpilot.selfdrive.selfdrived.events import Events, ET, Alert, EngagementA
 from openpilot.selfdrive.selfdrived.bookmarks import BookmarkCounter
 from openpilot.selfdrive.selfdrived.volvo_brake_gap import (BrakeGapWarning, StopHandoffAlert, HOLD_BRAKE_ALERT_S,
                                                             HOLD_BRAKE_EVENT_TYPE, TAP_BRAKE_EVENT_TYPE, TapBrakeAlert,
-                                                            hold_brake_alert)
+                                                            OP_STOP_MAX_AGE_S, PRESS_GAS_EVENT_TYPE, PRESS_GAS_MAX_AGE_S,
+                                                            driver_going, hands_free_hold, hold_brake_alert)
 from openpilot.starpilot.bookmark_state import BookmarkCheckpoint
 from openpilot.starpilot.longitudinal.enhanced_stop_alert import HoldAlertState, EVENT_TYPE as FORCE_STOP_HOLD
 from openpilot.selfdrive.selfdrived.helpers import (ExcessiveActuationCheck, jetlink_in_control, jetlink_lost_alert,
@@ -127,6 +128,11 @@ class SelfdriveD:
     self.volvo_op_braking_flag = ResumeAssistFlag(VolvoCCP.C1_OP_BRAKE_FLAG)  # step 2b's flag file, checked once a second
     self.volvo_full_stop_flag = ResumeAssistFlag(VolvoCCP.C1_OP_FULLSTOP_FLAG)
     self.volvo_full_stop_hold = VolvoCCP.C1_FULLSTOP_HOLD
+    # the car side's own hold switches (route 7f: only the constant was read here since 2b09219a10), see hands_free_hold
+    self.volvo_full_stop_hold_flag = ResumeAssistFlag(VolvoCCP.C1_OP_FULLSTOP_HOLD_FLAG)
+    self.volvo_early_cancel_flag = ResumeAssistFlag(VolvoCCP.C1_OP_EARLY_CANCEL_FLAG)
+    self.volvo_op_stop = TapBrakeAlert(VolvoCCP.C1_OP_STOP_FILE, OP_STOP_MAX_AGE_S) if volvo_v40_long else None
+    self.volvo_press_gas = TapBrakeAlert(VolvoCCP.C1_PRESS_GAS_ALERT_FILE, PRESS_GAS_MAX_AGE_S) if volvo_v40_long else None
     self.volvo_c3_flag = ResumeAssistFlag(VolvoCCP.C1_OP_C3_FLAG)
     self.volvo_tap_brake = TapBrakeAlert(VolvoCCP.C1_TAP_BRAKE_ALERT_FILE) if volvo_v40_long else None
     self.ordinary_axis_ack_required = axis_policy_for(self.CP).ordinary_axis_ack_required
@@ -833,13 +839,21 @@ class SelfdriveD:
                                                  op_braking=self.volvo_op_braking_flag.enabled(time.monotonic()))
     if self.volvo_stop_handoff is not None:
       cc = self.sm['carControl']
-      handoff = self.volvo_stop_handoff.update(time.monotonic(), cc.longActive, CS.vEgo, cc.actuators.accel,
+      now = time.monotonic()
+      hold = hands_free_hold(self.volvo_full_stop_hold, self.volvo_full_stop_hold_flag.enabled(now),
+                             self.volvo_early_cancel_flag.enabled(now))
+      handoff = self.volvo_stop_handoff.update(now, cc.longActive, CS.vEgo, cc.actuators.accel,
                                                  cc.hudControl.stopBraking,
-                                                 self.volvo_full_stop_flag.enabled(time.monotonic()), CS.aEgo,
+                                                 self.volvo_full_stop_flag.enabled(now), CS.aEgo,
                                                  CS.brakeHoldActive,
-                                                 self.volvo_full_stop_hold or self.volvo_c3_flag.enabled(time.monotonic()))
+                                                 hold or self.volvo_c3_flag.enabled(now),
+                                                 op_stop=self.volvo_op_stop is not None and self.volvo_op_stop.active(now))
+      going = driver_going(CS.vEgo, CS.gasPressed)
+      if going:
+        self.volvo_hold_brake_until = 0.  # the driver goes: no 3 s tail (route 7f at 468.1 s)
       if hold_brake_alert(CS.vEgo, handoff):
-        self.volvo_hold_brake_until = time.monotonic() + HOLD_BRAKE_ALERT_S  # stopped at the line: "Hold the Brake"
+        if not going:
+          self.volvo_hold_brake_until = now + HOLD_BRAKE_ALERT_S  # stopped at the line: "Hold the Brake"
       else:
         planner_fcw |= handoff
     if (planner_fcw or model_fcw) and not self.CP.notCar:
@@ -1443,6 +1457,18 @@ class SelfdriveD:
       alerts.append(alert)
     else:
       clear_event_types.add(TAP_BRAKE_EVENT_TYPE)
+    press_gas = getattr(self, 'volvo_press_gas', None)
+    if (press_gas is not None and press_gas.active(time.monotonic()) and
+        not driver_going(CS.vEgo, CS.gasPressed)):
+      # V40 stock hold: the driver's Resume didn't release it (route 7f at 465.5 s, the camera kept its brake flag, so no
+      # pull-away window): only the gas moves the car now
+      alert = Alert("Press Gas to Move", "Resume can't release this hold", log.SelfdriveState.AlertStatus.userPrompt,
+                    log.SelfdriveState.AlertSize.mid, AlertPriority.MID, car.CarControl.HUDControl.VisualAlert.none,
+                    log.SelfdriveState.AudibleAlert.prompt, 0.)
+      alert.alert_type, alert.event_type = "volvoPressGas/warning", PRESS_GAS_EVENT_TYPE
+      alerts.append(alert)
+    else:
+      clear_event_types.add(PRESS_GAS_EVENT_TYPE)
     from openpilot.starpilot.car.gm.radar_recovery import EVENT_TYPE as RADAR_RECOVERY_EVENT, RecoveryNotification
     if not hasattr(self, 'radar_recovery_notification'):
       self.radar_recovery_notification = RecoveryNotification()

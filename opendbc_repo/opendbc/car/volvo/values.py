@@ -314,6 +314,18 @@ class CarControllerParams:
   C1_TAP_BRAKE_MAX_FRAMES = int(2.5 / DT_CTRL)  # past the b9 at latch +2.6 s the alert has nothing left to save
   # how the car side tells selfdrived (another process) to show it: the file exists while the alert is on
   C1_TAP_BRAKE_ALERT_FILE = "/dev/shm/volvo_c1_tap_brake"
+  # OP's own stop (_c1_fullstop stage 1 on, the start in CLOCK_MONOTONIC): selfdrived's "Hold the Brake / OP stopped at the
+  # line" is for OP's stops only. Route 7f showed it through every stock hold (Set at 0 with the brake), and the driver read
+  # it as the tap-the-brake alert
+  C1_OP_STOP_FILE = "/dev/shm/volvo_c1_op_stop"
+  # Route 7f at 465.5 s: the driver's Resume in a stock hold no pull-away window had opened in (the camera kept hydraulic flag
+  # B the whole 18 s hold, so it never armed). The ECM left its hold, the camera's stopping bit kept the BCM's, and nothing
+  # told the driver. Still held this long after a Resume pressed outside a window (a stock release takes ~0.1 s, route 6d),
+  # OP shows "press gas to move" until the gas, motion, the hold's end or C1_PRESS_GAS_MAX_FRAMES
+  C1_PRESS_GAS_DELAY_FRAMES = int(0.5 / DT_CTRL)
+  C1_PRESS_GAS_MAX_FRAMES = int(4.0 / DT_CTRL)
+  C1_PRESS_GAS_MOVING = 0.3  # m/s
+  C1_PRESS_GAS_ALERT_FILE = "/dev/shm/volvo_c1_press_gas"
   # FSM5 active replay: OP keeps its own 0x355 byte 5 alternation (0x55/0xAA) for this long after its last copy, longer than the
   # panda's VOLVO_C1_FSM5_MAX_GAP_US (0.25 s), so a copy the panda checks against OP's previous one always alternates
   C1_FSM5_PARITY_FRAMES = 100

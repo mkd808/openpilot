@@ -2574,3 +2574,29 @@ def test_no_lead_at_the_standstill_is_ops_hold(fullstop_flags):
   to_hold(drive)
   assert not drive.cc.c1_fs_lead_stop
 
+
+
+# Route 7f: selfdrived showed "Hold the Brake / OP stopped at the line" through every stock hold. It now needs OP's own stop,
+# which the car side tells it by C1_OP_STOP_FILE from _c1_fullstop stage 1 until stage 0
+def test_op_stop_file_follows_ops_own_stop(early_cancel_flag, tmp_path, monkeypatch):
+  path = tmp_path / "volvo_c1_op_stop"
+  monkeypatch.setattr(CarControllerParams, "C1_OP_STOP_FILE", str(path))
+  drive = Drive(param=50)
+  assert not path.exists()
+  tick = clock(drive)
+  stopped_for_the_latch(drive, tick)
+  assert drive.cc.c1_fs_stage >= 1 and path.exists()
+  float(path.read_text())  # its start, CLOCK_MONOTONIC (selfdrived ages a crashed card's file out)
+  tick(gas=True, ecm3=ECM3_ENGAGED_60, **EC_HOLD)
+  assert drive.cc.c1_fs_stage == 0 and not path.exists()
+
+
+def test_no_op_stop_file_without_ops_stop(tmp_path, monkeypatch):
+  path = tmp_path / "volvo_c1_op_stop"
+  monkeypatch.setattr(CarControllerParams, "C1_OP_STOP_FILE", str(path))
+  path.write_text("1.000")  # a crashed card's
+  drive = Drive(param=50)
+  assert not path.exists()  # gone at the start
+  for _ in range(100):
+    drive.step(0., standstill=True, brake_hold=True, ecm=True, ecm3=ECM3_ENGAGED_60)  # a stock hold: the camera's
+  assert drive.cc.c1_fs_stage == 0 and not path.exists()
