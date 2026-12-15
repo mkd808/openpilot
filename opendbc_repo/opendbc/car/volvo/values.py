@@ -216,6 +216,15 @@ class CarControllerParams:
   # Latched when a window opens; any change needs no firmware build (volvo_c1.h allows either).
   C1_OP_PULLAWAY_SPOOF_FLAG = "/data/volvo_c1_pa_spoof"
   C1_PA_SPOOFS = ("28c", "55", "off")
+  # Stop-sign 2 s auto-resume, SHADOW (controls/lib/volvo_stop_sign_shadow.py): with this file controlsd logs when a Resume
+  # would go 2 s after a stop-sign hold's window armed. Nothing is sent. The car side's part is C1_PA_STATUS_FILE: the
+  # window's state and the camera/BCM gates controlsd can't see, written while the flag is on
+  C1_SS2S_FLAG = "/data/volvo_c1_ss2s"
+  # reserved for the actuation (OP's own Resume, after a chime), once ~20 stop signs pass the video review. NOTHING reads it
+  # to send yet: the shadow only logs whether it exists
+  C1_SS2S_ACTUATE_FLAG = "/data/volvo_c1_ss2s_actuate"
+  C1_PA_STATUS_FILE = "/dev/shm/volvo_c1_pa_status"  # JSON, CLOCK_MONOTONIC "t"; on a change and every 1 s
+  C1_PA_STATUS_REFRESH_FRAMES = int(1.0 / DT_CTRL)
   C1_PA_SPOOF_MAX_FRAMES = int(2.4 / DT_CTRL)  # after the ECM left its hold (panda 2.5 s); route 7b cleared at up to 1.86 s
   C1_PA_SPOOF_MAX_KPH = 5.5  # the camera cleared its stopping bit at 4.1-4.3 km/h with the driver's pedal (panda 6.0)
   C1_PA_SPOOF_PEDAL = 80  # 0x55 AccPedal in 0.1 %: 8.0 % (the ECM's flag came on at 0.7-8 %; panda at most 10.0 %)
