@@ -13,7 +13,15 @@ Events (dicts, the caller logs them):
   model_release  the driving model's raw stop (modelV2.action.shouldStop) cleared in the hold for the first time, set
              before: the timing the advisory is built on, logged even if the driver's Resume comes first (route 7b hold 1:
              the model cleared 0.4 s before the Resume, so no advisory fired). Re-sets after it count as flickers
-  hold_end   how the hold ended (driver_resume / driver_gas / acc_off / moved) and the timings against green and would_go
+  planner_release  the planner's stop (longitudinalPlan.shouldStop) cleared in the hold for the first time, after it had been
+             set PLANNER_ARM_S: route 7f cleared it 0.13/0.14 s after the green (video), 0.3-0.9 s before the model's raw stop and
+             before the driver's Resume (+0.54/+0.45 s), and kept it set through a queued hold (90-136 s). Set's own ~0.1 s
+             blip at the start of every hold (7f at 163.84/447.34 s) isn't one (planner_blips). Re-sets after it count as
+             planner_flickers (7f event 3: back on at +1.74 s)
+  planner_would_go  the planner's stop then stayed clear PLANNER_GO_S (once a hold): ~0.4 s after the green, about a
+             driver's own Resume. Logged with what would block an automatic pull-away, but nothing blocks the log
+  hold_end   how the hold ended (driver_resume / driver_gas / acc_off / moved) and the timings against green, would_go, the
+             model's release and the planner's
 """
 from dataclasses import dataclass, field
 
@@ -21,6 +29,8 @@ GO_DELAY_S = 1.0     # the advisory still up and the car still held this long af
 GREEN_S = 3.0        # how long the advisory stays up (departure_alert.DURATION_NS)
 LEAD_CLEAR_M = 15.0  # no lead (radar or vision, moving or not) closer than this
 MIN_LOGGED_HOLD_S = 1.0
+PLANNER_ARM_S = 0.5  # the planner's stop set this long in the hold before its clearing counts as a release (Set's blip: 0.1 s)
+PLANNER_GO_S = 0.25  # then clear this long: planner_would_go
 
 
 @dataclass
@@ -35,6 +45,13 @@ class _Hold:
   model_stop: bool = False
   model_release_t: float | None = None
   model_flickers: int = 0
+  planner_stop: bool = False
+  planner_set_t: float | None = None  # the planner's stop set since (in this hold)
+  planner_clear_t: float | None = None  # clear since, once released
+  planner_release_t: float | None = None
+  planner_would_go_t: float | None = None
+  planner_flickers: int = 0
+  planner_blips: int = 0
 
 
 def driver_attentive(dms) -> bool:
@@ -58,7 +75,8 @@ class VolvoPullawayShadow:
     return self.hold is not None and self.hold.would_go_t is not None
 
   def update(self, t: float, holding: bool, green: bool, lead_present: bool, lead_d: float, brake: bool, gas: bool,
-             attentive: bool, resume_pressed: bool, acc_enabled: bool, model_stop: bool = False) -> list[dict]:
+             attentive: bool, resume_pressed: bool, acc_enabled: bool, model_stop: bool = False,
+             planner_stop: bool = False) -> list[dict]:
     events: list[dict] = []
     hold = self.hold
     if hold is None:
@@ -76,7 +94,14 @@ class VolvoPullawayShadow:
                        "resume_after_would_go_s": _rel(hold.resume_t, hold.would_go_t),
                        "model_release_s": _rel(hold.model_release_t, hold.t0), "model_flickers": hold.model_flickers,
                        "green_after_model_release_s": _rel(hold.green_t, hold.model_release_t),
-                       "resume_after_model_release_s": _rel(hold.resume_t, hold.model_release_t)})
+                       "resume_after_model_release_s": _rel(hold.resume_t, hold.model_release_t),
+                       "planner_release_s": _rel(hold.planner_release_t, hold.t0),
+                       "planner_would_go_s": _rel(hold.planner_would_go_t, hold.t0),
+                       "planner_flickers": hold.planner_flickers, "planner_blips": hold.planner_blips,
+                       "model_release_after_planner_release_s": _rel(hold.model_release_t, hold.planner_release_t),
+                       "green_after_planner_release_s": _rel(hold.green_t, hold.planner_release_t),
+                       "resume_after_planner_release_s": _rel(hold.resume_t, hold.planner_release_t),
+                       "resume_after_planner_would_go_s": _rel(hold.resume_t, hold.planner_would_go_t)})
       self.hold = None
       return events
 
@@ -93,6 +118,7 @@ class VolvoPullawayShadow:
                      "resume_before": hold.resume_t is not None})
     hold.model_stop = model_stop
     lead_near = lead_present and lead_d < LEAD_CLEAR_M
+    events += self._planner(t, hold, planner_stop, lead_present, lead_d, lead_near, brake, gas, attentive)
     if green and hold.green_t is None:
       hold.green_t = t
       events.append({"ev": "green", "hold_s": round(t - hold.t0, 2), "lead": bool(lead_present),
@@ -110,4 +136,36 @@ class VolvoPullawayShadow:
           hold.would_go_t = t
           events.append({"ev": "would_go", "hold_s": round(t - hold.t0, 2), "after_green_s": round(since, 2),
                          "lead": bool(lead_present), "lead_d": round(lead_d, 1) if lead_present else None})
+    return events
+
+  @staticmethod
+  def _planner(t, hold, planner_stop, lead_present, lead_d, lead_near, brake, gas, attentive) -> list[dict]:
+    events = []
+    if planner_stop:
+      if not hold.planner_stop:
+        hold.planner_set_t = t
+        if hold.planner_release_t is not None:
+          hold.planner_flickers += 1
+      hold.planner_clear_t = None
+    elif hold.planner_stop:
+      if hold.planner_release_t is not None:
+        hold.planner_clear_t = t
+      elif hold.planner_set_t is not None and t - hold.planner_set_t >= PLANNER_ARM_S:
+        hold.planner_release_t = hold.planner_clear_t = t
+        events.append({"ev": "planner_release", "hold_s": round(t - hold.t0, 2), "lead": bool(lead_present),
+                       "lead_d": round(lead_d, 1) if lead_present else None, "green_before": hold.green_t is not None,
+                       "resume_before": hold.resume_t is not None, "model_released_before": hold.model_release_t is not None,
+                       "gas": bool(gas)})
+      else:
+        hold.planner_blips += 1
+    hold.planner_stop = planner_stop
+    if (hold.planner_would_go_t is None and hold.planner_clear_t is not None and
+        t - hold.planner_clear_t >= PLANNER_GO_S - 1e-6):
+      hold.planner_would_go_t = t
+      blocked = [why for why, bad in (("lead", lead_near), ("brake", brake), ("gas", gas), ("inattentive", not attentive),
+                                      ("resume_pressed", hold.resume_t is not None)) if bad]
+      events.append({"ev": "planner_would_go", "hold_s": round(t - hold.t0, 2),
+                     "after_planner_release_s": round(t - hold.planner_release_t, 2), "blocked": blocked,
+                     "lead": bool(lead_present), "lead_d": round(lead_d, 1) if lead_present else None,
+                     "model_released_before": hold.model_release_t is not None})
     return events

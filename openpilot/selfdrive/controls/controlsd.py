@@ -1004,7 +1004,9 @@ class Controls:
                                                      float(lead.dRel) if lead_present else 0., bool(CS.brakePressed),
                                                      bool(CS.gasPressed), driver_attentive(dms), resume_pressed,
                                                      bool(CS.cruiseState.enabled),
-                                                     model_stop=bool(self.sm.seen['modelV2'] and self.sm['modelV2'].action.shouldStop)):
+                                                     model_stop=bool(self.sm.seen['modelV2'] and self.sm['modelV2'].action.shouldStop),
+                                                     planner_stop=bool(self.sm.seen['longitudinalPlan'] and
+                                                                       self.sm['longitudinalPlan'].shouldStop)):
         event['radar'] = bool(lead_present and lead.radar)
         cloudlog.info("volvo_pullaway_shadow " + json.dumps(event))
     except Exception:
