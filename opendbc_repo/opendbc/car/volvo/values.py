@@ -302,6 +302,17 @@ class CarControllerParams:
   # a distance that only shrinks, 6 m margin, no 0.8 floor) and the planner can't ease it: route 7b at 512/636 s the
   # planner went positive at 5-7 km/h and OP let go 9-15 m before the line
   C1_FULLSTOP_COMMIT_SPEED = 15 * CV.KPH_TO_MS
+  # Route 7c at 304.1 s (16.5 km/h, a stop sign): braking at -2.2 for a -0.24 want, the overshoot easing lifted OP's request
+  # to +0.08, past C1_BRAKE_EXIT; brake mode and both flags went, and the brake module ignored their return 0.66 s later
+  # (as route 0000003f): the car coasted at 13-9 km/h until the driver braked at the line. In a full stop the request never
+  # rises above this, so the mode and the flags stay on through the whole stop, whatever the overshoot.
+  C1_FULLSTOP_REQUEST_MAX = -0.08  # m/s^2: one 0x160 count below 0, under C1_BRAKE_EXIT
+  # Route 7c at 392-397 s: the stop's request reached -1.6 at 36 km/h and the pressure built ~35/s for 4 s, to -3.3 m/s^2
+  # with the request eased to -0.1: the car stopped ~25 m before the line. Routes 7b-7d, flags on, 25-60 km/h, median build:
+  # request below -1.4 ~30/s, -1.4..-1.0 ~10/s, -1.0..-0.6 ~5/s; below 25 km/h it keeps building ~10-30/s whatever the
+  # request, so a later ease can't take the pressure back. A full stop asks no deeper than this for the stop itself (the
+  # planner wanting more for a lead, or a deep stop, still gets through).
+  C1_FULLSTOP_REQUEST_MIN = -1.0  # m/s^2 request
   # C3 (its own flag file, a car park test): instead of the Cancel the camera sees the ECM's ACC state as off from OP's
   # stopping frames on (0x2C5 SpeedTargetACC 0, 0x2B5 byte 4 bit 0 clear; routes 00000041/42 active vs standby), as the
   # V60 port shows its camera ACC off, so it may take the stop as the driver's instead of faulting. Then the C2 hold.
@@ -331,6 +342,14 @@ class CarControllerParams:
   C1_OP_EARLY_CANCEL_FLAG = "/data/volvo_c1_early_cancel"
   C1_EARLY_CANCEL_DELAY_FRAMES = int(0.3 / DT_CTRL)
   C1_EARLY_CANCEL_MAX_FRAMES = int(0.5 / DT_CTRL)
+  # Route 7c at 398.3 s: the only early Cancel of seven (routes 69, 7b, 7c, 7d) the ECM ignored, and the only one with a
+  # lead at the hold (radar, 21 m, prob 0.88; the camera had no target): b9 at latch +2.58 s and Set refused for the drive.
+  # The others dropped ACC 0.04-0.09 s into the Cancel. Still engaged this long into it, OP raises "tap the brake" (the
+  # brake light makes the ECM drop 0.55-0.59 s later, routes 64/66); with a lead at the hold, from the Cancel's start.
+  C1_EARLY_CANCEL_ALERT_FRAMES = int(0.2 / DT_CTRL)
+  C1_TAP_BRAKE_MAX_FRAMES = int(2.5 / DT_CTRL)  # past the b9 at latch +2.6 s the alert has nothing left to save
+  # how the car side tells selfdrived (another process) to show it: the file exists while the alert is on
+  C1_TAP_BRAKE_ALERT_FILE = "/dev/shm/volvo_c1_tap_brake"
   # FSM5 active replay: OP keeps its own 0x355 byte 5 alternation (0x55/0xAA) for this long after its last copy, longer than the
   # panda's VOLVO_C1_FSM5_MAX_GAP_US (0.25 s), so a copy the panda checks against OP's previous one always alternates
   C1_FSM5_PARITY_FRAMES = 100
