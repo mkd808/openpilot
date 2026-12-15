@@ -96,7 +96,7 @@ class TapBrakeAlert:
         start = float(f.read())
     except (OSError, ValueError):
       return False
-    return 0. <= now - start < TAP_BRAKE_MAX_AGE_S
+    return -0.01 < now - start < TAP_BRAKE_MAX_AGE_S  # the start is rounded to 1 ms: read back at once it can lead `now`
 
 
 def hold_brake_alert(v_ego: float, handoff: bool) -> bool:
