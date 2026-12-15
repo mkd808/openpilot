@@ -138,6 +138,7 @@ def test_tap_brake_alert_follows_the_car_sides_file(tmp_path):
   assert not alert.active(100.)  # no file: no alert
   path.write_text("100.000")  # the car side's start, CLOCK_MONOTONIC
   assert alert.active(100.) and alert.active(100. + TAP_BRAKE_MAX_AGE_S - 0.1)
+  assert alert.active(99.9996)  # read back within the same ms: the rounded start may lead `now`
   assert not alert.active(100. + TAP_BRAKE_MAX_AGE_S + 0.1)  # a stale file (a crashed card) never shows it
   path.write_text("")
   assert not alert.active(100.)  # half-written
