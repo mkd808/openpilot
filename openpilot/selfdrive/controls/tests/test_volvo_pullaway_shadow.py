@@ -1,18 +1,19 @@
-from openpilot.selfdrive.controls.lib.volvo_pullaway_shadow import GO_DELAY_S, GREEN_S, LEAD_CLEAR_M, VolvoPullawayShadow
+from openpilot.selfdrive.controls.lib.volvo_pullaway_shadow import (GO_DELAY_S, GREEN_S, LEAD_CLEAR_M, PLANNER_ARM_S, PLANNER_GO_S,
+                                                                   VolvoPullawayShadow)
 
 DT = 0.05
 
 
 def step(holding=True, green=False, lead=False, lead_d=50., brake=False, gas=False, attentive=True, resume=False, acc=True,
-         model=False):
-  return (holding, green, lead, lead_d, brake, gas, attentive, resume, acc, model)
+         model=False, planner=False):
+  return (holding, green, lead, lead_d, brake, gas, attentive, resume, acc, model, planner)
 
 
 def run(steps):
   shadow = VolvoPullawayShadow()
   out = []
   for i, s in enumerate(steps):
-    for ev in shadow.update(i * DT, *s[:-1], model_stop=s[-1]):
+    for ev in shadow.update(i * DT, *s[:-2], model_stop=s[-2], planner_stop=s[-1]):
       out.append((round(i * DT, 2), ev))
   return out, shadow
 
@@ -113,3 +114,48 @@ def test_model_release_once_with_flickers_counted_and_green_timed_against_it():
 def test_no_model_release_without_a_model_stop_first():
   events, _ = run(n(2.) + [step(holding=False)])
   assert not by(events, "model_release") and by(events, "hold_end")[0]["model_release_s"] is None
+
+
+# Route 7f (video-timed): the planner's stop cleared 0.13/0.14 s after the green, before the driver's Resume (+0.54/+0.45 s) and
+# the model's raw stop (+1.01/+0.46 s)
+def test_planner_release_then_would_go_before_the_drivers_resume():
+  stop = {"planner": True, "model": True}
+  events, _ = run(n(0.1) + n(0.1, model=True) + n(3., **stop) + n(0.4, model=True) + n(0.1, model=True, resume=True) +
+                  n(0.6) + n(0.2, holding=False))
+  (rel,) = by(events, "planner_release")
+  assert abs(rel["hold_s"] - 3.2) < DT + 1e-6 and not rel["resume_before"] and not rel["model_released_before"]
+  (go,) = by(events, "planner_would_go")
+  assert abs(go["after_planner_release_s"] - PLANNER_GO_S) < DT + 1e-6 and go["blocked"] == []
+  (model,) = by(events, "model_release")
+  (end,) = by(events, "hold_end")
+  assert end["planner_release_s"] == rel["hold_s"] and end["planner_would_go_s"] == go["hold_s"]
+  assert end["resume_after_planner_would_go_s"] > 0  # it would have gone before the driver
+  assert end["model_release_after_planner_release_s"] > 0.4 and end["planner_flickers"] == 0 and end["planner_blips"] == 0
+
+
+def test_sets_blip_at_the_start_of_a_hold_is_not_a_release():
+  # 7f at 163.84/447.34 s: the planner's stop dropped for ~0.1 s as Set engaged the hold
+  events, _ = run(n(0.1, planner=True) + n(0.1) + n(PLANNER_ARM_S + 1., planner=True) + n(0.5) + n(0.1, holding=False))
+  (rel,) = by(events, "planner_release")
+  assert rel["hold_s"] > PLANNER_ARM_S + 1.
+  (end,) = by(events, "hold_end")
+  assert end["planner_blips"] == 1
+
+
+def test_planner_would_go_waits_for_a_steady_clear_and_counts_re_latches():
+  # a clear shorter than PLANNER_GO_S isn't a would_go; 7f event 3 set it again at +1.74 s, after the would_go
+  events, _ = run(n(1., planner=True) + n(0.1) + n(0.3, planner=True) + n(0.5) + n(0.3, planner=True) + n(0.3) +
+                  n(0.1, holding=False))
+  (rel,) = by(events, "planner_release")
+  (go,) = by(events, "planner_would_go")
+  assert go["after_planner_release_s"] >= 0.4 + PLANNER_GO_S - 1e-6  # not the first 0.1 s clear
+  (end,) = by(events, "hold_end")
+  assert end["planner_flickers"] == 2
+
+
+def test_no_planner_release_in_a_queued_hold():
+  # 7f 90-136 s: a queue ahead, the planner kept its stop through the green until the driver's gas
+  events, _ = run(n(10., planner=True, lead=True, lead_d=18.) + n(0.1, gas=True, planner=True) + n(0.1, holding=False, gas=True))
+  assert not by(events, "planner_release") and not by(events, "planner_would_go")
+  (end,) = by(events, "hold_end")
+  assert end["planner_release_s"] is None and end["outcome"] == "driver_gas"
