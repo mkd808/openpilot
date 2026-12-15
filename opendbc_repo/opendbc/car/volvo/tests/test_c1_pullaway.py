@@ -66,6 +66,9 @@ class Bench:
     if stage is not None:
       monkeypatch.setattr(CCP, "C1_PA_STAGE", int(stage))  # the bench's stage; on the car always C1_PA_STAGE (15)
     monkeypatch.setattr(CCP, "C1_OP_PULLAWAY_FLAG", str(flag_path))
+    self.press_gas_file = tmp_path / "volvo_c1_press_gas"
+    monkeypatch.setattr(CCP, "C1_PRESS_GAS_ALERT_FILE", str(self.press_gas_file))
+    monkeypatch.setattr(CCP, "C1_OP_STOP_FILE", str(tmp_path / "volvo_c1_op_stop"))
     retired = {name: str(tmp_path / name) for name in RETIRED}
     for name, path in retired.items():
       monkeypatch.setattr(CCP, name, path)
@@ -737,3 +740,67 @@ def test_spoof_ends_on_a_target_once_started(bench):
   b.run(0.5)
   assert not b.ci.CC.c1_pa_spoof_on and not any(n > stop for n, *_ in b.spoofs)  # latched for the window
   assert_clean(b)
+
+
+# "Press gas to move" (route 7f at 465.5 s): the camera kept hydraulic flag B the whole hold, so no window opened (its gate
+# unchanged), and the driver's Resume took the ECM out of its hold but the camera's stopping bit kept the BCM's
+def flag_b_hold(bench):
+  b = bench()
+  b.cam_request = bits(CAM_REQUEST, 5, set_=0x20)  # flag B, all hold
+  b.run(3.0)
+  assert b.state == "idle" and not b.pa_frames()  # never arms on flag B
+  b.press_resume()
+  return b
+
+
+def test_press_gas_when_resume_cant_release_the_hold(bench):
+  b = flag_b_hold(bench)
+  b.run((CCP.C1_PRESS_GAS_DELAY_FRAMES - 5) * 0.01)
+  assert not b.press_gas_file.exists()  # a stock release takes ~0.1 s: not yet
+  b.run(0.2)  # the press reaches the car with the next 0x10 (every 80 ms on the bench)
+  assert b.ecm[0] == 0xA1 and b.hold and b.press_gas_file.exists()  # the ECM let go, the BCM didn't
+  assert b.state == "idle" and not b.pa_frames()  # the cue only: still no window
+  assert_clean(b)  # (with the gas the panda refuses OP long's plain copies, as with the pull-away off)
+  b.gas = 20.
+  b.run(0.05)
+  assert not b.press_gas_file.exists() and b.ci.CC.c1_pg_frame is None
+
+
+def test_press_gas_ends_on_motion_and_after_its_cap(bench):
+  b = flag_b_hold(bench)
+  b.run(1.0)
+  assert b.press_gas_file.exists()
+  b.hold, b.v = False, 0.5  # moving (the driver's gas between two frames, or a creep)
+  b.run(0.05)
+  assert not b.press_gas_file.exists()
+
+  b = flag_b_hold(bench)
+  b.run(0.5 + (CCP.C1_PRESS_GAS_MAX_FRAMES - 20) * 0.01)
+  assert b.press_gas_file.exists()
+  b.run(0.4)
+  assert not b.press_gas_file.exists() and b.hold  # brief: it gives up, the driver has read it
+
+
+def test_no_press_gas_when_the_window_releases(bench):
+  b = bench()
+  b.released()  # Resume in PREP: the BCM let go 30 ms after the ECM
+  b.run(1.0)
+  assert not b.press_gas_file.exists() and b.ci.CC.c1_pg_resume_frame is None
+
+
+def test_no_press_gas_when_the_stock_hold_releases(bench):
+  # the camera's own release (a lead hold: it cleared its stopping bit itself), no window needed
+  b = bench()
+  b.cam_request = bits(CAM_REQUEST, 0, clear=0x08)
+  b.run(3.0)
+  assert b.state == "idle"
+  b.press_resume()
+  b.run(1.0)
+  assert not b.hold and not b.press_gas_file.exists()
+
+
+def test_no_press_gas_without_a_resume(bench):
+  b = bench()
+  b.cam_request = bits(CAM_REQUEST, 5, set_=0x20)
+  b.run(6.0)
+  assert not b.press_gas_file.exists()

@@ -144,3 +144,38 @@ def test_tap_brake_alert_follows_the_car_sides_file(tmp_path):
   assert not alert.active(100.)  # half-written
   path.unlink()
   assert not alert.active(100.)
+
+
+# Route 7f at 447-471 s: a stock hold (Set at 0 with the brake: engaged at a standstill, the planner's stop signal on) showed
+# "Hold the Brake / OP stopped at the line" all hold. Only OP's own stop (the car side's C1_OP_STOP_FILE) hands over
+def test_no_hold_brake_in_a_stock_hold():
+  stock = {**STOP_HANDOFF, 'v_ego': 0.}
+  assert not run_handoff(3.0, **stock, full_stop=True, full_stop_hold=False, op_stop=False)
+  assert run_handoff(0.05, **stock, full_stop=True, full_stop_hold=False, op_stop=True)  # route 7f at 289.1: OP's stop
+  assert not any(run_stop([{}] * 300 + [{'brake_hold': False}] * 100, op_stop=False))  # C2's rules too
+
+
+def test_hands_free_hold_mirrors_the_car_side():
+  from openpilot.selfdrive.selfdrived.volvo_brake_gap import hands_free_hold
+  # the hold file always brings the early Cancel on the car side: OP stops, hands back, the driver holds the brake (the
+  # route 7f stop-sign cue). A plain read of the file as "OP holds" would have dropped that cue
+  assert not hands_free_hold(False, True, False) and not hands_free_hold(False, True, True)
+  assert hands_free_hold(True, False, False)  # C1_FULLSTOP_HOLD without the early Cancel: C2
+  assert not hands_free_hold(True, False, True) and not hands_free_hold(False, False, False)
+
+
+def test_driver_going_clears_the_hold_brake_tail():
+  from openpilot.selfdrive.selfdrived.volvo_brake_gap import driver_going
+  assert driver_going(0., True)  # the gas (route 7f at 468.1 s: 3 s more, to 20 km/h)
+  assert driver_going(0.35, False)
+  assert not driver_going(0.2, False) and not driver_going(0., False)
+
+
+def test_alert_files_age_by_their_own_limit(tmp_path):
+  from openpilot.selfdrive.selfdrived.volvo_brake_gap import OP_STOP_MAX_AGE_S, PRESS_GAS_MAX_AGE_S, TapBrakeAlert
+  path = tmp_path / "volvo_c1_press_gas"
+  path.write_text("100.000")
+  press_gas = TapBrakeAlert(str(path), PRESS_GAS_MAX_AGE_S)
+  assert press_gas.active(104.5) and not press_gas.active(100. + PRESS_GAS_MAX_AGE_S + 0.1)
+  op_stop = TapBrakeAlert(str(path), OP_STOP_MAX_AGE_S)
+  assert op_stop.active(300.) and not op_stop.active(100. + OP_STOP_MAX_AGE_S + 1.)  # a hold lasts up to 195 s

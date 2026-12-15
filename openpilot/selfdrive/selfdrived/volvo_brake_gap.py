@@ -74,6 +74,15 @@ FULL_STOP_NO_HOLD_S = 2.0
 # Stopped at the line, the handoff is "hold the brake", not a collision warning: shown this long (selfdrived)
 HOLD_BRAKE_ALERT_S = 3.0
 HOLD_BRAKE_EVENT_TYPE = 'volvoHoldBrake'
+# ...but never once the driver goes (route 7f at 468.1 s: it stayed 3 s past the gas, to 20 km/h round a corner)
+DRIVER_GOING_SPEED = 0.3  # m/s
+# OP's own stop, from the car side's C1_OP_STOP_FILE (_c1_fullstop stage 1 on). Route 7f: "Hold the Brake / OP stopped at
+# the line" showed through every stock hold (Set at 0 with the brake: openpilot engaged at a standstill, the planner's stop
+# signal on). It is for OP's stops only. The file is older than this only from a crashed card (the stop plus the 195 s hold)
+OP_STOP_MAX_AGE_S = 240.0
+# The car side's "press gas to move" (C1_PRESS_GAS_ALERT_FILE, route 7f at 465.5 s): a Resume the hold didn't let go for
+PRESS_GAS_EVENT_TYPE = 'volvoPressGas'
+PRESS_GAS_MAX_AGE_S = 5.0  # the car side ends it at 4 s
 
 
 # OP's hold at a standstill: the ECM ignored OP's early Cancel (route 7c at 398.3 s, a lead at the hold) and its b9 at the
@@ -85,8 +94,11 @@ TAP_BRAKE_MAX_AGE_S = 3.0
 
 
 class TapBrakeAlert:
-  def __init__(self, path: str):
+  """A car-side /dev/shm alert file holding its start in CLOCK_MONOTONIC: active while it exists and is younger than max_age_s
+  (an older one is a crashed card's). Also the op-stop and press-gas files."""
+  def __init__(self, path: str, max_age_s: float = TAP_BRAKE_MAX_AGE_S):
     self.path = path
+    self.max_age_s = max_age_s
 
   def active(self, now: float) -> bool:
     if not os.path.exists(self.path):
@@ -96,7 +108,19 @@ class TapBrakeAlert:
         start = float(f.read())
     except (OSError, ValueError):
       return False
-    return -0.01 < now - start < TAP_BRAKE_MAX_AGE_S  # the start is rounded to 1 ms: read back at once it can lead `now`
+    return -0.01 < now - start < self.max_age_s  # the start is rounded to 1 ms: read back at once it can lead `now`
+
+
+def hands_free_hold(constant: bool, hold_file: bool, early_cancel_file: bool) -> bool:
+  """Does OP's stop end in a hands-free hold? The car side's own rule (carcontroller._c1_op_brake_allowed): the hold file
+  always brings the early Cancel (one switch writes both, and a stale file can't split them), and with the early Cancel the
+  BCM lets go ~40 ms after the ECM drops (route 69). So the hold file alone means "OP stops, then hands back": the driver
+  holds the brake. Only C1_FULLSTOP_HOLD without the early Cancel holds hands-free (C2)."""
+  return (constant or hold_file) and not (early_cancel_file or hold_file)
+
+
+def driver_going(v_ego: float, gas: bool) -> bool:
+  return gas or v_ego > DRIVER_GOING_SPEED
 
 
 def hold_brake_alert(v_ego: float, handoff: bool) -> bool:
@@ -111,10 +135,13 @@ class StopHandoffAlert:
     self.hold_seen = False
 
   def update(self, t: float, long_active: bool, v_ego: float, desired_accel: float, stop_braking: bool,
-             full_stop: bool = False, a_ego: float = 0., brake_hold: bool = False, full_stop_hold: bool = True) -> bool:
-    if full_stop and not full_stop_hold and long_active and stop_braking and v_ego < STOP_HANDOFF_MIN_SPEED:
+             full_stop: bool = False, a_ego: float = 0., brake_hold: bool = False, full_stop_hold: bool = True,
+             op_stop: bool = True) -> bool:
+    # op_stop: OP made this stop (C1_OP_STOP_FILE). A stock hold (Set at 0 with the brake) is the car's: nothing to hand over
+    if full_stop and op_stop and not full_stop_hold and long_active and stop_braking and v_ego < STOP_HANDOFF_MIN_SPEED:
       return True  # OP stopped the car and hands over at once: hold the brake
-    if full_stop and long_active and v_ego < STOP_HANDOFF_MIN_SPEED and (stop_braking or self.stopped_since is not None):
+    if (full_stop and op_stop and long_active and v_ego < STOP_HANDOFF_MIN_SPEED and
+        (stop_braking or self.stopped_since is not None)):
       if self.stopped_since is None:
         self.stopped_since, self.hold_seen = t, False
       self.hold_seen |= brake_hold
