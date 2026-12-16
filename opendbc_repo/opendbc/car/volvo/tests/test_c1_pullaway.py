@@ -745,6 +745,58 @@ def test_spoof_ends_on_a_target_once_started(bench):
   assert_clean(b)
 
 
+TARGET_8F = CAM_ACTIVE[:7] + bytes([CAM_ACTIVE[7] | 0x01])
+CAM_CANCEL_M = 0.51  # route 81: the camera's 0x08 came at 0.51/0.54 m rolled without the override
+
+
+def target_hold(bench, monkeypatch):
+  """Route 81 kerb lane: a parked car ahead keeps the camera's 0x30 8f from the hold on; the launch rolls while it waits."""
+  from opendbc.car.volvo import carcontroller
+  logs = []
+  monkeypatch.setattr(carcontroller.carlog, "warning", lambda m, *a, **k: logs.append(m))
+  b = bench(stage="15", spoof="28c")
+  b.cam_follows_override = True
+  b.arm()
+  b.fsm0 = TARGET_8F
+  b.run(0.5)
+  b.press_resume()
+  assert b.run(0.5, until=lambda: b.state == "release")
+  return b, b.n, logs
+
+
+def rolled(b: Bench, since: int, until: int | None = None) -> float:
+  return sum(b.speeds[since - 1:(b.n if until is None else until)]) * 0.01
+
+
+def test_spoof_starts_when_the_target_clears_before_the_abort_distance(bench, monkeypatch):
+  # route 81 at 644/667/685 s: the parked car left the camera's path after 0.15-0.21 m, then the spoof ran and it drove itself
+  b, release, logs = target_hold(bench, monkeypatch)
+  assert b.run(2.0, until=lambda: rolled(b, release) >= 0.2)
+  assert b.state == "drive" and b.v > 0. and not b.spoofs and b.ci.CC.c1_pa_spoof_wait  # rolling on the launch, no spoof
+  b.fsm0 = CAM_ACTIVE
+  assert b.run(2.0, until=lambda: b.state == "done")
+  assert b.spoofs and rolled(b, release, b.spoofs[0][0]) < CCP.C1_PA_SPOOF_TARGET_MAX_M
+  assert b.cam_request[0] & 0x08 == 0  # it drives itself
+  assert not any("never started" in m for m in logs)
+  assert_clean(b)
+
+
+def test_target_through_the_abort_distance_ends_the_window(bench, monkeypatch):
+  # route 81 at 282/566 s: 8f never cleared, no spoof, and the camera cancelled (0x08) at 0.51/0.54 m
+  b, release, logs = target_hold(bench, monkeypatch)
+  assert b.run(3.0, until=lambda: b.state == "done"), b.state
+  d = rolled(b, release, b.ended_at)
+  assert CCP.C1_PA_SPOOF_TARGET_MAX_M <= d < CAM_CANCEL_M, d
+  assert not b.spoofs
+  assert any("spoof never started: camera target at 0.40 m" in m for m in logs), logs
+  b.run(0.1)
+  assert b.camera_back()  # the camera's own frames (stopping bit, brake mode) reach the car again
+  b.run(1.0)
+  assert b.enabled  # no cancel: ACC stays on (the bench doesn't model the camera's own braking, only that its frames are back)
+  assert not b.pa_frames(b.ended_at + CCP.C1_PA_QUIET_FRAMES)  # one window per stop: none re-opens
+  assert_clean(b)
+
+
 # "Press gas to move" (route 7f at 465.5 s): the camera kept hydraulic flag B the whole hold, so no window opened (its gate
 # unchanged), and the driver's Resume took the ECM out of its hold but the camera's stopping bit kept the BCM's
 def flag_b_hold(bench):

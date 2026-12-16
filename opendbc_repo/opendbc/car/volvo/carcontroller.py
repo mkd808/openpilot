@@ -157,6 +157,8 @@ class CarController(CarControllerBase):
     self.c1_pa_spoof_on = False  # sending the spoof now (from the release until a bound fails, once per window)
     self.c1_pa_spoof_wait = False  # released, but the camera still has a target: the spoof waits for it to clear
     self.c1_pa_release_frame = 0
+    self.c1_pa_rolled = 0.  # m rolled since the release (vEgo integrated), for C1_PA_SPOOF_TARGET_MAX_M
+    self.c1_pa_rolled_frame = 0
 
   def update(self, CC, CS, now_nanos):
     can_sends = []
@@ -1224,7 +1226,8 @@ class CarController(CarControllerBase):
         why = "no Resume"
       elif not self.c1_pa_ecm_hold:
         self._c1_pa_go("release", CS, "the ECM left its hold")
-        self.c1_pa_release_frame = self.frame
+        self.c1_pa_release_frame = self.c1_pa_rolled_frame = self.frame
+        self.c1_pa_rolled = 0.
         self.c1_pa_spoof_wait = self.c1_pa_spoof != "off" and self.c1_pa_cap > 0
     if why is None and self.c1_pa_state == "release":
       if not getattr(CS, "c1_brake_hold", False):
@@ -1235,6 +1238,9 @@ class CarController(CarControllerBase):
     # never while the camera has a target (0x30 8f), as volvo_c1.h: one left over from the hold may clear just after the
     # release (route 7a w2: 63 ms), so the spoof waits for that; one that appears once it has started ends it
     cam_target = bool(getattr(CS, "c1_cam_target", False))
+    if self.c1_pa_state in ("release", "drive"):
+      self.c1_pa_rolled += max(CS.out.vEgo, 0.) * (self.frame - self.c1_pa_rolled_frame) * DT_CTRL
+      self.c1_pa_rolled_frame = self.frame
     if why is None and self.c1_pa_spoof_wait and not cam_target:
       self.c1_pa_spoof_wait, self.c1_pa_spoof_on = False, True
     if why is None and (self.c1_pa_spoof_on or self.c1_pa_spoof_wait):
@@ -1247,6 +1253,9 @@ class CarController(CarControllerBase):
         self.c1_pa_spoof_on = self.c1_pa_spoof_wait = False
         carlog.warning(f"volvo_c1_pullaway spoof {self.c1_pa_spoof} end ({spoof_end}) after "
                        f"{(self.frame - self.c1_pa_release_frame) * DT_CTRL:.2f} s at {v_kph:.1f} km/h, request {self.c1_pa_req:+d}")
+    if why is None and self.c1_pa_spoof_wait and cam_target and self.c1_pa_rolled >= CCP.C1_PA_SPOOF_TARGET_MAX_M:
+      # route 81 at 282/566 s: a kerb-side parked car kept 8f past the camera's ~0.53 m, no spoof, 0x08 cancel
+      why = f"spoof never started: camera target at {CCP.C1_PA_SPOOF_TARGET_MAX_M:.2f} m"
     if why is None and self.c1_pa_state == "drive":
       since = self.frame - self.c1_pa_frame
       step = self.frame - self.c1_pa_inc_frame >= CCP.C1_PA_REQ_STEP_FRAMES
