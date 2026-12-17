@@ -27,6 +27,7 @@
 #define VOLVO_C1_ECM4 0x28CU  // ECM4: byte 1 bit 6 = the ECM's driver override (pedal demand above ACC's, routes 77/78)
 #define VOLVO_MAIN_BUS 0U
 #define VOLVO_PARTY_BUS 2U
+_Static_assert((VOLVO_MAIN_BUS == VOLVO_C1_PT_BUS) && (VOLVO_PARTY_BUS == VOLVO_C1_CAM_BUS), "C1 bus aliases drifted");
 #define VOLVO_C1_ANGLE_DEG_TO_CAN 22.753128F
 #define VOLVO_C1_MAX_ANGLE_CAN 8189
 #define VOLVO_C1_RELAY_ANGLE_TOLERANCE 2

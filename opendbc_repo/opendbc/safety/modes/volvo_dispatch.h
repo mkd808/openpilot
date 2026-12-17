@@ -9,6 +9,12 @@
 // safety.h admits exactly 0, 2, 8, 18, 50, 114, 178 for SAFETY_VOLVO; anything else is noOutput.
 #define VOLVO_FLAG_C1 2U
 #define VOLVO_FLAG_EUCD 8U
+// The C1 params below are the literal 18/50/114/178 safety.h admits; a flag change here must change safety.h too.
+_Static_assert(((VOLVO_FLAG_C1 | VOLVO_C1_PARAM_LONG) == 18U) &&
+               ((VOLVO_FLAG_C1 | VOLVO_C1_PARAM_LONG | VOLVO_C1_PARAM_BRAKE_TEST) == 50U) &&
+               ((VOLVO_FLAG_C1 | VOLVO_C1_PARAM_LONG | VOLVO_C1_PARAM_BRAKE_TEST | VOLVO_C1_PARAM_TAKEOVER) == 114U) &&
+               ((VOLVO_FLAG_C1 | VOLVO_C1_PARAM_LONG | VOLVO_C1_PARAM_BRAKE_TEST | VOLVO_C1_PARAM_PULLAWAY) == 178U),
+               "C1 params out of step with safety.h's SAFETY_VOLVO allowlist");
 
 static bool volvo_dispatch_c1;
 static bool volvo_dispatch_eucd;
