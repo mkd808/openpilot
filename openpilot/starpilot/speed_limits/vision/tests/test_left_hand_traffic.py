@@ -54,6 +54,23 @@ class TestLeftHandTraffic(unittest.TestCase):
     x1, _, x2, _ = found[0].bbox
     self.assertTrue(195 <= x1 <= 205 and 235 <= x2 <= 245 and x2 < WIDTH / 2)
 
+  def test_the_producers_core_takes_left_hand_traffic(self):
+    # route 86 (7.1.2): the producer builds dsp_signs.AcceleratedSignCore with left_hand_traffic, its __init__ refused it,
+    # and the core was never built (stopSigns and speed signs 'unavailable' the whole drive). The model loading is stubbed
+    # (no OpenCV DNN here); the constructor path is the producer's own.
+    from unittest import mock
+    from openpilot.starpilot.speed_limits.vision import producer, traffic_signs
+
+    def base_init(core, *, is_metric, speed_enabled=True, left_hand_traffic=False):
+      core.is_metric, core.speed_enabled, core.left_hand_traffic = is_metric, speed_enabled, left_hand_traffic
+
+    with mock.patch.object(traffic_signs.TrafficSignModelCore, '__init__', base_init):
+      for left in (True, False):
+        core = producer.VisionModelCore(is_metric=True, speed_enabled=True, left_hand_traffic=left)
+        self.assertEqual(core.left_hand_traffic, left)
+        self.assertTrue(core._disabled)  # IsMetric: the DSP is off and the CPU core does the work
+      self.assertFalse(producer.VisionModelCore(is_metric=True).left_hand_traffic)
+
 
 if __name__ == "__main__":
   unittest.main()

@@ -266,8 +266,10 @@ class CarControllerParams:
   C1_PA_SPOOF_PEDAL = 80  # 0x55 AccPedal in 0.1 %: 8.0 % (the ECM's flag came on at 0.7-8 %; panda at most 10.0 %)
   # the spoof waits for the camera's target (0x30 8f) to clear, and the launch rolls on meanwhile (a kerb-side parked car
   # leaves the camera's path that way: route 81 cleared at 0.0-0.46 m in 6 of 8). Still set this far from the release:
-  # the window ends before the camera's 0x08 (~0.53 m rolled without the override; route 81 at 282/566 s: 0.51/0.54 m)
-  C1_PA_SPOOF_TARGET_MAX_M = 0.40
+  # the window ends before the camera's 0x08 (~0.53 m rolled without the override; route 81 at 282/566 s: 0.51/0.54 m).
+  # Route 86 at 488.99 s: the window ended at 0.40 m and the 0x08 still came at 0.53 m (the car can't stop in the last
+  # ~0.13 m), so 0.30 m; it keeps route 81's clears at 0.15-0.20 m (644/667/685 s)
+  C1_PA_SPOOF_TARGET_MAX_M = 0.30
   # the spoof's ramp from the release drops only for a planner braking a moving car: after the release openpilot's
   # controller sits in stopping (accel -2.0) until shouldStop flips, 0.5-1.25 s (routes 79/7a), and that is no reason to wait
   C1_PA_SPOOF_BRAKE_V = 0.3  # m/s

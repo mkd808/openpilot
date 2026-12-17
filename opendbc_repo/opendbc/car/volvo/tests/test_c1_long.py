@@ -2532,15 +2532,40 @@ def test_full_stop_hold_always_brings_the_early_cancel(monkeypatch):
   assert sent
 
 
-def test_no_early_cancel_after_the_drivers_brake_light(early_cancel_flag):
-  # routes 64/66: the driver's light touch makes the ECM drop by itself; OP leaves that stop alone (the flag's A/B)
+def test_no_early_cancel_after_the_drivers_pedal(early_cancel_flag, monkeypatch):
+  # routes 64/66: the driver's touch makes the ECM drop by itself; OP leaves that stop alone (the flag's A/B)
+  import opendbc.car.volvo.carcontroller as carcontroller
+  logs = []
+  monkeypatch.setattr(carcontroller.carlog, "warning", lambda m, *a, **k: logs.append(m))
   drive = Drive(param=50)
   tick = clock(drive)
   stopped_for_the_latch(drive, tick)
   for i in range(CarControllerParams.C1_EARLY_CANCEL_DELAY_FRAMES + 50):
-    tick(ecm3=ECM3_ENGAGED_60, brake_light=i == 5, **EC_HOLD)
-    assert not drive.cancels
-  assert drive.cc.c1_ec_done
+    tick(ecm3=ECM3_ENGAGED_60, brake=i == 5, brake_light=i == 5, **EC_HOLD)
+    assert drive.cc.c1_ec_frame is None
+  # the pedal ends OP's stop (fullstop -> 0) and the ECM-led exit hands ACC back, not the early Cancel
+  assert not any("early_cancel start" in m for m in logs), logs
+  assert any("fullstop 3->0 (brake)" in m for m in logs) and any("ecm_exit start (brake)" in m for m in logs), logs
+
+
+def test_early_cancel_despite_ops_own_brake_light(early_cancel_flag, monkeypatch):
+  # route 86 at 230.07/339.44 s: OP's standstill squeeze (accel -2.0, 0x1B0 pressure ~70 -> 245) lit 0x0F5 ~0.25 s after
+  # 0 km/h with brakePressed 0, and the early Cancel was skipped as if the driver had braked. The light alone must not skip
+  # it, and volvo_c1.h passes the stock Cancel with the light on (each press is tx-checked in step())
+  import opendbc.car.volvo.carcontroller as carcontroller
+  logs = []
+  monkeypatch.setattr(carcontroller.carlog, "warning", lambda m, *a, **k: logs.append(m))
+  CCP = CarControllerParams
+  drive = Drive(param=50)
+  tick = clock(drive)
+  stopped_for_the_latch(drive, tick)
+  sent = 0
+  for _ in range(CCP.C1_EARLY_CANCEL_DELAY_FRAMES + 20):
+    lib.safety_rx_hook(packet((0xF5, bytes([0, 0, 0, 0x80, 0, 0, 0, 0]), 0)))  # the brake light on, its inverse off
+    tick(ecm3=ECM3_ENGAGED_60, brake=False, brake_light=True, **EC_HOLD)
+    sent += bool(car_cancels(drive))
+  assert sent == 20, sent
+  assert not any("skipped" in m for m in logs), logs
 
 
 def test_no_early_cancel_without_the_flag(cmd_stop_flag):

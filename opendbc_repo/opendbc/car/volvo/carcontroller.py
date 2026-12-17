@@ -121,7 +121,7 @@ class CarController(CarControllerBase):
     self.c1_ec_latch_frame = None  # the frame this stop's BrakeHold latched
     self.c1_ec_frame = None  # the frame OP's early Cancel began, None while it doesn't press
     self.c1_ec_done = False  # once per stop: pressed, skipped or timed out
-    self.c1_ec_brake_light = False  # the driver's brake light came on in this stop's standstill
+    self.c1_ec_brake_pedal = False  # the driver's pedal (brakePressed) in this stop's standstill
     self.c1_fs_lead_stop = False  # OP's lead (not the camera's target) was there as this stop reached the standstill
     self.c1_tb_frame = None  # the "tap the brake" alert's start, None while it is off (C1_TAP_BRAKE_ALERT_FILE)
     self._c1_tap_brake_file(False)  # a stale file from a crashed card must not show the alert
@@ -592,12 +592,15 @@ class CarController(CarControllerBase):
     """Early ECM hand-back (C1_OP_EARLY_CANCEL_FLAG, routes 64-68): C1_EARLY_CANCEL_DELAY_FRAMES after the BCM latches, OP
     presses the stock Cancel (the car side, relayed pressed to the camera, as a real press) until the ECM drops ACC, so it drops
     as it did after the driver's brake touch in routes 64/66, before the camera's own cancel and the ECM's b9 (65/67/68:
-    Set refused for the drive). The hold's frames and masks carry on unchanged meanwhile. Once per stop; not when the brake
-    light is on already (the driver's touch makes the ECM drop by itself, the A/B this flag tests against)."""
+    Set refused for the drive). The hold's frames and masks carry on unchanged meanwhile. Once per stop; not after the
+    driver's pedal (brakePressed: their touch makes the ECM drop by itself, the A/B this flag tests against). Not the brake
+    light: route 86 at 230.07/339.44 s, OP's own standstill squeeze (accel -2.0, 0x1B0 pressure ~70 -> 245) lit 0x0F5 about
+    0.25 s after 0 km/h with no foot on the pedal, and the skip read it as the driver's. volvo_c1.h passes the stock Cancel
+    with the light on, and a Cancel only hands ACC back, so a light touch brakePressed misses costs one redundant press."""
     CCP = CarControllerParams
     if self.c1_fs_stage not in (3, 4):
       return
-    self.c1_ec_brake_light |= bool(getattr(CS, "c1_brake_light", False))
+    self.c1_ec_brake_pedal |= bool(CS.out.brakePressed)
     if not self.c1_early_cancel_armed or self.c1_ec_done:
       return
     if self.c1_ec_latch_frame is None:
@@ -607,7 +610,7 @@ class CarController(CarControllerBase):
     if self.c1_ec_frame is None:
       if self.frame - self.c1_ec_latch_frame < CCP.C1_EARLY_CANCEL_DELAY_FRAMES:
         return
-      why = ("the driver's brake light is on" if self.c1_ec_brake_light else
+      why = ("the driver's brake pedal" if self.c1_ec_brake_pedal else
              "the ECM isn't engaged" if not self.c1_ecm_engaged else None)
       if why is not None:
         carlog.warning(f"volvo_c1_early_cancel skipped ({why}) {(self.frame - self.c1_ec_latch_frame) * DT_CTRL:.2f} s after the latch")
@@ -753,7 +756,7 @@ class CarController(CarControllerBase):
     if stage in (0, 1):
       self.c1_fs_lead_seen = self.c1_fs_lead_stop = False
     if stage == 3:  # a new standstill: the early ECM hand-back starts over
-      self.c1_ec_latch_frame, self.c1_ec_frame, self.c1_ec_done, self.c1_ec_brake_light = None, None, False, False
+      self.c1_ec_latch_frame, self.c1_ec_frame, self.c1_ec_done, self.c1_ec_brake_pedal = None, None, False, False
     if (stage == 3 and self._c1_hold_mode()) or (stage == 2 and self.c1_c3_armed):
       CS.c1_c2_hold = True  # from here on ACC counts as active (the camera drops to standby: C2/C3)
     if stage in (0, 5) and self.c1_c2_end is None and getattr(CS, "c1_c2_hold", False):

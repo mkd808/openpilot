@@ -747,6 +747,7 @@ def test_spoof_ends_on_a_target_once_started(bench):
 
 TARGET_8F = CAM_ACTIVE[:7] + bytes([CAM_ACTIVE[7] | 0x01])
 CAM_CANCEL_M = 0.51  # route 81: the camera's 0x08 came at 0.51/0.54 m rolled without the override
+ABORT_TOO_LATE_M = 0.40  # route 86 at 488.99 s: ended at 0.40 m, and the 0x08 still came at 0.53 m
 
 
 def target_hold(bench, monkeypatch):
@@ -782,13 +783,14 @@ def test_spoof_starts_when_the_target_clears_before_the_abort_distance(bench, mo
 
 
 def test_target_through_the_abort_distance_ends_the_window(bench, monkeypatch):
-  # route 81 at 282/566 s: 8f never cleared, no spoof, and the camera cancelled (0x08) at 0.51/0.54 m
+  # route 81 at 282/566 s: 8f never cleared, no spoof, and the camera cancelled (0x08) at 0.51/0.54 m. Route 86 at 488.99 s:
+  # ending at 0.40 m still let the 0x08 through at 0.53 m, so the window must end well before that
   b, release, logs = target_hold(bench, monkeypatch)
   assert b.run(3.0, until=lambda: b.state == "done"), b.state
   d = rolled(b, release, b.ended_at)
-  assert CCP.C1_PA_SPOOF_TARGET_MAX_M <= d < CAM_CANCEL_M, d
+  assert CCP.C1_PA_SPOOF_TARGET_MAX_M <= d < ABORT_TOO_LATE_M < CAM_CANCEL_M, d
   assert not b.spoofs
-  assert any("spoof never started: camera target at 0.40 m" in m for m in logs), logs
+  assert any("spoof never started: camera target at 0.30 m" in m for m in logs), logs
   b.run(0.1)
   assert b.camera_back()  # the camera's own frames (stopping bit, brake mode) reach the car again
   b.run(1.0)
