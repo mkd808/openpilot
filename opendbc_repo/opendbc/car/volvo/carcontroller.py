@@ -92,6 +92,7 @@ class CarController(CarControllerBase):
     self.c1_ob_release = False  # overshoot: flags dropped until the car is back near the target
     self.c1_ob_pressure = False  # this OP braking has built brake pressure (0x1B0)
     self.c1_ob_deep = False  # this OP braking may go to C1_OP_BRAKE_DEEP_MIN
+    self.c1_ob_onset_wait = False  # a stop on its own waits for C1_OP_STOP_ONSET_DECEL (logged once)
     self.c1_cam_alert_frame = None  # the camera's last collision warning (City Safety)
     self.c1_ease_in = False  # engine braking ahead of OP's braking behind a lead (C1_EASE_IN_FROM)
     self.c1_ease_in_frame = 0
@@ -881,10 +882,18 @@ class CarController(CarControllerBase):
     stopped_lead = op_brake_ok and not self.c1_ob_stop and lead_decel > 0. and self.c1_want < CCP.C1_STOPPED_LEAD_PLAN
     if stopped_lead:
       op_want = min(op_want, -lead_decel)
-    if op_brake_ok and op_want < CCP.C1_OP_BRAKE_ENTER and not self.c1_ob_active:
+    # a stop on its own starts late enough to reach the line (C1_OP_STOP_ONSET_DECEL); lead braking or a firm planner at once
+    stop_only = self.c1_ob_stop and not self.c1_cmd_stop and not CC.hudControl.leadBraking
+    onset_ok = not stop_only or max(stop_decel, -self.c1_want) >= CCP.C1_OP_STOP_ONSET_DECEL
+    want_start = op_brake_ok and op_want < CCP.C1_OP_BRAKE_ENTER and not self.c1_ob_active
+    if want_start and not onset_ok and not self.c1_ob_onset_wait:
+      carlog.warning(f"volvo_c1_op_brake stop onset waits at {CS.out.vEgo * 3.6:.1f} km/h, stop decel {stop_decel:.2f}")
+    self.c1_ob_onset_wait = want_start and not onset_ok
+    if want_start and onset_ok:
       self.c1_ob_active, self.c1_ob_release, self.c1_ob_pressure, self.c1_ob_deep = True, False, False, False
       reason = "stop" if CC.hudControl.stopBraking and not CC.hudControl.leadBraking else "lead"
-      carlog.warning(f"volvo_c1_op_brake start at {CS.out.vEgo * 3.6:.1f} km/h, planner {self.c1_want:+.2f}, {reason}")
+      carlog.warning(f"volvo_c1_op_brake start at {CS.out.vEgo * 3.6:.1f} km/h, planner {self.c1_want:+.2f}, {reason}, " +
+                     f"stop decel {stop_decel:.2f}")
     if brake_test or not CC.longActive:
       self.c1_ob_active = False
 
