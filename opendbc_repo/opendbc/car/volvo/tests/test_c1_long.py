@@ -174,8 +174,10 @@ class Drive:
       lib.safety_rx_hook(packet((0x2B5, ECM7_ON, 0)))
       lib.safety_rx_hook(packet((0x145, ecm3, 0)))
     buttons = [structs.CarState.ButtonEvent(pressed=True, type=structs.CarState.ButtonEvent.Type.resumeCruise)] if resume else []
+    # cruiseState.enabled as CarState sets it: the camera's ACC active, or OP's C2/C3 hold reporting it active
     out = structs.CarState.new_message(standstill=standstill, vEgo=0. if standstill else v_ego, gasPressed=gas, aEgo=a_ego,
-                                       brakePressed=brake, buttonEvents=buttons).as_reader()
+                                       brakePressed=brake, buttonEvents=buttons,
+                                       cruiseState={'enabled': bool(cam_active or self.c2_hold)}).as_reader()
     cs = SimpleNamespace(out=out, c1_lka_torque=0, c1_brake_hold=brake_hold, c1_buttons_stock=None, c1_lka_on=lka, c1_brake_light=brake_light,
                          c1_msg_pscm={'SteeringAngleServo': 0, 'byte0': 0, 'byte3': 0, 'byte4': 0, 'byte7': 0, 'LKAActive': 0},
                          c1_stock_acc_request_frames=[parse("FSM2", FSM2, 50, request)],
@@ -2713,3 +2715,55 @@ def test_no_op_stop_file_without_ops_stop(tmp_path, monkeypatch):
   for _ in range(100):
     drive.step(0., standstill=True, brake_hold=True, ecm=True, ecm3=ECM3_ENGAGED_60)  # a stock hold: the camera's
   assert drive.cc.c1_fs_stage == 0 and not path.exists()
+
+
+def _capture_templates(drive):
+  for fsm0 in (FSM0_ACTIVE_00, FSM0_ACTIVE_5C):
+    drive.step(0.3, fsm0=fsm0, fsm5=FSM5_MOVING_65[0], cam_active=True)
+  cc = drive.cc
+  assert cc.c1_tpl_160 is not None and cc.c1_tpl_280 is not None and cc.c1_tpl_fsm0 is not None
+  assert set(cc.c1_tpl_fsm0s) == {False, True} and cc.c1_tpl_fsm5_b0 is not None
+
+
+def _templates_gone(cc):
+  return (cc.c1_tpl_160 is None and cc.c1_tpl_280 is None and cc.c1_tpl_fsm0 is None and cc.c1_tpl_fsm5_b0 is None and
+          cc.c1_tpl_fsm0s == {} and cc.c1_tpl_fsm0s_frame == {})
+
+
+def test_templates_only_from_this_engagement():
+  # EUCD 9ca7a2a (route 81): a template from an earlier engagement made the ECM drop the drive-off. With stock ACC off
+  # and no OP hold or ECM-led exit, every captured active template goes; the next engagement captures its own.
+  drive = Drive(param=50)
+  _capture_templates(drive)
+  drive.step(0., cam_active=False, long_active=False, enabled=False)
+  assert _templates_gone(drive.cc)
+  _capture_templates(drive)
+
+
+@pytest.mark.parametrize("owner", ["c2", "ecm_exit"])
+def test_templates_kept_while_op_still_replays_them(owner):
+  # the C2/C3 hold and the ECM-led exit replay them with the camera already in standby (ACC reported off)
+  drive = Drive(param=50)
+  _capture_templates(drive)
+  if owner == "c2":
+    drive.cc.c1_c2 = True
+  else:
+    drive.cc.c1_ecm_exit_frame = drive.cc.frame
+  drive.cc._c1_tpl_hygiene(SimpleNamespace(out=SimpleNamespace(cruiseState=SimpleNamespace(enabled=False))))
+  assert drive.cc.c1_tpl_160 is not None and set(drive.cc.c1_tpl_fsm0s) == {False, True}
+
+
+def test_fsm0_template_variant_expires_after_200_s():
+  # volvo_c1.h replays a captured active 0x30 only within VOLVO_C1_C2_MAX_US (200 s) of it; OP drops an older variant
+  drive = Drive(param=50)
+  _capture_templates(drive)
+  cc = drive.cc
+  cc.c1_tpl_fsm0s_frame[False] = cc.frame - CarControllerParams.C1_TPL_MAX_FRAMES  # the 0x00 variant last seen 200 s ago
+  enabled = SimpleNamespace(out=SimpleNamespace(cruiseState=SimpleNamespace(enabled=True)))
+  cc._c1_tpl_hygiene(enabled)
+  assert set(cc.c1_tpl_fsm0s) == {False, True}  # exactly 200 s: still in
+  cc.c1_tpl_fsm0s_frame[False] -= 1
+  cc._c1_tpl_hygiene(enabled)
+  assert set(cc.c1_tpl_fsm0s) == {True} and set(cc.c1_tpl_fsm0s_frame) == {True}
+  assert cc._c1_fsm0_hold_src(SimpleNamespace(c1_fsm0_frames=[{}, {}])) == [cc.c1_tpl_fsm0s[True]] * 2
+  assert CarControllerParams.C1_TPL_MAX_FRAMES * DT_CTRL == 200.

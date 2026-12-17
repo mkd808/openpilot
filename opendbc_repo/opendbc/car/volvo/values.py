@@ -395,6 +395,10 @@ class CarControllerParams:
   C1_LKA_DOUBLETAP_FRAMES = int(1.5 / DT_CTRL)  # two LKA-switch edges within this count = a double-tap
   C1_C2_CANCEL_FRAMES = 50  # the camera-only Cancel, while the camera is still active
   C1_C2_MAX_FRAMES = int(195. / DT_CTRL)  # OP ends the hold here, before the panda's 200 s, inside the 240 s factory limit
+  # Template hygiene (as EUCD 9ca7a2a's fresh FSM3 template per engagement): the captured active 0x160/0x280/0x30/0x355
+  # templates are this engagement's only. They're dropped once stock ACC is off with no OP hold or ECM-led exit running,
+  # and a 0x30 byte 4 variant not seen for this long is dropped (volvo_c1.h refuses a replay older than VOLVO_C1_C2_MAX_US).
+  C1_TPL_MAX_FRAMES = int(200. / DT_CTRL)
   C1_C2_END_FRAMES = 100
   C1_OP_STOP_BRAKE_MIN_SPEED = 15 * CV.KPH_TO_MS
   # Steady stop braking (route 0000002e: stops felt late): for a stop OP brakes at least at the steady decel that stops

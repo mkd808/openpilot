@@ -82,6 +82,7 @@ class CarController(CarControllerBase):
     self.c1_tpl_280 = None  # latches, as it does for a real active stop; built from the standby frame it would not)
     self.c1_tpl_fsm0 = None  # the camera's last clean ACTIVE 0x30 (route 57: the hold frame synthesized from the live frame
     #                          carried byte4=0x5c (standby) when the camera dropped out -> the BCM let go; replay the active one
+    self.c1_tpl_fsm0s_frame = {}  # the frame each c1_tpl_fsm0s variant was last captured (C1_TPL_MAX_FRAMES)
     self.c1_tpl_fsm0s = {}  # one per byte 4 variant (it toggles 0x00/0x5c while active), replayed alternately as the camera
     self.c1_fsm0_flip = 0  # does; volvo_c1.h keeps one of each (route 5d: OP's one frame wasn't the panda's -> refused)
     self.c1_resync_frame = None  # eucd_p3: the frame a scoped stop drove off, within which OP re-engages the camera
@@ -288,6 +289,7 @@ class CarController(CarControllerBase):
     self._c1_resume_buttons(CC, CS, can_sends)
     if self.CP.openpilotLongitudinalControl:
       can_sends.extend(self._c1_longitudinal(CC, CS))
+      self._c1_tpl_hygiene(CS)  # after the stage machine: the camera's standby at stage 2 sets c1_c2 in that same frame
       self._c1_c3_tail(CS, can_sends)  # keep the camera's view masked a few seconds after the hold ends (routes 5e/5f)
       self._c1_resync(CC, CS, can_sends)  # re-engage the camera above 33 km/h after a scoped stop (eucd_p3)
 
@@ -880,6 +882,7 @@ class CarController(CarControllerBase):
         for f in CS.c1_fsm0_frames:
           if int(f["ACCStatusActive"]) and not int(f["Byte_3_b7_2"]) and not int(f["FCWSomething"]):
             self.c1_tpl_fsm0s[int(f["Byte_4_b6_0"]) != 0] = f
+            self.c1_tpl_fsm0s_frame[int(f["Byte_4_b6_0"]) != 0] = self.frame
     for f in getattr(CS, "c1_fsm5_frames", []):
       if cam_active and not int(f["NEW_SIGNAL_1"]) & 0x04:
         self.c1_tpl_fsm5_b0 = int(f["NEW_SIGNAL_1"])  # the camera's active 0x355 byte 0 (0xCB) for the FSM5 active replay
@@ -1475,6 +1478,18 @@ class CarController(CarControllerBase):
       self.c1_fsm5_frame = self.frame
       out.append(create_c1_fsm5_active(self.packer, f, self.c1_tpl_fsm5_b0, self.c1_fsm5_parity))
     return out
+
+  def _c1_tpl_hygiene(self, CS) -> None:
+    """The captured active templates belong to this engagement (C1_TPL_MAX_FRAMES). With stock ACC off and no OP hold
+    (C2/C3) or ECM-led exit still replaying them, they all go; a 0x30 variant older than the panda's 200 s goes too.
+    Run once per frame after _c1_longitudinal: when the camera drops to standby still rolling (stage 2) CarState reports
+    ACC off before c1_c2_hold is set, and only the stage machine's c1_c2 = True later that frame keeps the hold's template."""
+    if not CS.out.cruiseState.enabled and not self.c1_c2 and self.c1_ecm_exit_frame is None:
+      self.c1_tpl_160 = self.c1_tpl_280 = self.c1_tpl_fsm0 = self.c1_tpl_fsm5_b0 = None
+      self.c1_tpl_fsm0s, self.c1_tpl_fsm0s_frame = {}, {}
+      return
+    for k in [k for k, f in self.c1_tpl_fsm0s_frame.items() if self.frame - f > CarControllerParams.C1_TPL_MAX_FRAMES]:
+      del self.c1_tpl_fsm0s[k], self.c1_tpl_fsm0s_frame[k]
 
   def _c1_fsm0_hold_src(self, CS) -> list:
     """The captured clean active 0x30s for the hold, one per live frame (the camera's cadence), alternating the byte 4
