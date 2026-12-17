@@ -264,7 +264,9 @@ def test_c1_carstate_decodes_vehicle_and_cruise_signals():
   assert ret.leftBlinker and not ret.rightBlinker
   assert len(ret.buttonEvents) == 2
   assert any(event.type == ButtonType.cancel and event.pressed for event in ret.buttonEvents)
-  assert any(event.type == ButtonType.setCruise and event.pressed for event in ret.buttonEvents)
+  # c1v40: with ACC active the V40's Set (+) raises the set speed, so it is accelCruise (route 00000021: as setCruise
+  # a pending Speed Limit Controller limit was ignored); setCruise only while ACC is off
+  assert any(event.type == ButtonType.accelCruise and event.pressed for event in ret.buttonEvents)
 
   release = packer.make_can_msg("CCButtons", 0, {})
   packets = [(2_000_000, [_can_data(release)])]
@@ -273,12 +275,14 @@ def test_c1_carstate_decodes_vehicle_and_cruise_signals():
   ret = cs.update(parsers)
   assert len(ret.buttonEvents) == 2
   assert any(event.type == ButtonType.cancel and not event.pressed for event in ret.buttonEvents)
-  assert any(event.type == ButtonType.setCruise and not event.pressed for event in ret.buttonEvents)
+  assert any(event.type == ButtonType.accelCruise and not event.pressed for event in ret.buttonEvents)
 
 
 def _c1_state():
   return SimpleNamespace(
-    out=SimpleNamespace(steeringAngleDeg=10.0, vEgo=12.0, vEgoRaw=12.0),
+    # c1v40's controller also reads the cruise state, standstill and pedals (the Resume burst, OP long's handoff)
+    out=SimpleNamespace(steeringAngleDeg=10.0, vEgo=12.0, vEgoRaw=12.0, standstill=False, gasPressed=False, brakePressed=False,
+                        cruiseState=SimpleNamespace(enabled=False)),
     c1_lka_torque=5,
     c1_msg_pscm=_stock_messages(DBC[CAR.VOLVO_V40][Bus.pt], ["PSCM1"])["PSCM1"],
   )
@@ -290,7 +294,8 @@ def test_c1_controller_emits_checked_steering_and_pscm_relay():
   cc = SimpleNamespace(
     latActive=True,
     actuators=_Actuators(),
-    cruiseControl=SimpleNamespace(cancel=False),
+    cruiseControl=SimpleNamespace(cancel=False, resume=False),
+    longActive=False,
   )
 
   actuators, can_sends = controller.update(cc, _c1_state(), 0)
@@ -308,7 +313,8 @@ def test_c1_controller_sends_only_cancel_button():
   cc = SimpleNamespace(
     latActive=False,
     actuators=_Actuators(),
-    cruiseControl=SimpleNamespace(cancel=True),
+    cruiseControl=SimpleNamespace(cancel=True, resume=False),
+    longActive=False,
   )
 
   _, can_sends = controller.update(cc, _c1_state(), 0)
@@ -326,7 +332,8 @@ def test_c1_controller_temporarily_drops_steering_on_zero_torque_fault():
   cc = SimpleNamespace(
     latActive=True,
     actuators=_Actuators(),
-    cruiseControl=SimpleNamespace(cancel=False),
+    cruiseControl=SimpleNamespace(cancel=False, resume=False),
+    longActive=False,
   )
 
   directions = []
