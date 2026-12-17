@@ -401,6 +401,12 @@ class CarControllerParams:
   # at the line (hudControl.stopDecel, from the model's horizon), never gentler than C1_OP_STOP_BRAKE_FLOOR, still
   # within C1_OP_BRAKE_ACCEL_MIN. It also starts at the stop signal rather than waiting for the planner's -0.55.
   C1_OP_STOP_BRAKE_FLOOR = 0.8  # m/s^2
+  # ... but a stop on its own (no lead braking, no commanded stop) only starts once hudControl.stopDecel or the planner
+  # reaches C1_OP_STOP_ONSET_DECEL; until then the planner coasts. Starting at the first stop signal (75-82 m out, stopDecel
+  # 0.89-0.95) stopped 20-37 m short of the line (routes 7c 392, 7f 283, 82 at 153/213: the horizon was right, the brake
+  # module's own build set the distance, 37-57 m from 33-39 km/h). Replayed on those four: 1.3 leaves the gentlest build
+  # (82 at 153, 0.94 m/s^2 average) ~3 m short, 1.4 reaches the line. Once started, the floor and the caps above apply.
+  C1_OP_STOP_ONSET_DECEL = 1.3  # m/s^2 of hudControl.stopDecel (v^2 / 2 (horizon - 6 m - v * 1 s))
   # Once braking, OP keeps on below C1_OP_BRAKE_MIN_SPEED / C1_OP_STOP_BRAKE_MIN_SPEED down to C1_LONG_HANDOFF_MIN_SPEED
   # (route 00000030 at 378.7 s: OP let go at 18.8 km/h behind a slowing car while the camera asked to accelerate; FCW,
   # the driver braked hard). Below C1_LONG_HANDOFF_SPEED the handoff hands a stop the camera won't make to the driver.

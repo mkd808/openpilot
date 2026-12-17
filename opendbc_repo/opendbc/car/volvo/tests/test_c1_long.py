@@ -850,6 +850,11 @@ def stop_brake(drive, frames, accel=-1.5, **kwargs):
   return out
 
 
+def stop_onset(drive, frames=30, **kwargs):
+  # a stop on its own starts once stopDecel reaches C1_OP_STOP_ONSET_DECEL (the planner only coasting; + 0.01 for float32)
+  return stop_brake(drive, frames, **{"accel": -0.3, "stop_decel": CarControllerParams.C1_OP_STOP_ONSET_DECEL + 0.01, **kwargs})
+
+
 def test_stop_braking_without_a_lead(stop_flag):
   # a stop sign ahead, no lead: OP brakes like for a lead, to the same -1.5 cap
   drive = Drive(param=50)
@@ -873,6 +878,49 @@ def test_stop_braking_needs_its_own_toggle(op_flag):
   drive = Drive(param=50)
   out = stop_brake(drive, 200)
   assert not drive.cc.c1_ob_active and not braking(out)
+
+
+# route 82 at 153/213 s (and 7c 392, 7f 283): OP braked from the first stop signal, 75-82 m out at 37-39 km/h with
+# stopDecel 0.89-0.95; the brake module's own build stopped the car in 45-57 m, 20-37 m short of the line
+@pytest.mark.parametrize("stop_decel, accel", [(0.9, -0.5), (0.95, -0.7), (1.25, -0.6)])
+def test_stop_onset_waits_for_the_required_decel(stop_flag, stop_decel, accel):
+  drive = Drive(param=50)
+  out = stop_brake(drive, 300, accel=accel, v_ego=37 / 3.6, stop_decel=stop_decel)
+  assert not drive.cc.c1_ob_active and not braking(out) and not flags(out)
+  assert (out[FSM2][7] & 0x7F) - 64 == -6  # the planner coasts (-0.48), no brake mode
+  out = stop_brake(drive, 30, accel=accel, v_ego=37 / 3.6, stop_decel=CarControllerParams.C1_OP_STOP_ONSET_DECEL + 0.01)
+  assert drive.cc.c1_ob_active and braking(out)
+
+
+def test_stop_onset_route_82_moves_later():
+  # route 82 at 213 s: 39.4 km/h, the model's horizon 81.5 m at the stop signal (the line ~83 m from the camera). The
+  # onset was there (stopDecel 0.95); cruising on, it now starts with the horizon at ~6 + v + v^2/2.6 = 63 m, 18.5 m later
+  v = 39.4 / 3.6
+  def stop_decel(horizon):  # volvo_stop_braking.stop_decel with the full stop's 6 m margin and its 1 s brake delay
+    return v ** 2 / (2. * max(horizon - 6. - v, 5.))
+  assert stop_decel(81.5) < CarControllerParams.C1_OP_STOP_ONSET_DECEL
+  horizon = next(h / 10 for h in range(815, 0, -1) if stop_decel(h / 10) >= CarControllerParams.C1_OP_STOP_ONSET_DECEL)
+  assert 62. < horizon < 64.
+
+
+@pytest.mark.parametrize("kwargs", [
+  dict(accel=-1.5),  # the planner itself wants a firm stop: at once
+  dict(accel=-0.7, lead=True),  # lead braking: the planner's lead, at once
+])
+def test_stop_onset_at_once_when_the_planner_or_a_lead_brakes(stop_flag, op_flag, kwargs, monkeypatch):
+  import opendbc.car.volvo.carcontroller as carcontroller
+  monkeypatch.setattr(carcontroller.os.path, "exists", lambda path: True)
+  drive = Drive(param=50)
+  out = stop_brake(drive, 100, **{"v_ego": 37 / 3.6, "stop_decel": 0.9, **kwargs})
+  assert drive.cc.c1_ob_active and braking(out)
+
+
+def test_stop_onset_does_not_end_a_started_stop(stop_flag):
+  # once braking, stopDecel falling back under the onset (the car slowing harder than asked) keeps the stop on
+  drive = Drive(param=50)
+  stop_onset(drive, v_ego=37 / 3.6)
+  out = stop_brake(drive, 200, accel=-0.5, v_ego=30 / 3.6, stop_decel=0.7)
+  assert drive.cc.c1_ob_active and braking(out)
 
 
 def test_stop_braking_ramps_out_when_the_stop_goes(stop_flag):
@@ -911,11 +959,12 @@ def test_handoff_cancel_copies_the_car_buttons_and_relays_them():
 
 @pytest.mark.parametrize("stop_decel, counts", [
   (1.2, -18),  # the steady decel that stops at the line (route 0000002e: ~0.9-1.6), the planner only wanting -0.3
-  (0.3, -13),  # a far stop: never gentler than -0.8 (request -1.02)
+  (0.3, -13),  # once started, the horizon receding: never gentler than -0.8 (request -1.02)
   (3.0, -27),  # a close stop: deeper, to -2.0 (test_deeper_braking_when_needed)
 ])
 def test_steady_stop_braking(stop_flag, stop_decel, counts):
   drive = Drive(param=50)
+  stop_onset(drive)
   out = stop_brake(drive, 300, accel=-0.3, stop_decel=stop_decel)
   assert drive.cc.c1_ob_active and braking(out) and (out[FSM2][7] & 0x7F) - 64 == counts
 
@@ -959,6 +1008,7 @@ def test_op_brake_behind_a_lead_carries_on_below_20(op_flag):
 
 def test_stop_braking_carries_on_below_15(stop_flag):
   drive = Drive(param=50)
+  stop_onset(drive, v_ego=30 / 3.6)
   stop_brake(drive, 200, accel=-1.2, v_ego=30 / 3.6)
   out = stop_brake(drive, 50, accel=-1.2, v_ego=12 / 3.6)
   assert drive.cc.c1_ob_active and braking(out)
@@ -1094,6 +1144,7 @@ def test_stop_braking_holds_on_when_the_model_loses_the_line(stop_flag):
   # route 00000033 at 115.8 s: at 11 km/h stopDecel was gone and the planner asked -0.5; OP let go, no handoff, the
   # car coasted 2 s. While the stop signal lasts OP keeps at least -0.8, and the handoff hands the stop over
   drive = Drive(param=50)
+  stop_onset(drive, v_ego=30 / 3.6)
   stop_brake(drive, 200, accel=-1.2, v_ego=30 / 3.6, stop_decel=1.2)
   out = stop_brake(drive, 30, accel=-0.5, v_ego=11 / 3.6, stop_decel=0.)
   assert drive.cc.c1_ob_active and braking(out)
@@ -1401,6 +1452,7 @@ def test_the_camera_braking_still_takes_the_stop_over(fullstop_flags):
 
 def test_without_full_stop_the_stop_floor_stays(stop_flag):
   drive = Drive(param=50)
+  stop_onset(drive, v_ego=5.)
   out = stop_brake(drive, 300, v_ego=5., accel=-0.2, stop_decel=0.)
   assert braking(out) and (out[FSM2][7] & 0x7F) - 64 <= -9
 
