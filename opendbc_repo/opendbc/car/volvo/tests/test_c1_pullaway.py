@@ -72,6 +72,9 @@ class Bench:
     self.ss2s_flag, self.status_file = tmp_path / "volvo_c1_ss2s", tmp_path / "volvo_c1_pa_status"
     monkeypatch.setattr(CCP, "C1_SS2S_FLAG", str(self.ss2s_flag))
     monkeypatch.setattr(CCP, "C1_PA_STATUS_FILE", str(self.status_file))
+    self.green_flag, self.green_file = tmp_path / "volvo_c1_green_resume", tmp_path / "volvo_c1_green_resume_shm"
+    monkeypatch.setattr(CCP, "C1_GREEN_RESUME_FLAG", str(self.green_flag))
+    monkeypatch.setattr(CCP, "C1_GREEN_RESUME_FILE", str(self.green_file))
     retired = {name: str(tmp_path / name) for name in RETIRED}
     for name, path in retired.items():
       monkeypatch.setattr(CCP, name, path)
@@ -111,6 +114,7 @@ class Bench:
     self.long_state = LongCtrlState.pid  # openpilot's longitudinal controller
     self.creep_needs_request = False  # routes 79/7a: from a standstill the car moves only once its 0x160 asks BREAKAWAY_REQ
     self.lead_visible = False  # openpilot's planner has a lead
+    self.resume_request = False  # controlsd's CarControl.cruiseControl.resume
     self.tx_delay_us = 0  # OP's frames reach the panda this late every other 40 ms (the car's USB/camera-frame jitter)
     self.car_160 = CAM_REQUEST  # what the car's ECM/BCM last got
     self.car_280 = CAM_MODE
@@ -180,6 +184,7 @@ class Bench:
     cc.actuators.longControlState = self.long_state
     cc.hudControl.planAccel = self.accel
     cc.hudControl.leadVisible = self.lead_visible
+    cc.cruiseControl.resume = self.resume_request
     _, sends = self.ci.apply(cc.as_reader(), nanos)
     sent_160 = sent_280 = None
     if self.tx_delay_us and (self.n // 4) % 2 == 0:

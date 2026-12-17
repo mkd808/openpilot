@@ -3,6 +3,7 @@ confirmation questions, so the shared StarPilot UI files only need one hook each
 FeatureSettingsOwner._apply and vehicle_bool)."""
 
 from openpilot.starpilot.car.volvo import (
+  green_resume_settings,
   nvme_storage_settings,
   op_braking_settings,
   op_pullaway_settings,
@@ -17,6 +18,7 @@ MODULES = (
   resume_assist_settings,
   op_pullaway_settings,
   stop_sign_2s_settings,
+  green_resume_settings,
   op_braking_settings,
   op_stop_braking_settings,
   op_stops_settings,
@@ -46,6 +48,10 @@ QUESTIONS = {
     "Turn on the stop-sign 2 s auto-resume shadow? At a stop sign, after the hold latches, StarPilot only LOGS whether it " +
     "would pull away 2 s later and what would stop it. Nothing is sent to the car.",
     "Turn off the stop-sign 2 s auto-resume shadow? It stops logging."),
+  green_resume_settings.KEY: (
+    "Turn on Volvo V40 green-light Resume (alpha)? In a stock ACC hold with no car ahead StarPilot presses Resume when it " +
+    "sees the light turn green, and the pull-away moves the car. Never at stop signs. Keep watching and be ready to brake.",
+    "Turn off green-light Resume? You press Resume yourself at green lights again."),
   op_stops_settings.KEY: (
     "Turn on Volvo V40 'OP stops and holds'? At a stop with no car ahead OP stops and holds the car with City " +
     "Safety on, then presses Cancel so ACC can be set again: the hold lets go, keep your foot on the brake. OP may also " +

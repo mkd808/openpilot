@@ -259,6 +259,20 @@ class CarControllerParams:
   # reserved for the actuation (OP's own Resume, after a chime), once ~20 stop signs pass the video review. NOTHING reads it
   # to send yet: the shadow only logs whether it exists
   C1_SS2S_ACTUATE_FLAG = "/data/volvo_c1_ss2s_actuate"
+  # Green-light virtual Resume (handoff §0.25, OFF by default): with this file controlsd turns the pull-away shadow's
+  # planner_would_go (nothing blocking, no lead at all) into Resume Assist's Resume request, and the car side sends that burst
+  # only in the pull-away's PREP, never in release/drive/done/idle. A sub-toggle of the pull-away, separate from Resume Assist
+  C1_GREEN_RESUME_FLAG = "/data/volvo_c1_green_resume"
+  # controlsd writes its CLOCK_MONOTONIC here before each cycle whose Resume request is the green light's alone, so the car
+  # side tells it from Resume Assist's lead-moved request: a green-only request never goes out outside PREP, and in PREP only
+  # while this file is fresh. A missing file never makes a Resume Assist request a green one (it just isn't sent in PREP)
+  C1_GREEN_RESUME_FILE = "/dev/shm/volvo_c1_green_resume"
+  C1_GREEN_RESUME_MAX_AGE_S = 0.5
+  # volvo_c1.h's VOLVO_C1_PA_PREP_RESUME_US (200 ms): it refuses OP's Resume until PREP has been open this long, counted from
+  # the first accepted PREP 0x160. The car side counts from its own first PREP 0x160 and waits this plus a margin for loop
+  # jitter, so no 0x10 frame of the burst is refused
+  C1_PA_PREP_RESUME_FRAMES = int(0.2 / DT_CTRL)
+  C1_PA_PREP_RESUME_MARGIN_FRAMES = 2
   C1_PA_STATUS_FILE = "/dev/shm/volvo_c1_pa_status"  # JSON, CLOCK_MONOTONIC "t"; on a change and every 1 s
   C1_PA_STATUS_REFRESH_FRAMES = int(1.0 / DT_CTRL)
   C1_PA_SPOOF_MAX_FRAMES = int(2.4 / DT_CTRL)  # after the ECM left its hold (panda 2.5 s); route 7b cleared at up to 1.86 s

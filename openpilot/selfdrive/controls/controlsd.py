@@ -32,7 +32,7 @@ from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.lateral_controller_factory import create_lateral_controller
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
 from openpilot.selfdrive.controls.lib.volvo_resume_shadow import ResumeAssistFlag, VolvoResumeShadow
-from openpilot.selfdrive.controls.lib.volvo_pullaway_shadow import VolvoPullawayShadow, driver_attentive
+from openpilot.selfdrive.controls.lib.volvo_pullaway_shadow import GreenResumeFile, StopSignGuard, VolvoPullawayShadow, driver_attentive
 from openpilot.selfdrive.controls.lib.volvo_stop_shadow import VolvoStopShadow
 from openpilot.selfdrive.controls.lib import volvo_stop_sign_shadow as ss2s
 from openpilot.selfdrive.controls.lib import volvo_stop_braking, volvo_signals
@@ -187,6 +187,11 @@ class Controls:
     self.volvo_stop_shadow = VolvoStopShadow() if volvo_v40 else None
     # Green-light pull-away shadow (see volvo_pullaway_shadow.py): when an automatic pull-away would go, logged only
     self.volvo_pullaway_shadow = VolvoPullawayShadow() if volvo_v40 else None
+    # Green-light virtual Resume (C1_GREEN_RESUME_FLAG, OFF by default): the shadow's planner_would_go with nothing blocking
+    # and no lead becomes Resume Assist's Resume request; the car side sends it only in the pull-away's PREP
+    self.volvo_green_resume_flag = ResumeAssistFlag(VolvoCCP.C1_GREEN_RESUME_FLAG)
+    self.volvo_green_resume_file = GreenResumeFile(VolvoCCP.C1_GREEN_RESUME_FILE)
+    self.volvo_green_sign_guard = StopSignGuard()
     # Stop-sign 2 s auto-resume shadow (volvo_stop_sign_shadow.py, C1_SS2S_FLAG): logs only, nothing is sent
     self.volvo_ss2s = ss2s.StopSign2sShadow() if volvo_v40 else None
     self.volvo_ss2s_flag = ResumeAssistFlag(VolvoCCP.C1_SS2S_FLAG)
@@ -1025,6 +1030,32 @@ class Controls:
       cloudlog.exception("volvo_pullaway_shadow failed, disabled")
       self.volvo_pullaway_shadow = None
 
+  def update_volvo_green_resume(self, CC, CS):
+    # Only with its own flag file: Resume Assist's flag and the stop-sign 2 s shadow never turn it on. A request that is the
+    # green light's alone is marked in C1_GREEN_RESUME_FILE first; without the mark nothing is requested
+    try:
+      now = time.monotonic()
+      if self.volvo_green_resume_flag is None or not self.volvo_green_resume_flag.enabled(now):
+        return
+      guard = self.volvo_green_sign_guard
+      if self.sm.updated['slcVisionObservation']:
+        signs = self.sm['slcVisionObservation'].vision.stopSigns
+        guard.update(now, float(CS.vEgo), str(signs.status), [d.confidence for d in signs.detections])
+      else:
+        guard.update(now, float(CS.vEgo))
+      lead = self.sm['radarState'].leadOne if self.sm.seen['radarState'] else None
+      go, events = self.volvo_pullaway_shadow.green_resume(now, bool(lead is not None and lead.present), bool(CS.brakePressed),
+                                                           bool(CS.gasPressed),
+                                                           driver_attentive(self.sm['driverMonitoringState']),
+                                                           guard.blocks(now))
+      for event in events:
+        cloudlog.info("volvo_pullaway_shadow " + json.dumps(event))
+      if go and not CC.cruiseControl.resume and self.volvo_green_resume_file.mark(now):
+        CC.cruiseControl.resume = True
+    except Exception:
+      cloudlog.exception("volvo_green_resume failed, disabled")
+      self.volvo_green_resume_flag = None  # off for the rest of the drive
+
   def update_volvo_ss2s(self, CS):
     try:
       now = time.monotonic()
@@ -1115,6 +1146,8 @@ class Controls:
       self.update_volvo_stop_shadow(CS)
     if getattr(self, 'volvo_pullaway_shadow', None) is not None:
       self.update_volvo_pullaway_shadow(CS)
+      if getattr(self, 'volvo_pullaway_shadow', None) is not None:
+        self.update_volvo_green_resume(CC, CS)
     if getattr(self, 'volvo_ss2s', None) is not None:
       self.update_volvo_ss2s(CS)
 

@@ -20,9 +20,12 @@ Events (dicts, the caller logs them):
              planner_flickers (7f event 3: back on at +1.74 s)
   planner_would_go  the planner's stop then stayed clear PLANNER_GO_S (once a hold): ~0.4 s after the green, about a
              driver's own Resume. Logged with what would block an automatic pull-away, but nothing blocks the log
+  green_resume  (only with C1_GREEN_RESUME_FLAG, controlsd) the green-light virtual Resume began: planner_would_go with nothing
+             blocking it and no lead at all. Sent by the car side in the pull-away's PREP only (green_resume() below)
   hold_end   how the hold ended (driver_resume / driver_gas / acc_off / moved) and the timings against green, would_go, the
              model's release and the planner's
 """
+import os
 from dataclasses import dataclass, field
 
 GO_DELAY_S = 1.0     # the advisory still up and the car still held this long after it came up
@@ -50,6 +53,8 @@ class _Hold:
   planner_clear_t: float | None = None  # clear since, once released
   planner_release_t: float | None = None
   planner_would_go_t: float | None = None
+  planner_go_ok: bool = False  # planner_would_go had nothing blocking it and no lead at all: the green-light Resume may go
+  green_resume_t: float | None = None
   planner_flickers: int = 0
   planner_blips: int = 0
 
@@ -73,6 +78,29 @@ class VolvoPullawayShadow:
   def would_go(self) -> bool:
     """True from would_go until the hold ends (what an actuating version would ask the car side for)."""
     return self.hold is not None and self.hold.would_go_t is not None
+
+  def green_resume(self, t: float, lead_present: bool, brake: bool, gas: bool, attentive: bool,
+                   stop_sign: str | None) -> tuple[bool, list[dict]]:
+    """The green-light virtual Resume request (C1_GREEN_RESUME_FLAG, controlsd), after update() this cycle: from a
+    planner_would_go that had nothing blocking it and no lead at all, until the hold ends, while the planner's stop stays
+    clear, no lead appears, the driver stays off the pedals and attentive and hasn't pressed Resume, and no stop sign may be
+    near (stop_sign: StopSignGuard.blocks). Once any of that fails it stays off for the hold. (request, events)"""
+    hold = self.hold
+    if hold is None or not hold.planner_go_ok:
+      return False, []
+    why = [why for why, bad in (("planner_stop", hold.planner_stop), ("lead", lead_present), ("brake", brake), ("gas", gas),
+                                ("inattentive", not attentive), ("resume_pressed", hold.resume_t is not None),
+                                (stop_sign, stop_sign is not None)) if bad]
+    if why:
+      hold.planner_go_ok = False
+      return False, [{"ev": "green_resume_off", "hold_s": round(t - hold.t0, 2), "blocked": why,
+                      "sent_before": hold.green_resume_t is not None}]
+    events = []
+    if hold.green_resume_t is None:
+      hold.green_resume_t = t
+      events.append({"ev": "green_resume", "hold_s": round(t - hold.t0, 2),
+                     "after_planner_would_go_s": round(t - hold.planner_would_go_t, 2)})
+    return True, events
 
   def update(self, t: float, holding: bool, green: bool, lead_present: bool, lead_d: float, brake: bool, gas: bool,
              attentive: bool, resume_pressed: bool, acc_enabled: bool, model_stop: bool = False,
@@ -101,7 +129,8 @@ class VolvoPullawayShadow:
                        "model_release_after_planner_release_s": _rel(hold.model_release_t, hold.planner_release_t),
                        "green_after_planner_release_s": _rel(hold.green_t, hold.planner_release_t),
                        "resume_after_planner_release_s": _rel(hold.resume_t, hold.planner_release_t),
-                       "resume_after_planner_would_go_s": _rel(hold.resume_t, hold.planner_would_go_t)})
+                       "resume_after_planner_would_go_s": _rel(hold.resume_t, hold.planner_would_go_t),
+                       "green_resume_s": _rel(hold.green_resume_t, hold.t0)})
       self.hold = None
       return events
 
@@ -164,8 +193,62 @@ class VolvoPullawayShadow:
       hold.planner_would_go_t = t
       blocked = [why for why, bad in (("lead", lead_near), ("brake", brake), ("gas", gas), ("inattentive", not attentive),
                                       ("resume_pressed", hold.resume_t is not None)) if bad]
+      hold.planner_go_ok = not blocked and not lead_present
       events.append({"ev": "planner_would_go", "hold_s": round(t - hold.t0, 2),
                      "after_planner_release_s": round(t - hold.planner_release_t, 2), "blocked": blocked,
                      "lead": bool(lead_present), "lead_d": round(lead_d, 1) if lead_present else None,
                      "model_released_before": hold.model_release_t is not None})
     return events
+
+
+GREEN_SIGN_CLEAR_M = 80.0  # a stop sign seen within this distance driven blocks the green-light Resume (no time limit: a hold)
+GREEN_SIGN_MIN_CONF = 0.5  # lower than the stop-sign shadow's 0.7: here a doubtful sign should block
+GREEN_VISION_MAX_AGE_S = 2.0  # the stop-sign detector's last valid message
+
+
+class StopSignGuard:
+  """Fail-closed stop-sign exclusion for the green-light Resume: stop signs never drive a Resume (the stop-sign 2 s shadow
+  stays logs only), and the planner's stop clears in a stop-sign hold too. Blocks while a stop sign was seen within
+  GREEN_SIGN_CLEAR_M driven, and while the vision stop-sign detector isn't running (route 86: 'unavailable' all drive)."""
+  def __init__(self):
+    self.odo = 0.
+    self.t: float | None = None
+    self.sign_odo: float | None = None
+    self.valid_t: float | None = None
+
+  def update(self, t: float, v_ego: float, status: str | None = None, confidences=()) -> None:
+    """Every cycle; status/confidences only on a new slcVisionObservation (vision.stopSigns)."""
+    if self.t is not None:
+      self.odo += max(v_ego, 0.) * min(t - self.t, 0.1)
+    self.t = t
+    if status is not None:
+      if status == 'valid':
+        self.valid_t = t
+        if any(c >= GREEN_SIGN_MIN_CONF for c in confidences):
+          self.sign_odo = self.odo
+      else:
+        self.valid_t = None
+
+  def blocks(self, t: float) -> str | None:
+    if self.valid_t is None or t - self.valid_t > GREEN_VISION_MAX_AGE_S:
+      return "no_stop_sign_vision"
+    if self.sign_odo is not None and self.odo - self.sign_odo <= GREEN_SIGN_CLEAR_M:
+      return "stop_sign"
+    return None
+
+
+class GreenResumeFile:
+  """CarControllerParams.C1_GREEN_RESUME_FILE: controlsd's CLOCK_MONOTONIC each cycle its Resume request is the green light's
+  alone, written before that CarControl goes out (the car side sends such a request only in the pull-away's PREP)."""
+  def __init__(self, path: str):
+    self.path = path
+
+  def mark(self, now: float) -> bool:
+    try:
+      tmp = self.path + ".tmp"
+      with open(tmp, "w") as f:
+        f.write(f"{now:.3f}")
+      os.replace(tmp, self.path)  # atomic: the car side never reads half a file
+    except OSError:
+      return False
+    return True

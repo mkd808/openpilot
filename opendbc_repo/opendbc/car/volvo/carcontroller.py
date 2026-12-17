@@ -171,6 +171,8 @@ class CarController(CarControllerBase):
     self.c1_pa_release_frame = 0
     self.c1_pa_rolled = 0.  # m rolled since the release (vEgo integrated), for C1_PA_SPOOF_TARGET_MAX_M
     self.c1_pa_rolled_frame = 0
+    self.c1_pa_prep_tx_frame = None  # OP's first PREP 0x160 of the window (volvo_c1.h's PREP clock starts on it)
+    self.c1_green_armed = False  # C1_GREEN_RESUME_FLAG, read with the pull-away's flags
 
   def update(self, CC, CS, now_nanos):
     if self.is_c1:
@@ -320,8 +322,14 @@ class CarController(CarControllerBase):
     volvo_c1.h lets Resume through only at a held standstill with ACC active and caps the frames per hold."""
     at_hold = (CS.out.cruiseState.enabled and CS.out.standstill and CS.c1_brake_hold and
                not CS.out.gasPressed and not CS.out.brakePressed)
+    # the green light's request alone (C1_GREEN_RESUME_FILE fresh) goes out only in PREP; Resume Assist's only outside the window
+    green = bool(CC.cruiseControl.resume) and self._c1_green_request()
+    request = CC.cruiseControl.resume and not green
     if self.c1_pa_state in ("prep", "release", "drive"):
-      at_hold = False  # in the pull-away the driver presses Resume (v40_pullaway_spec.md §3: OP's own burst only after P4)
+      # in the pull-away the driver presses Resume (v40_pullaway_spec.md §3: OP's own burst only after P4), except the
+      # green-light Resume (C1_GREEN_RESUME_FLAG) in PREP
+      at_hold = at_hold and green and self._c1_green_prep_ok(CC, CS)
+      request = green
     if not at_hold:
       # A burst in progress stops when the hold ends. The next burst is allowed only once the rearm time has passed,
       # so a brief hold flicker right after a burst cannot start a second one.
@@ -331,10 +339,12 @@ class CarController(CarControllerBase):
         self.c1_resume_done = False
       return
 
-    if CC.cruiseControl.resume and not self.c1_resume_done:
+    if request and not self.c1_resume_done:
       self.c1_resume_frames = CarControllerParams.C1_RESUME_HOLD_FRAMES
       self.c1_resume_done = True
       self.c1_resume_last_frame = self.frame
+      if self.c1_pa_state == "prep":
+        carlog.warning(f"volvo_c1_green_resume burst in prep after {(self.frame - self.c1_pa_frame) * DT_CTRL:.2f} s")
 
     if self.c1_resume_frames > 0 and CS.c1_buttons_stock is not None:
       # The stock-shaped frame only: the plain one (bytes 0-6 zero) did nothing on routes 00000022/24. The car side
@@ -344,6 +354,29 @@ class CarController(CarControllerBase):
       for frame in CS.c1_button_frames:
         can_sends.append(create_c1_resume(self.packer, frame, bus=2))
       self.c1_resume_frames -= 1
+
+  @staticmethod
+  def _c1_green_request() -> bool:
+    """controlsd's Resume request is the green light's alone: C1_GREEN_RESUME_FILE (its CLOCK_MONOTONIC) is fresh."""
+    try:
+      with open(CarControllerParams.C1_GREEN_RESUME_FILE) as f:
+        t = float(f.read())
+    except (OSError, ValueError):
+      return False
+    return -0.01 <= time.monotonic() - t <= CarControllerParams.C1_GREEN_RESUME_MAX_AGE_S  # written to 1 ms
+
+  def _c1_green_prep_ok(self, CC, CS) -> bool:
+    """The green-light Resume in PREP: its toggle on, PREP open past volvo_c1.h's VOLVO_C1_PA_PREP_RESUME_US since OP's first
+    PREP 0x160, the ECM still in its hold and none of the window's aborts holding on this frame's bus (the camera's flag B
+    included: _c1_pullaway, later in this frame, ends PREP on it, so not a single 0x10 goes out first)."""
+    CCP = CarControllerParams
+    if not self.c1_green_armed or self.c1_pa_prep_tx_frame is None:
+      return False
+    if self.frame - self.c1_pa_prep_tx_frame < CCP.C1_PA_PREP_RESUME_FRAMES + CCP.C1_PA_PREP_RESUME_MARGIN_FRAMES:
+      return False
+    request_frames = CS.c1_stock_acc_request_frames
+    self._c1_pa_observe(CS, request_frames)  # this frame's bus; _c1_pullaway's own call later sees the same
+    return self.c1_pa_ecm_hold and self._c1_pa_abort(CC, CS, request_frames) is None
 
   def _c1_brake_test(self, CC, CS, cam_brakes) -> bool:
     """Button-triggered brake test (see C1_BRAKE_TEST_FLAG): True while OP sends its fixed brake request."""
@@ -1302,6 +1335,7 @@ class CarController(CarControllerBase):
     if self.c1_pa_check_frame is None or self.frame - self.c1_pa_check_frame >= CCP.C1_BRAKE_TEST_FLAG_CHECK_FRAMES:
       self.c1_pa_armed, self.c1_pa_stage = self._c1_pullaway_flag()
       self.c1_pa_spoof_sel = self._c1_pa_spoof_flag()
+      self.c1_green_armed = os.path.exists(CCP.C1_GREEN_RESUME_FLAG)
       self.c1_pa_check_frame = self.frame
     self._c1_pa_observe(CS, request_frames)
     v_kph = CS.out.vEgo * 3.6
@@ -1327,7 +1361,7 @@ class CarController(CarControllerBase):
       if self._c1_pa_abort(CC, CS, request_frames) is not None:
         return []
       self.c1_pa_cap, self.c1_pa_req, self.c1_pa_v_max, self.c1_pa_req_peak = self.c1_pa_stage, CCP.C1_PA_PREP_REQ, 0., CCP.C1_PA_PREP_REQ
-      self.c1_pa_resume_frame = None
+      self.c1_pa_resume_frame = self.c1_pa_prep_tx_frame = None
       self.c1_pa_spoof, self.c1_pa_spoof_on, self.c1_pa_spoof_wait = self.c1_pa_spoof_sel, False, False
       self._c1_pa_go("prep", CS, f"hold latched {(self.frame - self.c1_pa_hold_frame) * DT_CTRL:.1f} s, spoof {self.c1_pa_spoof}")
     self.c1_pa_v_max = max(self.c1_pa_v_max, CS.out.vEgo)
@@ -1417,6 +1451,8 @@ class CarController(CarControllerBase):
       return []
     self.c1_pa_req_peak = max(self.c1_pa_req_peak, self.c1_pa_req)
     sends = [create_c1_pullaway_request(self.packer, f, self.c1_pa_req) for f in request_frames]
+    if request_frames and self.c1_pa_state == "prep" and self.c1_pa_prep_tx_frame is None:
+      self.c1_pa_prep_tx_frame = self.frame
     if request_frames:
       if self.c1_pa_state == "drive" and self.c1_pa_req > self.c1_pa_sent_req:
         self.c1_pa_inc_frame = self.frame
