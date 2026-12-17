@@ -407,6 +407,14 @@ class CarControllerParams:
   # module's own build set the distance, 37-57 m from 33-39 km/h). Replayed on those four: 1.3 leaves the gentlest build
   # (82 at 153, 0.94 m/s^2 average) ~3 m short, 1.4 reaches the line. Once started, the floor and the caps above apply.
   C1_OP_STOP_ONSET_DECEL = 1.3  # m/s^2 of hudControl.stopDecel (v^2 / 2 (horizon - 6 m - v * 1 s))
+  # A stop on its own that OP already brakes for, below C1_OP_STOP_LATCH_SPEED, carries on when its signal drops out
+  # (hudControl.stopBraking False): route 83 at 515.3 s the model's horizon jumped 54 -> 73-85 m at 30 km/h, StarPilot's
+  # light detector let go, Enhanced Stop's model stop cleared (light_cleared, 0.5 s) and CEM fell to cem_hold, at 21.4 km/h
+  # ~4 m from the line; OP let go and only the driver's brake stopped the car (the same sign at 393 s kept its signal and
+  # stopped 1.7 m short). The floor and the full stop's logic stay on; gas, brake, Cancel, camera braking, a lead taking
+  # over or the signal's return end it, and C1_OP_STOP_LATCH_FRAMES bounds it (0.8 m/s^2 stops from 30 km/h in ~4.2 s).
+  C1_OP_STOP_LATCH_SPEED = 30 * CV.KPH_TO_MS
+  C1_OP_STOP_LATCH_FRAMES = int(6. / DT_CTRL)
   # Once braking, OP keeps on below C1_OP_BRAKE_MIN_SPEED / C1_OP_STOP_BRAKE_MIN_SPEED down to C1_LONG_HANDOFF_MIN_SPEED
   # (route 00000030 at 378.7 s: OP let go at 18.8 km/h behind a slowing car while the camera asked to accelerate; FCW,
   # the driver braked hard). Below C1_LONG_HANDOFF_SPEED the handoff hands a stop the camera won't make to the driver.
