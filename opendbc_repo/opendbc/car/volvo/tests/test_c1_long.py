@@ -923,6 +923,67 @@ def test_stop_onset_does_not_end_a_started_stop(stop_flag):
   assert drive.cc.c1_ob_active and braking(out)
 
 
+def route_83_s3(drive, v_drop=21.4):
+  # route 83 at 511-515.5 s: the stop starts at 39.9 km/h (stopDecel 1.54), brakes down through 30 km/h, then at 515.3 s
+  # Enhanced Stop's model stop clears (light_cleared) and CEM falls to cem_hold: stopBraking goes, stopDecel 0
+  stop_onset(drive, v_ego=39.9 / 3.6, stop_decel=1.54)
+  stop_brake(drive, 200, accel=-1.4, v_ego=30 / 3.6, stop_decel=1.0)
+  stop_brake(drive, 50, accel=-1.7, v_ego=v_drop / 3.6, stop_decel=0.41)
+  assert drive.cc.c1_ob_active
+
+
+@pytest.mark.parametrize("accel", [-1.7, -0.5, 0.0])  # the planner at the dropout (-1.73 logged), easing, or letting go
+def test_stop_latches_through_a_mid_stop_dropout(stop_flag, accel):
+  drive = Drive(param=50)
+  route_83_s3(drive)
+  out = stop_brake(drive, 100, accel=accel, v_ego=21.4 / 3.6, stop_braking=False)
+  assert drive.cc.c1_ob_active and drive.cc.c1_ob_stop and braking(out)
+  assert (out[FSM2][7] & 0x7F) - 64 <= -10  # at least the stop's floor (-0.8), not a ramp out
+  out = stop_brake(drive, 100, accel=accel, v_ego=10 / 3.6, stop_braking=False)  # down through the full stop's speeds
+  assert drive.cc.c1_ob_active and braking(out)
+
+
+@pytest.mark.parametrize("kwargs", [dict(brake=True), dict(gas=True), dict(long_active=False)])  # driver brake, gas, Cancel
+def test_stop_latch_yields_to_the_driver(stop_flag, kwargs):
+  drive = Drive(param=50)
+  route_83_s3(drive)
+  stop_brake(drive, 20, accel=-0.5, v_ego=21.4 / 3.6, stop_braking=False)
+  assert drive.cc.c1_ob_latch_frame is not None
+  out = stop_brake(drive, 1, accel=-0.5, v_ego=21.4 / 3.6, stop_braking=False, **kwargs)
+  assert drive.cc.c1_ob_latch_frame is None and not drive.cc.c1_ob_stop
+  out = stop_brake(drive, 100, accel=-0.5, v_ego=21.4 / 3.6, stop_braking=False)  # and it doesn't come back
+  assert not drive.cc.c1_ob_active and not braking(out)
+
+
+def test_stop_latch_only_below_30_kmh(stop_flag):
+  # above C1_OP_STOP_LATCH_SPEED the signal ending still ends the stop (a far false stop, the road clear)
+  drive = Drive(param=50)
+  route_83_s3(drive, v_drop=35.)
+  out = stop_brake(drive, 100, accel=-0.5, v_ego=35 / 3.6, stop_braking=False)
+  assert not drive.cc.c1_ob_active and not braking(out) and drive.cc.c1_ob_latch_frame is None
+
+
+def test_stop_latch_needs_a_started_stop(stop_flag):
+  # a stop still waiting for its onset (coasting, not braking) isn't latched by a dropout
+  drive = Drive(param=50)
+  stop_brake(drive, 100, accel=-0.3, v_ego=25 / 3.6, stop_decel=0.9)
+  assert not drive.cc.c1_ob_active
+  out = stop_brake(drive, 50, accel=-0.3, v_ego=25 / 3.6, stop_braking=False)
+  assert not drive.cc.c1_ob_active and not braking(out) and drive.cc.c1_ob_latch_frame is None
+
+
+def test_stop_latch_ends_when_the_signal_returns_or_after_its_max_time(stop_flag):
+  drive = Drive(param=50)
+  route_83_s3(drive)
+  stop_brake(drive, 20, accel=-0.5, v_ego=21.4 / 3.6, stop_braking=False)
+  stop_brake(drive, 1, accel=-0.5, v_ego=21.4 / 3.6, stop_decel=1.0)  # the signal is back: an ordinary stop again
+  assert drive.cc.c1_ob_latch_frame is None and drive.cc.c1_ob_stop
+  stop_brake(drive, CarControllerParams.C1_OP_STOP_LATCH_FRAMES + 1, accel=0.0, v_ego=21.4 / 3.6, stop_braking=False)
+  assert drive.cc.c1_ob_latch_frame is None and not drive.cc.c1_ob_stop  # bounded: ramps out after it
+  out = stop_brake(drive, 100, accel=0.0, v_ego=21.4 / 3.6, stop_braking=False)
+  assert not drive.cc.c1_ob_active and not braking(out)
+
+
 def test_stop_braking_ramps_out_when_the_stop_goes(stop_flag):
   drive = Drive(param=50)
   stop_brake(drive, 200)

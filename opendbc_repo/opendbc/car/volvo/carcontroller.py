@@ -93,6 +93,7 @@ class CarController(CarControllerBase):
     self.c1_ob_pressure = False  # this OP braking has built brake pressure (0x1B0)
     self.c1_ob_deep = False  # this OP braking may go to C1_OP_BRAKE_DEEP_MIN
     self.c1_ob_onset_wait = False  # a stop on its own waits for C1_OP_STOP_ONSET_DECEL (logged once)
+    self.c1_ob_latch_frame = None  # a stop on its own kept on through a dropout of its signal (C1_OP_STOP_LATCH_SPEED)
     self.c1_cam_alert_frame = None  # the camera's last collision warning (City Safety)
     self.c1_ease_in = False  # engine braking ahead of OP's braking behind a lead (C1_EASE_IN_FROM)
     self.c1_ease_in_frame = 0
@@ -333,6 +334,12 @@ class CarController(CarControllerBase):
       return CCP.C1_BRAKE_TEST_FAST_RAMP
     return CCP.C1_BRAKE_TEST_RAMP if self.c1_accel > CCP.C1_BRAKE_SLOW_FROM else CCP.C1_BRAKE_SLOW_RAMP
 
+  def _c1_stop_latch_end(self, CS, why: str) -> None:
+    if self.c1_ob_latch_frame is not None:
+      carlog.warning(f"volvo_c1_op_brake stop latch end ({why}) after {(self.frame - self.c1_ob_latch_frame) * DT_CTRL:.2f} s " +
+                     f"at {CS.out.vEgo * 3.6:.1f} km/h")
+      self.c1_ob_latch_frame = None
+
   def _c1_op_brake_allowed(self, CC, CS, cam_brakes) -> bool:
     """Step 2b: may OP's planner brake now (see C1_OP_BRAKE_FLAG)?"""
     CCP = CarControllerParams
@@ -353,8 +360,11 @@ class CarController(CarControllerBase):
       # never the hold without the early Cancel: one switch sets both (op_stops_settings), and a stale file can't split them
       self.c1_early_cancel_armed = os.path.exists(CCP.C1_OP_EARLY_CANCEL_FLAG) or self.c1_fs_hold_armed
       self.c1_ob_check_frame = self.frame
+    was_stop = self.c1_ob_stop
     self.c1_ob_stop = False
     if not (CC.longActive and not CS.out.gasPressed and not CS.out.brakePressed and not cam_brakes):
+      self._c1_stop_latch_end(CS, "gas" if CS.out.gasPressed else "brake" if CS.out.brakePressed else
+                              "camera" if cam_brakes else "inactive")
       return False
     # starts at the minimum speed; once braking it carries on down to the handoff
     keep_on = self.c1_ob_active and (CS.out.vEgo >= CCP.C1_LONG_HANDOFF_MIN_SPEED or self.c1_fs_stage >= 1)
@@ -367,6 +377,22 @@ class CarController(CarControllerBase):
       lead = True  # the lead dropped out a moment ago and the plan still brakes: carry on
     stop = (self.c1_osb_armed and CC.hudControl.stopBraking and
             (CS.out.vEgo >= CCP.C1_OP_STOP_BRAKE_MIN_SPEED or keep_on))
+    if stop:
+      self._c1_stop_latch_end(CS, "the stop is back")
+    elif (was_stop and keep_on and self.c1_osb_armed and not self.c1_cmd_stop and not CC.hudControl.leadBraking and
+          CS.out.vEgo < CCP.C1_OP_STOP_LATCH_SPEED):
+      # the stop's signal dropped out while OP already brakes for it (route 83 at 515.3 s: the model's horizon jumped
+      # 54 -> 73-85 m at 30 km/h, Enhanced Stop's model stop cleared, cem_stop -> cem_hold; stopBraking went at 21.4 km/h
+      # ~4 m from the line and only the driver's brake stopped the car): carry on, as a stop, for C1_OP_STOP_LATCH_FRAMES
+      if self.c1_ob_latch_frame is None:
+        self.c1_ob_latch_frame = self.frame
+        carlog.warning(f"volvo_c1_op_brake stop latched at {CS.out.vEgo * 3.6:.1f} km/h: its signal dropped mid-stop")
+      if self.frame - self.c1_ob_latch_frame < CCP.C1_OP_STOP_LATCH_FRAMES:
+        stop = True
+      else:
+        self._c1_stop_latch_end(CS, "max time")
+    else:
+      self._c1_stop_latch_end(CS, "lead" if CC.hudControl.leadBraking else "ended")
     self.c1_ob_stop = bool(stop)
     if self.c1_cmd_stop and not CC.hudControl.leadVisible:
       self.c1_ob_stop = True  # commanded stop (LKA double-tap): brake as if the planner commanded a firm stop
