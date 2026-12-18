@@ -483,6 +483,22 @@ class CarController(CarControllerBase):
                      f"at {CS.out.vEgo * 3.6:.1f} km/h")
       self.c1_ob_latch_frame = None
 
+  @staticmethod
+  def _c1_lead_braking(CC) -> bool:
+    """The plan follows a lead that is there. At the frame CEM leaves cem_stop the planner reports lead0 for 0.1-0.2 s with no
+    lead at all (routes 8e at 212.39 / 324.20: leadVisible 0, no radar track); taken as lead braking it ended a stop's latch
+    at 25.6 km/h and opened a 'lead' onset at stopDecel 0.40. Every real lead episode on 8e-90 had leadVisible."""
+    return bool(CC.hudControl.leadBraking and CC.hudControl.leadVisible)
+
+  @staticmethod
+  def _c1_onset_decel(stop_decel: float, v_ego: float) -> float:
+    """hudControl.stopDecel (v^2 / 2d) with the stop C1_OP_STOP_ONSET_EXTRA_M nearer: the onset's 9 m margin."""
+    CCP = CarControllerParams
+    if stop_decel <= 0. or v_ego <= 0.:
+      return 0.
+    d = v_ego ** 2 / (2. * stop_decel)
+    return v_ego ** 2 / (2. * max(d - CCP.C1_OP_STOP_ONSET_EXTRA_M, CCP.C1_OP_STOP_MIN_DISTANCE))
+
   def _c1_op_brake_allowed(self, CC, CS, cam_brakes) -> bool:
     """Step 2b: may OP's planner brake now (see C1_OP_BRAKE_FLAG)?"""
     CCP = CarControllerParams
@@ -522,7 +538,7 @@ class CarController(CarControllerBase):
             (CS.out.vEgo >= CCP.C1_OP_STOP_BRAKE_MIN_SPEED or keep_on))
     if stop:
       self._c1_stop_latch_end(CS, "the stop is back")
-    elif (was_stop and keep_on and self.c1_osb_armed and not self.c1_cmd_stop and not CC.hudControl.leadBraking and
+    elif (was_stop and keep_on and self.c1_osb_armed and not self.c1_cmd_stop and not self._c1_lead_braking(CC) and
           CS.out.vEgo < CCP.C1_OP_STOP_LATCH_SPEED):
       # the stop's signal dropped out while OP already brakes for it (route 83 at 515.3 s: the model's horizon jumped
       # 54 -> 73-85 m at 30 km/h, Enhanced Stop's model stop cleared, cem_stop -> cem_hold; stopBraking went at 21.4 km/h
@@ -535,7 +551,7 @@ class CarController(CarControllerBase):
       else:
         self._c1_stop_latch_end(CS, "max time")
     else:
-      self._c1_stop_latch_end(CS, "lead" if CC.hudControl.leadBraking else "ended")
+      self._c1_stop_latch_end(CS, "lead" if self._c1_lead_braking(CC) else "ended")
     self.c1_ob_stop = bool(stop)
     if self.c1_cmd_stop and not CC.hudControl.leadVisible:
       self.c1_ob_stop = True  # commanded stop (LKA double-tap): brake as if the planner commanded a firm stop
@@ -1106,18 +1122,21 @@ class CarController(CarControllerBase):
     # a stop on its own starts late enough to reach the line: once stopDecel reaches C1_OP_STOP_ONSET_DECEL; lead braking or
     # a commanded stop at once. Never on c1_want: while the stop waits OP doesn't brake, so the long controller winds
     # actuators.accel up against the plan and opened the onset on its own (route 8c at 41.4 s: -1.31 at stopDecel 1.08, 95 m
-    # from the line at 42 km/h; 88 at 327 s and 89 at 132 s too, stopDecel 0.95 / 0.53)
-    stop_only = self.c1_ob_stop and not self.c1_cmd_stop and not CC.hudControl.leadBraking
-    onset_ok = not stop_only or stop_decel >= CCP.C1_OP_STOP_ONSET_DECEL
+    # from the line at 42 km/h; 88 at 327 s and 89 at 132 s too, stopDecel 0.95 / 0.53). The onset counts the stop
+    # C1_OP_STOP_ONSET_EXTRA_M nearer (_c1_onset_decel); the braking itself keeps stopDecel
+    stop_only = self.c1_ob_stop and not self.c1_cmd_stop and not self._c1_lead_braking(CC)
+    onset_decel = self._c1_onset_decel(stop_decel, CS.out.vEgo)
+    onset_ok = not stop_only or onset_decel >= CCP.C1_OP_STOP_ONSET_DECEL
     want_start = op_brake_ok and op_want < CCP.C1_OP_BRAKE_ENTER and not self.c1_ob_active
     if want_start and not onset_ok and not self.c1_ob_onset_wait:
-      carlog.warning(f"volvo_c1_op_brake stop onset waits at {CS.out.vEgo * 3.6:.1f} km/h, stop decel {stop_decel:.2f}")
+      carlog.warning(f"volvo_c1_op_brake stop onset waits at {CS.out.vEgo * 3.6:.1f} km/h, stop decel {stop_decel:.2f}, " +
+                     f"onset {onset_decel:.2f}")
     self.c1_ob_onset_wait = want_start and not onset_ok
     if want_start and onset_ok:
       self.c1_ob_active, self.c1_ob_release, self.c1_ob_pressure, self.c1_ob_deep = True, False, False, False
-      reason = "stop" if CC.hudControl.stopBraking and not CC.hudControl.leadBraking else "lead"
+      reason = "stop" if CC.hudControl.stopBraking and not self._c1_lead_braking(CC) else "lead"
       carlog.warning(f"volvo_c1_op_brake start at {CS.out.vEgo * 3.6:.1f} km/h, planner {self.c1_want:+.2f}, {reason}, " +
-                     f"stop decel {stop_decel:.2f}")
+                     f"stop decel {stop_decel:.2f}, onset {onset_decel:.2f}")
     if brake_test or not CC.longActive:
       self.c1_ob_active = False
 

@@ -448,6 +448,13 @@ class CarControllerParams:
   # (82 at 153, 0.94 m/s^2 average) ~3 m short, 1.4 reaches the line. Once started, the floor and the caps above apply.
   # stopDecel alone opens it: the controller's wound-up accel no longer does (routes 88-8c, handoff 0.28).
   C1_OP_STOP_ONSET_DECEL = 1.3  # m/s^2 of hudControl.stopDecel (v^2 / 2 (horizon - 6 m - v * 1 s))
+  # ... with the stop C1_OP_STOP_ONSET_EXTRA_M nearer for the onset only (a 9 m margin instead of 6): ch3's horizon ends ~10 m
+  # past where the car stops at the onset point (routes 8e-90), so at ~30 km/h stopDecel never reached 1.3 before the driver
+  # did (8e at 126.9 s: a stop sign, 1.20 at most; with 9 m it starts at 128.8 s, 36 m out, 2.9 s before the driver). Once
+  # braking, stopDecel keeps its 6 m: OP's full stops already end short of the line (8f 124.6, 8e 544 qcamera). 12 m would
+  # bring back the night's 77-79 m onsets (88 at 323 s, 8c at 43 s; handoff 0.31 B3).
+  C1_OP_STOP_ONSET_EXTRA_M = 3.
+  C1_OP_STOP_MIN_DISTANCE = 5.  # m, volvo_stop_braking.MIN_STOP_DISTANCE_M
   # A stop on its own that OP already brakes for, below C1_OP_STOP_LATCH_SPEED, carries on when its signal drops out
   # (hudControl.stopBraking False): route 83 at 515.3 s the model's horizon jumped 54 -> 73-85 m at 30 km/h, StarPilot's
   # light detector let go, Enhanced Stop's model stop cleared (light_cleared, 0.5 s) and CEM fell to cem_hold, at 21.4 km/h

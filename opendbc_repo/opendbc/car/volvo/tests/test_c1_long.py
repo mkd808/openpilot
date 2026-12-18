@@ -889,8 +889,9 @@ def test_stop_braking_needs_its_own_toggle(op_flag):
 
 
 # route 82 at 153/213 s (and 7c 392, 7f 283): OP braked from the first stop signal, 75-82 m out at 37-39 km/h with
-# stopDecel 0.89-0.95; the brake module's own build stopped the car in 45-57 m, 20-37 m short of the line
-@pytest.mark.parametrize("stop_decel, accel", [(0.9, -0.5), (0.95, -0.7), (1.25, -0.6)])
+# stopDecel 0.89-0.95; the brake module's own build stopped the car in 45-57 m, 20-37 m short of the line. (1.20: the
+# gentlest that still waits at 37 km/h with the onset's 9 m margin, 1.29 there)
+@pytest.mark.parametrize("stop_decel, accel", [(0.9, -0.5), (0.95, -0.7), (1.20, -0.6)])
 def test_stop_onset_waits_for_the_required_decel(stop_flag, stop_decel, accel):
   drive = Drive(param=50)
   out = stop_brake(drive, 300, accel=accel, v_ego=37 / 3.6, stop_decel=stop_decel)
@@ -943,6 +944,63 @@ def test_stop_onset_does_not_end_a_started_stop(stop_flag):
   assert drive.cc.c1_ob_active and braking(out)
 
 
+# route 8e at 126.9-131.7 s (a stop sign at 30 km/h): ch3's horizon ends ~10 m past where the car stops, so stopDecel (6 m
+# margin) reached 1.20 at most and the driver braked at 131.7 s. The onset counts the stop C1_OP_STOP_ONSET_EXTRA_M nearer
+# (a 9 m margin): 1.20 at 30 km/h is ~1.34 there, so it starts (128.8 s, 36 m out)
+def test_stop_onset_uses_the_9m_margin(stop_flag):
+  drive = Drive(param=50)
+  out = stop_brake(drive, 30, accel=-0.4, v_ego=30. / 3.6, stop_decel=1.20)
+  assert drive.cc.c1_ob_active and braking(out)
+
+
+@pytest.mark.parametrize("v_kph, stop_decel", [
+  (42.1, 1.08),  # 8c at 41.4 s (night red light, 95 m): 1.13 with 9 m
+  (32.5, 0.95),  # 88 at 327.0 s: 1.02
+  (29.0, 0.53),  # 89 at 132.1 s: 0.56
+  (37.0, 1.20),  # the gentlest that still waits at 37 km/h (1.29)
+])
+def test_stop_onset_9m_margin_still_waits_far_out(stop_flag, v_kph, stop_decel):
+  drive = Drive(param=50)
+  out = stop_brake(drive, 300, accel=-1.31, plan_accel=-1.05, v_ego=v_kph / 3.6, stop_decel=stop_decel)
+  assert not drive.cc.c1_ob_active and not braking(out) and not flags(out)
+
+
+def test_stop_onset_margin_is_the_onset_only(stop_flag):
+  # once braking the stop's own stopDecel (6 m) sets the decel, not the onset's 9 m one: OP's full stops already end short
+  def request(onset_decel, decel):
+    drive = Drive(param=50)
+    stop_onset(drive, v_ego=30. / 3.6, accel=-0.4, stop_decel=onset_decel)
+    out = stop_brake(drive, 300, accel=-0.4, v_ego=30. / 3.6, stop_decel=decel)
+    assert drive.cc.c1_ob_active
+    return (out[FSM2][7] & 0x7F) - 64
+  # opened by the 9 m margin at 1.20 = opened at 1.31 then braking at 1.20; not braking at the onset's 1.34
+  assert request(1.20, 1.20) == request(CarControllerParams.C1_OP_STOP_ONSET_DECEL + 0.01, 1.20) != request(1.34, 1.34)
+
+
+def test_stop_onset_decel_is_the_9m_horizon_formula():
+  # volvo_stop_braking.stop_decel's v^2 / 2 max(horizon - margin - v, 5) with 9 m instead of 6
+  from opendbc.car.volvo.carcontroller import CarController
+  for v in (15 / 3.6, 30 / 3.6, 42 / 3.6):
+    for horizon in (25., 40., 60., 90.):
+      six = v ** 2 / (2. * max(horizon - 6. - v, 5.))
+      nine = v ** 2 / (2. * max(horizon - 9. - v, 5.))
+      assert CarController._c1_onset_decel(six, v) == pytest.approx(nine, rel=1e-6)
+  assert CarController._c1_onset_decel(0., 8.) == 0. and CarController._c1_onset_decel(1.3, 0.) == 0.
+
+
+# route 8e at 324.20 s: at the frame CEM left cem_stop the planner reported lead0 for 0.11 s with no lead (leadVisible 0, no
+# radar track); taken as lead braking it skipped the stop's onset gate and started a "lead" onset at stopDecel 0.40 (and a
+# takeover). Lead braking needs a lead that is there
+@pytest.mark.parametrize("all_flags", [False, True])
+def test_no_onset_from_a_lead_source_with_no_lead(stop_flag, all_flags, monkeypatch):
+  if all_flags:
+    import opendbc.car.volvo.carcontroller as carcontroller
+    monkeypatch.setattr(carcontroller.os.path, "exists", lambda path: True)
+  drive = Drive(param=50)
+  out = stop_brake(drive, 20, accel=-1.13, v_ego=23.3 / 3.6, stop_decel=0.40, lead=False, lead_braking=True)
+  assert not drive.cc.c1_ob_active and not braking(out)
+
+
 def route_83_s3(drive, v_drop=21.4):
   # route 83 at 511-515.5 s: the stop starts at 39.9 km/h (stopDecel 1.54), brakes down through 30 km/h, then at 515.3 s
   # Enhanced Stop's model stop clears (light_cleared) and CEM falls to cem_hold: stopBraking goes, stopDecel 0
@@ -961,6 +1019,19 @@ def test_stop_latches_through_a_mid_stop_dropout(stop_flag, accel):
   assert (out[FSM2][7] & 0x7F) - 64 <= -10  # at least the stop's floor (-0.8), not a ramp out
   out = stop_brake(drive, 100, accel=accel, v_ego=10 / 3.6, stop_braking=False)  # down through the full stop's speeds
   assert drive.cc.c1_ob_active and braking(out)
+
+
+# route 8e at 212.39 s: cem_stop -> cem_hold at 25.6 km/h and, the same frame, the planner's lead0 for 0.2 s with no lead
+# (leadVisible 0): the latch took it for a lead taking over and ended, and the car drove on. A lead that is there still does
+@pytest.mark.parametrize("lead, latched", [(False, True), (True, False)])
+def test_stop_latch_ignores_a_lead_source_with_no_lead(stop_flag, lead, latched):
+  drive = Drive(param=50)
+  route_83_s3(drive, v_drop=25.6)
+  stop_brake(drive, 20, accel=-1.7, v_ego=25.6 / 3.6, stop_braking=False, lead=lead, lead_braking=True)
+  out = stop_brake(drive, 50, accel=-0.7, v_ego=24. / 3.6, stop_braking=False)
+  assert (drive.cc.c1_ob_latch_frame is not None) == latched
+  if latched:
+    assert drive.cc.c1_ob_active and drive.cc.c1_ob_stop and braking(out)
 
 
 @pytest.mark.parametrize("kwargs", [dict(brake=True), dict(gas=True), dict(long_active=False)])  # driver brake, gas, Cancel
