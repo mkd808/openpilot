@@ -426,6 +426,7 @@ class CarControllerParams:
   # 0.89-0.95) stopped 20-37 m short of the line (routes 7c 392, 7f 283, 82 at 153/213: the horizon was right, the brake
   # module's own build set the distance, 37-57 m from 33-39 km/h). Replayed on those four: 1.3 leaves the gentlest build
   # (82 at 153, 0.94 m/s^2 average) ~3 m short, 1.4 reaches the line. Once started, the floor and the caps above apply.
+  # stopDecel alone opens it: the controller's wound-up accel no longer does (routes 88-8c, handoff 0.28).
   C1_OP_STOP_ONSET_DECEL = 1.3  # m/s^2 of hudControl.stopDecel (v^2 / 2 (horizon - 6 m - v * 1 s))
   # A stop on its own that OP already brakes for, below C1_OP_STOP_LATCH_SPEED, carries on when its signal drops out
   # (hudControl.stopBraking False): route 83 at 515.3 s the model's horizon jumped 54 -> 73-85 m at 30 km/h, StarPilot's

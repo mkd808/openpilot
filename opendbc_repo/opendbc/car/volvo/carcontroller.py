@@ -1023,9 +1023,12 @@ class CarController(CarControllerBase):
     stopped_lead = op_brake_ok and not self.c1_ob_stop and lead_decel > 0. and self.c1_want < CCP.C1_STOPPED_LEAD_PLAN
     if stopped_lead:
       op_want = min(op_want, -lead_decel)
-    # a stop on its own starts late enough to reach the line (C1_OP_STOP_ONSET_DECEL); lead braking or a firm planner at once
+    # a stop on its own starts late enough to reach the line: once stopDecel reaches C1_OP_STOP_ONSET_DECEL; lead braking or
+    # a commanded stop at once. Never on c1_want: while the stop waits OP doesn't brake, so the long controller winds
+    # actuators.accel up against the plan and opened the onset on its own (route 8c at 41.4 s: -1.31 at stopDecel 1.08, 95 m
+    # from the line at 42 km/h; 88 at 327 s and 89 at 132 s too, stopDecel 0.95 / 0.53)
     stop_only = self.c1_ob_stop and not self.c1_cmd_stop and not CC.hudControl.leadBraking
-    onset_ok = not stop_only or max(stop_decel, -self.c1_want) >= CCP.C1_OP_STOP_ONSET_DECEL
+    onset_ok = not stop_only or stop_decel >= CCP.C1_OP_STOP_ONSET_DECEL
     want_start = op_brake_ok and op_want < CCP.C1_OP_BRAKE_ENTER and not self.c1_ob_active
     if want_start and not onset_ok and not self.c1_ob_onset_wait:
       carlog.warning(f"volvo_c1_op_brake stop onset waits at {CS.out.vEgo * 3.6:.1f} km/h, stop decel {stop_decel:.2f}")

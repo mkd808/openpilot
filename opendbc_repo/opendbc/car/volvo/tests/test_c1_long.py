@@ -846,9 +846,11 @@ def stop_flag(monkeypatch):
 
 
 def stop_brake(drive, frames, accel=-1.5, **kwargs):
+  # a stop OP brakes for has a stopDecel: only it opens a stop on its own (+ 0.01 for float32), never the planner's accel
   out = None
   for _ in range(frames):
-    out = drive.step(accel, **{"v_ego": 10., "lead": False, "stop_braking": True, **kwargs})
+    out = drive.step(accel, **{"v_ego": 10., "lead": False, "stop_braking": True,
+                               "stop_decel": CarControllerParams.C1_OP_STOP_ONSET_DECEL + 0.01, **kwargs})
   return out
 
 
@@ -858,9 +860,9 @@ def stop_onset(drive, frames=30, **kwargs):
 
 
 def test_stop_braking_without_a_lead(stop_flag):
-  # a stop sign ahead, no lead: OP brakes like for a lead, to the same -1.5 cap
+  # a stop sign ahead, no lead: OP brakes like for a lead, to the same -1.5 cap (stopDecel opens a stop on its own)
   drive = Drive(param=50)
-  out = stop_brake(drive, 300, accel=-1.9)
+  out = stop_brake(drive, 300, accel=-1.9, stop_decel=CarControllerParams.C1_OP_STOP_ONSET_DECEL + 0.01)
   assert drive.cc.c1_ob_active and braking(out) and (out[FSM2][7] & 0x7F) - 64 == -22
 
 
@@ -906,14 +908,26 @@ def test_stop_onset_route_82_moves_later():
 
 
 @pytest.mark.parametrize("kwargs", [
-  dict(accel=-1.5),  # the planner itself wants a firm stop: at once
   dict(accel=-0.7, lead=True),  # lead braking: the planner's lead, at once
 ])
-def test_stop_onset_at_once_when_the_planner_or_a_lead_brakes(stop_flag, op_flag, kwargs, monkeypatch):
+def test_stop_onset_at_once_when_a_lead_brakes(stop_flag, op_flag, kwargs, monkeypatch):
   import opendbc.car.volvo.carcontroller as carcontroller
   monkeypatch.setattr(carcontroller.os.path, "exists", lambda path: True)
   drive = Drive(param=50)
   out = stop_brake(drive, 100, **{"v_ego": 37 / 3.6, "stop_decel": 0.9, **kwargs})
+  assert drive.cc.c1_ob_active and braking(out)
+
+
+# route 8c at 41.4 s (night, a red light 95 m ahead at 42 km/h): while the stop waited for its onset OP didn't brake, so the
+# long controller wound actuators.accel up to -1.31 against a plan of -1.05 and that opened the onset at stopDecel 1.08
+# (also 88 at 327 s, 89 at 132 s, 86 at 476 s). Only stopDecel opens it now.
+@pytest.mark.parametrize("accel, plan_accel", [(-1.31, -1.05), (-1.5, -1.5), (-2.0, None)])
+def test_stop_onset_ignores_controller_windup(stop_flag, accel, plan_accel):
+  drive = Drive(param=50)
+  out = stop_brake(drive, 300, accel=accel, plan_accel=plan_accel, v_ego=42.1 / 3.6, stop_decel=1.08)
+  assert not drive.cc.c1_ob_active and not braking(out) and not flags(out)
+  out = stop_brake(drive, 30, accel=accel, plan_accel=plan_accel, v_ego=42.1 / 3.6,
+                   stop_decel=CarControllerParams.C1_OP_STOP_ONSET_DECEL + 0.01)
   assert drive.cc.c1_ob_active and braking(out)
 
 
@@ -1080,7 +1094,7 @@ def test_stop_braking_carries_on_below_15(stop_flag):
 @pytest.mark.parametrize("accel, stop_decel, counts", [
   (-2.6, 0., -27),  # the planner wants more than -2.0 (route 00000030 at 378 s): to -2.0 (-2.2 request)
   (-1.0, 1.8, -25),  # a stop needing -1.8 (route 00000030 at 283 s): -1.8 (-2.02 request)
-  (-1.8, 1.2, -22),  # otherwise still the -1.5 cap
+  (-1.8, 1.31, -22),  # otherwise still the -1.5 cap (stopDecel above the onset, below C1_OP_STOP_DEEP_FROM)
 ])
 def test_deeper_braking_when_needed(op_flag, stop_flag, monkeypatch, accel, stop_decel, counts):
   import opendbc.car.volvo.carcontroller as carcontroller
@@ -1253,11 +1267,11 @@ def test_red_light_brakes_like_a_stop_sign_despite_controller_windup(stop_flag):
   # the red light's stop braking then started at the -2.0 cap. It follows the steady stop decel instead, like route
   # 00000031's stop sign: the wound-up accel counts only to 0.3 below the plan's own target
   drive = Drive(param=50)
-  out = stop_brake(drive, 300, accel=-2.8, plan_accel=-1.2, v_ego=50 / 3.6, stop_decel=1.3)
+  out = stop_brake(drive, 300, accel=-2.8, plan_accel=-1.2, v_ego=50 / 3.6, stop_decel=1.31)
   assert not drive.cc.c1_ob_deep
   assert (out[FSM2][7] & 0x7F) - 64 == -22  # -1.5 (the plan's -1.2 less 0.3) at the -1.5 cap, not -2.0 deep
   drive = Drive(param=50)
-  out = stop_brake(drive, 300, accel=-2.8, plan_accel=-2.8, v_ego=50 / 3.6, stop_decel=1.3)
+  out = stop_brake(drive, 300, accel=-2.8, plan_accel=-2.8, v_ego=50 / 3.6, stop_decel=1.31)
   assert drive.cc.c1_ob_deep  # a plan that really wants -2.8 still goes deeper
 
 
@@ -1558,6 +1572,7 @@ def test_full_stop_request_capped_for_the_stop_itself(fullstop_flags):
                                     dict(accel=-0.6, stop_decel=1.8)])  # a deep stop (stopDecel > 1.5)
 def test_full_stop_request_cap_lets_real_need_through(fullstop_flags, kwargs):
   drive = Drive(param=50)
+  stop_onset(drive, v_ego=10.)  # the stop starts on its stopDecel, then the planner or the stop asks for more
   out = stop_brake(drive, 300, v_ego=10., **kwargs)
   assert drive.cc.c1_fs_stage == 1 and braking(out)
   assert fs_bits(out)[3] < round(CarControllerParams.C1_FULLSTOP_REQUEST_MIN / 0.08)
