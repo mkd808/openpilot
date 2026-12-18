@@ -21,7 +21,7 @@
 #define VOLVO_C1_FSM_5 0x355U  // camera FSM5: byte 0 bit 2 = ACC on but not engaged (see volvo_c1_fsm5_mask_on)
 #define VOLVO_C1_PARAM_LONG 16U  // experimental OP longitudinal, drive and coast only
 #define VOLVO_C1_PARAM_BRAKE_TEST 32U  // test branch only, with LONG: OP's own light braking for the button-triggered brake test
-#define VOLVO_C1_PARAM_TAKEOVER 64U  // PoC, with BRAKE_TEST: the camera held in standby the whole drive (AEB OFF), OP owns ACC
+#define VOLVO_C1_PARAM_TAKEOVER 64U  // c1v40noaeb, with BRAKE_TEST: the camera (FSM AEB) in standby for OP's low-speed stop and launch
 #define VOLVO_C1_PARAM_PULLAWAY 128U  // test, with BRAKE_TEST and not TAKEOVER: OP's drive-off from a camera-led no-lead hold
 #define VOLVO_C1_BRAKE_LIGHT 0xF5U  // wheelspeed0: byte 3 bit 7 = BrakeLight, bit 6 its inverse
 #define VOLVO_C1_ECM4 0x28CU  // ECM4: byte 1 bit 6 = the ECM's driver override (pedal demand above ACC's, routes 77/78)
@@ -83,14 +83,19 @@ static bool volvo_c1_c2_stopped = false;  // the car has been at a standstill in
 static bool volvo_c1_acc_braked = false;
 static uint32_t volvo_c1_acc_brake_ts = 0U;
 
+static bool volvo_c1_tko_active = false;  // see VOLVO_C1_PARAM_TAKEOVER
+
 static void volvo_c1_update_brake_pressed(void) {
+  // the takeover's own stop and hold too: OP owns ACC there with the camera in standby (c1v40noaeb: without it the BCM's
+  // hold read as the driver's pedal and ended the takeover at the latch)
   const bool acc_owns_brake = (volvo_c1_brake_status == 5U) ||
-                              ((volvo_c1_acc_active || volvo_c1_c2_hold) && ((volvo_c1_brake_status == 1U) || volvo_c1_brake_hold));
+                              ((volvo_c1_acc_active || volvo_c1_c2_hold || volvo_c1_tko_active) &&
+                               ((volvo_c1_brake_status == 1U) || volvo_c1_brake_hold));
   if (acc_owns_brake) {
     volvo_c1_acc_braked = true;
     volvo_c1_acc_brake_ts = microsecond_timer_get();
   }
-  const bool grace = volvo_c1_acc_active && volvo_c1_acc_braked &&
+  const bool grace = (volvo_c1_acc_active || volvo_c1_tko_active) && volvo_c1_acc_braked &&
                      (safety_get_ts_elapsed(microsecond_timer_get(), volvo_c1_acc_brake_ts) <= VOLVO_C1_ACC_BRAKE_GRACE_US);
   brake_pressed = volvo_c1_pressure_bits && !acc_owns_brake && !grace;
 }
@@ -135,16 +140,20 @@ static uint8_t volvo_c1_pa_state = VOLVO_C1_PA_IDLE;
 static uint32_t volvo_c1_pa_ts = 0U;  // the current phase's start
 
 static void volvo_c1_resume_rearm(void) {
-  if (!volvo_c1_brake_hold || !volvo_c1_acc_active || vehicle_moving) {
+  if (!volvo_c1_brake_hold || !(volvo_c1_acc_active || volvo_c1_tko_active) || vehicle_moving) {
     volvo_c1_resume_budget = VOLVO_C1_RESUME_MAX_FRAMES;
   }
 }
+
+static bool volvo_c1_tko_resume_ok(void);
 
 static bool volvo_c1_resume_allowed(void) {
   // in the pull-away's PREP only after the camera's stopping bit has been off the car for a while
   const bool pa_ok = (volvo_c1_pa_state != VOLVO_C1_PA_PREP) ||
                      (safety_get_ts_elapsed(microsecond_timer_get(), volvo_c1_pa_ts) >= VOLVO_C1_PA_PREP_RESUME_US);
-  const bool ok = controls_allowed && volvo_c1_acc_active && volvo_c1_brake_hold && !vehicle_moving &&
+  // a stock hold (the camera active) or the takeover's own hold (volvo_c1_tko_resume_ok: the ECM engaged and holding)
+  const bool owner_ok = volvo_c1_acc_active || volvo_c1_tko_resume_ok();
+  const bool ok = controls_allowed && owner_ok && volvo_c1_brake_hold && !vehicle_moving &&
                   !gas_pressed && !brake_pressed && !volvo_c1_brake_light_recent() && pa_ok && (volvo_c1_resume_budget > 0U);
   if (ok) {
     volvo_c1_resume_budget--;
@@ -243,11 +252,27 @@ static bool volvo_c1_brake_test = false;
 // generates the 0x160/0x280 commands, validated by numeric limits (no live active template, the camera being standby).
 // Controls are held by volvo_c1_tko_active (not the camera's ACC status) and drop on the pedals, the camera waking, the
 // collision warning, OP's frames stopping, or VOLVO_C1_TKO_MAX_US.
+// c1v40noaeb (2026-12-18) scopes it as eucd_p3 does, here in the firmware and not only the car side: the takeover arms only
+// below VOLVO_C1_TKO_ARM_KPH and within VOLVO_C1_TKO_CANCEL_US of OP's camera-only Cancel, so the camera (FSM AEB) is in
+// standby only from OP's own low-speed stop approach, through the hold and the launch, to the camera's Set (resync) above
+// VOLVO_C1_RESYNC_KPH. CVM City Safety (0x260) is another module on bus 0 and nothing here touches it.
+// While it lasts OP's 0x160/0x280 must be the camera's captured clean ACTIVE frames (volvo_c1_tko_tpl_*) with only the
+// request, flags, stopping bit, mode and traction OP's: routes 45-47 crept with frames built from the standby frame.
+// The 200 s template ceiling: OP's 0x30 replay (volvo_c1_fsm0_hold_ok), its 0x355 replay and these templates are refused
+// VOLVO_C1_C2_MAX_US after the camera's last clean active frame. The takeover ends itself VOLVO_C1_TKO_MAX_US after that
+// frame, 10 s earlier, and opens the ECM-led exit so the ECM drops ACC before it could see the camera's standby (route 60).
+// Every resync (the camera active again) captures fresh templates, so the ceiling is per stop, never per drive; and per
+// stop it sits inside the V40's 240 s factory service-brake hold anyway.
 static bool volvo_c1_takeover = false;
-static bool volvo_c1_tko_active = false;
 static uint32_t volvo_c1_tko_ts = 0U;
-#define VOLVO_C1_TKO_MAX_US 1800000000U  // 30 min cap
+#define VOLVO_C1_TKO_MAX_US 190000000U  // from the camera's last clean active 0x30: 10 s inside VOLVO_C1_C2_MAX_US
+#define VOLVO_C1_TKO_ARM_KPH 27.0f  // the car side arms at 25 km/h (C1_SCOPED_ENTER_SPEED)
+#define VOLVO_C1_TKO_CANCEL_US 1500000U  // the camera's drop to standby within this of OP's camera-only Cancel
+#define VOLVO_C1_TKO_MAX_KPH 45.0f  // no resync by here: the takeover ends (car side gives up at C1_TKO_MAX_SPEED)
 #define VOLVO_C1_RESYNC_KPH 29.0f   // eucd_p3: a Set to the camera re-engages its ACC only above this (it needs ~30 km/h)
+static bool volvo_c1_tko_cancel_sent = false;  // OP's camera-only Cancel under the takeover
+static uint32_t volvo_c1_tko_cancel_ts = 0U;
+static bool volvo_c1_ecm_exit_fast = false;  // the ECM-led exit opened by the takeover's end: up to VOLVO_C1_TKO_MAX_KPH
 // Brake test: the stock ACC camera faults ~1.5 s after OP's own braking starts (routes 00000013/18/19), most likely on
 // the brake status it gets from the car (0x1B0 BrakeStatus 5, ACC braking) while it isn't braking itself. While OP
 // brakes, OP may relay 0x1B0 to the camera (bus 2) with the status and both pressures zeroed, as the V60 does with its
@@ -374,6 +399,58 @@ static bool volvo_c1_long_allowed(void) {
   return volvo_c1_long && controls_allowed && !gas_pressed_prev;
 }
 
+// The takeover's templates: the camera's clean ACTIVE 0x160 (each type: byte 0 bit 7 set, and the masked copy every 5th
+// frame) and 0x280, captured while it reports ACC active with no cancel reason, no hydraulic flags and no standby markers.
+// OP's frames in the takeover must be one of these (volvo_c1_tko_request_ok / volvo_c1_tko_mode_ok), never older than
+// VOLVO_C1_C2_MAX_US. Several of each, so the car side's copy from the frame boundary at the camera's drop still matches.
+static VolvoC1CamFrames volvo_c1_tko_tpl_req;  // type 1 (byte 0 bit 7)
+static VolvoC1CamFrames volvo_c1_tko_tpl_req_masked;  // type 0, the masked copy
+static VolvoC1CamFrames volvo_c1_tko_tpl_mode;
+
+static bool volvo_c1_tko_tpl_fresh(const VolvoC1CamFrames *frames, uint8_t i) {
+  return frames->valid[i] && (safety_get_ts_elapsed(microsecond_timer_get(), frames->ts[i]) <= VOLVO_C1_C2_MAX_US);
+}
+
+// a 0x160 in the takeover: a fresh template of the same type with only the request (byte 7 bits 6-0), the hydraulic flags
+// (byte 2/5 bit 5) and the stopping bit (byte 0 bit 3, the caller's fullstop rule) OP's; the standby markers (byte 2 bit 1,
+// byte 3 bit 7) stay the template's, which never has them
+static bool volvo_c1_tko_request_ok(const CANPacket_t *msg) {
+  const VolvoC1CamFrames *frames = ((msg->data[0] & 0x80U) != 0U) ? &volvo_c1_tko_tpl_req : &volvo_c1_tko_tpl_req_masked;
+  bool ok = false;
+  for (uint8_t i = 0U; i < VOLVO_C1_CAM_FRAMES; i++) {
+    if (volvo_c1_tko_tpl_fresh(frames, i)) {
+      const uint8_t *tpl = frames->data[i];
+      bool same = (msg->data[7] & 0x80U) == (tpl[7] & 0x80U);
+      for (uint8_t byte = 0U; byte < 7U; byte++) {
+        const uint8_t keep = (byte == 0U) ? 0xF7U : (((byte == 2U) || (byte == 5U)) ? 0xDFU : 0xFFU);
+        same = same && ((msg->data[byte] & keep) == (tpl[byte] & keep));
+      }
+      ok = ok || same;
+    }
+  }
+  return ok;
+}
+
+// a 0x280 in the takeover: a fresh template with only the mode (byte 6 bits 1-0) and traction (byte 7) OP's, and in brake
+// mode the SpeedTarget (byte 5) at most the template's and never below VOLVO_C1_BRAKE_TARGET_MAX_DROP_KPH under the speed
+static bool volvo_c1_tko_mode_ok(const CANPacket_t *msg) {
+  const bool brake_mode = (msg->data[6] & 0x3U) == 0U;
+  const bool floor_ok = (((int)msg->data[5] + VOLVO_C1_BRAKE_TARGET_MAX_DROP_KPH) * 10000) >= (vehicle_speed.max * 36);
+  bool ok = false;
+  for (uint8_t i = 0U; i < VOLVO_C1_CAM_FRAMES; i++) {
+    if (volvo_c1_tko_tpl_fresh(&volvo_c1_tko_tpl_mode, i)) {
+      const uint8_t *tpl = volvo_c1_tko_tpl_mode.data[i];
+      bool same = (msg->data[6] & 0xFCU) == (tpl[6] & 0xFCU);
+      for (uint8_t byte = 0U; byte < 5U; byte++) {
+        same = same && (msg->data[byte] == tpl[byte]);
+      }
+      const bool target_ok = (msg->data[5] == tpl[5]) || (brake_mode && (msg->data[5] <= tpl[5]) && floor_ok);
+      ok = ok || (same && target_ok);
+    }
+  }
+  return ok;
+}
+
 static bool volvo_c1_acc_request_tx_ok(const CANPacket_t *msg) {
   const int request = (int)(msg->data[7] & 0x7FU) - 64;
   const int request_min = volvo_c1_brake_test ? VOLVO_C1_BRAKE_TEST_REQUEST_MIN : VOLVO_C1_LONG_REQUEST_MIN;
@@ -429,7 +506,9 @@ static bool volvo_c1_acc_request_tx_ok(const CANPacket_t *msg) {
     }
   }
   if (volvo_c1_tko_active) {
-    ok = in_limits;  // the camera is standby (no active template): OP's request within limits, flags matched or braking
+    // the camera is standby: OP's request within limits on one of its captured clean ACTIVE frames (never the standby frame,
+    // routes 45-47), the stopping bit only under the full-stop rule
+    ok = in_limits && volvo_c1_tko_request_ok(msg) && (!stopping_bit || fullstop_ok);
   }
   return ok;
 }
@@ -449,7 +528,8 @@ static bool volvo_c1_acc_mode_tx_ok(const CANPacket_t *msg) {
   const bool drive_ok = (mode == 2U) && (traction <= VOLVO_C1_LONG_TRACTION_MAX);
   const bool brake_ok = volvo_c1_brake_test && (mode == 0U) && (traction == 0U);
   if (volvo_c1_tko_active) {
-    return (mode == 0U) ? (traction == 0U) : (mode == 1U) ? (traction >= 0x81U) : (traction <= VOLVO_C1_LONG_TRACTION_MAX);
+    const bool numeric = (mode == 0U) ? (traction == 0U) : (mode == 1U) ? (traction >= 0x81U) : (traction <= VOLVO_C1_LONG_TRACTION_MAX);
+    return numeric && (mode != 3U) && volvo_c1_tko_mode_ok(msg);
   }
   bool ok = false;
   for (uint8_t i = 0U; i < VOLVO_C1_CAM_FRAMES; i++) {
@@ -518,9 +598,12 @@ static bool volvo_c1_ecm_engaged(void) {
 static void volvo_c1_ecm_exit_update(void) {
   if (volvo_c1_ecm_exit) {
     const bool timed_out = safety_get_ts_elapsed(microsecond_timer_get(), volvo_c1_ecm_exit_ts) > VOLVO_C1_ECM_EXIT_US;
-    const bool too_fast = vehicle_speed.max >= (VOLVO_C1_ECM_EXIT_MAX_KPH * VEHICLE_SPEED_FACTOR / 3.6f);
+    // the takeover may end moving (no resync by VOLVO_C1_TKO_MAX_KPH, the gas, the brake): its exit up to 5 km/h above that
+    const float max_kph = volvo_c1_ecm_exit_fast ? (VOLVO_C1_TKO_MAX_KPH + 5.0f) : VOLVO_C1_ECM_EXIT_MAX_KPH;
+    const bool too_fast = vehicle_speed.max >= (max_kph * VEHICLE_SPEED_FACTOR / 3.6f);
     if (!volvo_c1_ecm_engaged() || timed_out || too_fast || volvo_c1_acc_active || volvo_c1_cam_alert_active()) {
       volvo_c1_ecm_exit = false;
+      volvo_c1_ecm_exit_fast = false;
     }
   }
 }
@@ -583,6 +666,13 @@ static bool volvo_c1_kph_at_least(float kph) {
 // the ECM's standstill-hold flag (0x145 byte 0 bit 4: b9/b1 holding, a1/a9 released) in a recent frame
 static bool volvo_c1_ecm_hold(void) {
   return volvo_c1_recent(volvo_c1_ecm_hold_raw, volvo_c1_ecm3_ts, VOLVO_C1_ECM3_MAX_AGE_US);
+}
+
+// OP's Resume in the takeover's own hold: the ECM engaged and in its hold (0x145 byte 0 bit 4, b9/ff, as in the stock hold
+// a Resume releases), the camera in standby; the rest is volvo_c1_resume_allowed's (BCM hold, standstill, pedals, brake
+// light, one burst per hold)
+static bool volvo_c1_tko_resume_ok(void) {
+  return volvo_c1_takeover && volvo_c1_tko_active && !volvo_c1_acc_active && volvo_c1_ecm_engaged() && volvo_c1_ecm_hold();
 }
 
 // the camera reports ACC active with no cancel reason (0x30 byte 3) in a recent frame
@@ -801,16 +891,37 @@ static void volvo_c1_c2_update(void) {
   volvo_c1_ecm_exit_update();
 }
 
-// Takeover PoC: ends the whole-drive standby (and the controls with it) on the pedals, the camera waking, the collision
-// warning, OP's frames stopping, or the time cap
+// The takeover ends on the pedals, the collision warning, OP's frames stopping, VOLVO_C1_TKO_MAX_US after the camera's last
+// clean active 0x30, VOLVO_C1_TKO_MAX_KPH, or the camera's ACC back on. The camera back on and clean (OP's resync Set) is the
+// takeover's normal end and hands ACC back to the camera with the controls kept, as the driver's Set would; every other end
+// drops the controls and, with the ECM still engaged, opens the ECM-led exit so the ECM drops ACC before the camera's standby
+// can reach it (route 60's lockout)
 static void volvo_c1_tko_update(void) {
   if (volvo_c1_tko_active) {
+    const uint32_t now = microsecond_timer_get();
     const bool op_frames = volvo_c1_recent(volvo_c1_op_request_sent, volvo_c1_op_request_ts, VOLVO_C1_OP_FRAME_MAX_GAP_US * 2U);
-    const bool timed_out = safety_get_ts_elapsed(microsecond_timer_get(), volvo_c1_tko_ts) > VOLVO_C1_TKO_MAX_US;
+    uint32_t tpl_age = 0xFFFFFFFFU;  // the camera's newest clean active 0x30 (either byte 4 variant)
+    for (uint8_t i = 0U; i < 2U; i++) {
+      if (volvo_c1_fsm0_active_valid[i]) {
+        tpl_age = SAFETY_MIN(tpl_age, safety_get_ts_elapsed(now, volvo_c1_fsm0_active_ts[i]));
+      }
+    }
+    const bool timed_out = (tpl_age > VOLVO_C1_TKO_MAX_US) || (safety_get_ts_elapsed(now, volvo_c1_tko_ts) > VOLVO_C1_TKO_MAX_US);
+    const bool too_fast = volvo_c1_kph_at_least(VOLVO_C1_TKO_MAX_KPH);
+    const bool resynced = volvo_c1_acc_active && volvo_c1_cam_clean_raw;
+    // the ECM dropping ACC (the driver's brake light, 0.55 s) ends it too: OP never feeds a disengaged ECM active frames
     if (!volvo_c1_takeover || gas_pressed || brake_pressed || volvo_c1_cam_alert_active() || volvo_c1_acc_active ||
-        timed_out || !op_frames) {
+        timed_out || too_fast || !op_frames || !volvo_c1_ecm_engaged()) {
       volvo_c1_tko_active = false;
-      controls_allowed = false;
+      const bool clean_handback = resynced && !gas_pressed && !brake_pressed && !volvo_c1_cam_alert_active();
+      if (!clean_handback) {
+        controls_allowed = false;
+        if (volvo_c1_ecm_engaged() && !volvo_c1_acc_active && !volvo_c1_cam_alert_active()) {
+          volvo_c1_ecm_exit = true;
+          volvo_c1_ecm_exit_fast = true;
+          volvo_c1_ecm_exit_ts = now;
+        }
+      }
     }
   }
 }
@@ -870,8 +981,11 @@ static bool volvo_c1_ecm_exit_mode_ok(const CANPacket_t *msg) {
 }
 
 // C3 inside the stop: while OP stops (VOLVO_C1_FULLSTOP_KPH, its stopping frames) or holds
+// and the whole takeover (c1v40noaeb): the camera, cancelled by OP, must see the ECM's ACC off (and its 0x270 cancel pulse /
+// "ACC on, not engaged" 0x355 must not reach the engaged ECM) from the cancel to the resync, as the V60 port shows its camera
+// ACC standby for as long as OP owns the ECM
 static bool volvo_c1_c3_in_stop(void) {
-  return volvo_c1_brake_test && (volvo_c1_c2_hold || (controls_allowed && volvo_c1_fullstop_recent() &&
+  return volvo_c1_brake_test && (volvo_c1_c2_hold || volvo_c1_tko_active || (controls_allowed && volvo_c1_fullstop_recent() &&
          (vehicle_speed.max < (VOLVO_C1_FULLSTOP_KPH * VEHICLE_SPEED_FACTOR / 3.6f))));
 }
 
@@ -1088,14 +1202,19 @@ static void volvo_c1_rx_hook(const CANPacket_t *msg) {
       volvo_c1_fsm0_active_ts[slot] = microsecond_timer_get();
     }
     const bool slow = vehicle_speed.max < (VOLVO_C1_FULLSTOP_KPH * VEHICLE_SPEED_FACTOR / 3.6f);
-    if (volvo_c1_acc_active && !active && volvo_c1_brake_test && controls_allowed && slow && volvo_c1_fullstop_recent()) {
+    // the takeover first (it owns the stop, the hold and the launch; the C2 hold, which ends on moving, never arms with it):
+    // only the camera's drop right after OP's camera-only Cancel, below VOLVO_C1_TKO_ARM_KPH, with the ECM engaged
+    if (volvo_c1_takeover && controls_allowed && volvo_c1_acc_active && !active && volvo_c1_ecm_engaged() &&
+        !volvo_c1_kph_at_least(VOLVO_C1_TKO_ARM_KPH) &&
+        volvo_c1_recent(volvo_c1_tko_cancel_sent, volvo_c1_tko_cancel_ts, VOLVO_C1_TKO_CANCEL_US)) {
+      volvo_c1_tko_active = true;  // OP owns ACC, controls held by the latch (not the camera)
+      volvo_c1_tko_ts = microsecond_timer_get();
+    }
+    if (volvo_c1_acc_active && !active && volvo_c1_brake_test && controls_allowed && slow && volvo_c1_fullstop_recent() &&
+        !volvo_c1_tko_active) {
       volvo_c1_c2_hold = true;  // the camera in standby right after OP's own stop: OP holds (see VOLVO_C1_C2_MAX_US)
       volvo_c1_c2_ts = microsecond_timer_get();
       volvo_c1_c2_stopped = !vehicle_moving;
-    }
-    if (volvo_c1_takeover && controls_allowed && volvo_c1_acc_active && !active) {
-      volvo_c1_tko_active = true;  // the whole-drive standby: OP owns ACC, controls held by the latch (not the camera)
-      volvo_c1_tko_ts = microsecond_timer_get();
     }
     volvo_c1_acc_active = active;
     volvo_c1_cam_clean_raw = active && (msg->data[3] == 0U);
@@ -1115,11 +1234,22 @@ static void volvo_c1_rx_hook(const CANPacket_t *msg) {
 
 static void volvo_c1_optional_rx(const CANPacket_t *msg) {
   if (volvo_c1_long && (msg->bus == VOLVO_PARTY_BUS) && (GET_LEN(msg) == 8U)) {
+    // the takeover's templates (volvo_c1_tko_tpl_*): the camera active with no cancel reason, never while the takeover runs
+    const bool tpl_capture = volvo_c1_takeover && !volvo_c1_tko_active && volvo_c1_cam_clean();
     if (msg->addr == VOLVO_C1_ACC_REQUEST) {
       volvo_c1_cam_frames_store(&volvo_c1_cam_request, msg);
+      // no hydraulic flags (byte 2/5 bit 5), no standby markers (byte 2 bit 1, byte 3 bit 7), no stopping bit (byte 0 bit 3)
+      const bool clean = ((msg->data[0] & 0x08U) == 0U) && ((msg->data[2] & 0x22U) == 0U) && ((msg->data[3] & 0x80U) == 0U) &&
+                         ((msg->data[5] & 0x20U) == 0U);
+      if (tpl_capture && clean) {
+        volvo_c1_cam_frames_store(((msg->data[0] & 0x80U) != 0U) ? &volvo_c1_tko_tpl_req : &volvo_c1_tko_tpl_req_masked, msg);
+      }
     }
     if (msg->addr == VOLVO_C1_ACC_MODE) {
       volvo_c1_cam_frames_store(&volvo_c1_cam_mode, msg);
+      if (tpl_capture && !volvo_c1_cam_hydraulic() && ((msg->data[6] & 0x3U) != 3U)) {
+        volvo_c1_cam_frames_store(&volvo_c1_tko_tpl_mode, msg);
+      }
     }
     if (volvo_c1_brake_test && (msg->addr == VOLVO_C1_FSM_3)) {
       volvo_c1_cam_frames_store(&volvo_c1_fsm3_frames, msg);
@@ -1290,16 +1420,25 @@ static bool volvo_c1_tx_hook(const CANPacket_t *msg) {
     // the camera's copy of the press the car side just got: the same button, the stock bytes
     const bool relay = (msg->data[7] == volvo_c1_relay_button) && volvo_c1_buttons_match_stock(msg) &&
                        volvo_c1_recent(volvo_c1_resume_sent, volvo_c1_resume_ts, VOLVO_C1_BUTTON_RELAY_WINDOW_US);
-    // C2: a Cancel for the camera only, at OP's own standstill, so it goes to standby instead of faulting
+    // C2: a Cancel for the camera only, at OP's own standstill, so it goes to standby instead of faulting. The takeover's:
+    // only below VOLVO_C1_TKO_ARM_KPH (its scope: the camera's AEB stays on above), or to keep it in standby while it runs
+    const bool tko_cancel = volvo_c1_takeover && volvo_c1_long_allowed() && volvo_c1_ecm_engaged() &&
+                            (volvo_c1_tko_active || (volvo_c1_acc_active && !volvo_c1_kph_at_least(VOLVO_C1_TKO_ARM_KPH)));
     const bool c2_cancel = (msg->data[7] == 0x10U) && volvo_c1_buttons_match_stock(msg) && volvo_c1_brake_test &&
                            controls_allowed && ((volvo_c1_acc_active && !vehicle_moving && volvo_c1_fullstop_recent()) ||
-                                                volvo_c1_takeover);
+                                                tko_cancel);
     // eucd_p3 resync: a Set for the camera only, above ~30 km/h while it is in standby, to re-engage its ACC (a Set only
-    // engages ACC, which hands control back to OP as the driver would)
+    // engages ACC, which hands control back to the camera as the driver's would). Only while OP still owns ACC (the
+    // takeover running, no pedal): never after the driver has taken over
     const bool c2_set = (msg->data[7] == 0x80U) && volvo_c1_buttons_match_stock(msg) && volvo_c1_takeover &&
+                        volvo_c1_tko_active && controls_allowed && !gas_pressed && !brake_pressed &&
                         !volvo_c1_acc_active && vehicle_moving &&
                         (vehicle_speed.min > (VOLVO_C1_RESYNC_KPH * VEHICLE_SPEED_FACTOR / 3.6f));
     tx &= relay || c2_cancel || c2_set;
+    if (tx && c2_cancel && volvo_c1_takeover) {
+      volvo_c1_tko_cancel_sent = true;
+      volvo_c1_tko_cancel_ts = microsecond_timer_get();
+    }
     if (tx && (c2_cancel || c2_set)) {
       volvo_c1_resume_sent = true;  // the car's own button frames stay off the camera meanwhile
       volvo_c1_resume_ts = microsecond_timer_get();
@@ -1346,7 +1485,11 @@ static bool volvo_c1_tx_hook(const CANPacket_t *msg) {
       op_ok = op_ok && ((msg->data[0] & 0x08U) != 0U) && ((msg->data[5] & 0x20U) != 0U) && (((int)(msg->data[7] & 0x7FU) - 64) <= 0);
     }
     // the ECM-led exit (no controls needed), or its first frames while the hold is still on and the ECM engaged
-    const bool exit_ok = (volvo_c1_ecm_exit_on() || (volvo_c1_c2_hold && volvo_c1_ecm_engaged())) && volvo_c1_ecm_exit_request_ok(msg);
+    // (the takeover's too: the car side hands back before VOLVO_C1_TKO_MAX_US, its exit's first frames come while it still runs;
+    // there with both standby markers cleared, so the camera's unchanged standby 0x160, route 60's lockout signal, never passes)
+    const bool markers_clear = ((msg->data[2] & 0x02U) == 0U) && ((msg->data[3] & 0x80U) == 0U);
+    const bool exit_ok = (volvo_c1_ecm_exit_on() || (volvo_c1_c2_hold && volvo_c1_ecm_engaged()) ||
+                          (volvo_c1_tko_active && volvo_c1_ecm_engaged() && markers_clear)) && volvo_c1_ecm_exit_request_ok(msg);
     // the pull-away: while its window is open only its frames, the first of them opens it
     const bool pa_open = volvo_c1_pa_open();
     const bool pa_ok = (pa_open || volvo_c1_pa_can_arm()) && volvo_c1_pa_request_ok(msg);
@@ -1379,7 +1522,8 @@ static bool volvo_c1_tx_hook(const CANPacket_t *msg) {
     // not just the ~0.3 s brake-relay window, so the camera never sees the brake module's hold (byte 2 bit 6) and faults
     // and in the C3 tail without controls (the camera keeps a consistent view while the ECM's hold flag clears)
     const bool relay_stop = volvo_c1_long_allowed() &&
-                            (volvo_c1_recent(volvo_c1_op_braked, volvo_c1_op_brake_ts, VOLVO_C1_BRAKE_RELAY_WINDOW_US) || volvo_c1_c2_hold);
+                            (volvo_c1_recent(volvo_c1_op_braked, volvo_c1_op_brake_ts, VOLVO_C1_BRAKE_RELAY_WINDOW_US) ||
+                             volvo_c1_c2_hold || volvo_c1_tko_active);
     tx &= volvo_c1_brake_test && (relay_stop || volvo_c1_c3_tail()) && volvo_c1_brake_relay_ok(msg);
     if (tx) {
       volvo_c1_relayed = true;
@@ -1395,7 +1539,8 @@ static bool volvo_c1_tx_hook(const CANPacket_t *msg) {
     const bool c2_status = (volvo_c1_c2_hold || volvo_c1_tko_active || fs_standstill_hold) && volvo_c1_long_allowed() && volvo_c1_fsm0_hold_ok(msg);
     // the ECM-led exit: the same active replay after the hold, without controls, until the ECM drops ACC
     const bool exit_status = volvo_c1_ecm_exit_on() && volvo_c1_fsm0_hold_ok(msg);
-    tx &= c2_status || exit_status || (volvo_c1_brake_test && volvo_c1_long_allowed() && !volvo_c1_c2_hold &&
+    // never the braking relay in the takeover: its copy of the camera's live (standby) 0x30 is the lockout signal (route 60)
+    tx &= c2_status || exit_status || (volvo_c1_brake_test && volvo_c1_long_allowed() && !volvo_c1_c2_hold && !volvo_c1_tko_active &&
           volvo_c1_recent(volvo_c1_op_braked, volvo_c1_op_brake_ts, VOLVO_C1_BRAKE_RELAY_WINDOW_US) && volvo_c1_fsm0_relay_ok(msg));
     if (tx) {
       volvo_c1_fsm0_relayed = true;
@@ -1434,7 +1579,7 @@ static bool volvo_c1_tx_hook(const CANPacket_t *msg) {
   if (msg->addr == VOLVO_C1_ACC_MODE) {
     const bool op_ok = volvo_c1_long_allowed() && volvo_c1_acc_mode_tx_ok(msg) &&
                        (volvo_c1_tko_active || !volvo_c1_c2_hold || (((unsigned int)msg->data[6] & 0x3U) == 0U));  // brake mode only in the c2 hold
-    const bool exit_ok = volvo_c1_ecm_exit_on() && volvo_c1_ecm_exit_mode_ok(msg);
+    const bool exit_ok = (volvo_c1_ecm_exit_on() || (volvo_c1_tko_active && volvo_c1_ecm_engaged())) && volvo_c1_ecm_exit_mode_ok(msg);
     tx &= volvo_c1_pa_open() ? (volvo_c1_long_allowed() && volvo_c1_pa_mode_ok(msg)) : (op_ok || exit_ok);
     if (tx) {
       volvo_c1_op_mode_sent = true;
@@ -1523,6 +1668,11 @@ static safety_config volvo_c1_init(uint16_t param) {
   volvo_c1_c2_hold = false;
   volvo_c1_c2_stopped = false;
   volvo_c1_tko_active = false;
+  volvo_c1_tko_cancel_sent = false;
+  volvo_c1_ecm_exit_fast = false;
+  volvo_c1_cam_frames_clear(&volvo_c1_tko_tpl_req);
+  volvo_c1_cam_frames_clear(&volvo_c1_tko_tpl_req_masked);
+  volvo_c1_cam_frames_clear(&volvo_c1_tko_tpl_mode);
   volvo_c1_c3_sent = false;
   volvo_c1_c3_live = false;
   volvo_c1_ecm_engaged_raw = false;

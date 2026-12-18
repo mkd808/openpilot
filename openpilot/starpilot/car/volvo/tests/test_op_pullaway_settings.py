@@ -83,5 +83,5 @@ def test_the_stage_is_fixed_and_the_old_files_retired():
   CCP = CarControllerParams
   assert CCP.C1_PA_STAGE == 15
   assert {CCP.C1_OP_PULLAWAY_STAGE_FLAG, CCP.C1_OP_PULLAWAY_P2_FLAG, CCP.C1_OP_PULLAWAY_P3_FLAG,
-          CCP.C1_OP_TAKEOVER_FLAG, CCP.C1_OP_CMD_STOP_FLAG} == set(CCP.C1_RETIRED_FLAGS)
-  assert pa.FLAG not in CCP.C1_RETIRED_FLAGS
+          CCP.C1_OP_CMD_STOP_FLAG} == set(CCP.C1_RETIRED_FLAGS)
+  assert pa.FLAG not in CCP.C1_RETIRED_FLAGS and CCP.C1_OP_TAKEOVER_FLAG not in CCP.C1_RETIRED_FLAGS  # c1v40noaeb: 114 is back

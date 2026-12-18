@@ -11,6 +11,7 @@ from openpilot.starpilot.car.volvo import (
   op_stops_settings,
   resume_assist_settings,
   stop_sign_2s_settings,
+  takeover_settings,
 )
 
 # Display order on the vehicle page: stop and go first (a car ahead, then none), then braking and stops
@@ -19,6 +20,7 @@ MODULES = (
   op_pullaway_settings,
   stop_sign_2s_settings,
   green_resume_settings,
+  takeover_settings,
   op_braking_settings,
   op_stop_braking_settings,
   op_stops_settings,
@@ -58,6 +60,11 @@ QUESTIONS = {
     "brake harder than stock ACC. Always be ready to brake.",
     "Turn off 'OP stops and holds'? Stops are handed back to you at walking pace again, and stock ACC's braking goes " +
     "through unchanged."),
+  takeover_settings.KEY: (
+    "Turn on Volvo V40 hands-off stop and go? At stops with no car ahead OP stops and holds the car and drives off itself. " +
+    "Approaching OP's stop below 25 km/h the camera's automatic emergency braking is OFF until ACC re-engages above about " +
+    "33 km/h (City Safety stays on). Takes effect next drive. Always be ready to brake.",
+    "Turn off hands-off stop and go? OP's stops hand back to you again and the camera's AEB stays on. Takes effect next drive."),
   nvme_storage_settings.KEY: (
     "Record drives to the NVMe drive after the next reboot? If openpilot then reports loggerd not running " +
     "or won't engage right after going onroad, turn this off again.",

@@ -1,5 +1,6 @@
 """The Volvo V40 parked preferences through StarPilot 7.1.0's vehicle page: rows from vehicle_feature_rows, the confirmation
 from vehicle_bool and the apply dispatch in FeatureSettingsOwner, all via the vehicle_settings registry."""
+import os
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -8,7 +9,7 @@ import pytest
 from opendbc.car.volvo.interface import CarInterface
 from opendbc.car.volvo.values import CAR
 from openpilot.starpilot.car.volvo import (green_resume_settings, nvme_storage_settings, op_pullaway_settings, stop_sign_2s_settings,
-                                           vehicle_settings)
+                                           takeover_settings, vehicle_settings)
 from openpilot.starpilot.ui.vehicle_bool import VEHICLE_BOOL_KEYS, confirmation_question
 
 try:  # libparams_c is built for the device; on a dev machine without it only the registry test runs
@@ -40,6 +41,8 @@ def flags(monkeypatch, tmp_path):
     monkeypatch.setattr(module.apply, '__defaults__', (path,))
     if hasattr(module, 'read_selection'):
       monkeypatch.setattr(module, 'read_selection', lambda params: SimpleNamespace(readable=True, valid=True, raw=b'v40'))
+  from opendbc.car.volvo.values import CarControllerParams
+  monkeypatch.setattr(CarControllerParams, 'C1_OP_TAKEOVER_FLAG', paths[takeover_settings.KEY])  # the pull-away's exclusion check
   return paths
 
 
@@ -58,7 +61,7 @@ def vehicle_rows(owner, current):
 def test_registry_keys_and_questions():
   assert vehicle_settings.KEYS == {
     'VolvoC1ResumeAssist', 'VolvoC1PullAway', 'VolvoC1StopSign2sShadow', 'VolvoC1GreenResume', 'VolvoC1OpBraking', 'VolvoC1OpStopBraking',
-    'VolvoC1OpStops', 'VolvoNvmeStorage'}
+    'VolvoC1OpStops', 'VolvoNvmeStorage', 'VolvoC1Takeover'}
   assert vehicle_settings.KEYS <= VEHICLE_BOOL_KEYS
   for key in vehicle_settings.KEYS:
     on = confirmation_question(SimpleNamespace(key=key, value='On'))
@@ -74,6 +77,8 @@ def test_every_flag_toggle_round_trips_through_the_vehicle_page(flags, tmp_path)
   for module in FLAG_TOGGLES:
     if module in (stop_sign_2s_settings, green_resume_settings):  # sub-toggles of the pull-away: On needs it on
       open(flags[op_pullaway_settings.KEY], 'a').close()
+    if module is takeover_settings:  # never together with the pull-away: On needs it off
+      os.remove(flags[op_pullaway_settings.KEY])
     row = vehicle_rows(owner, current)[module.KEY]
     assert row.available and row.value == 'Off'
     request = row_change(row)

@@ -83,7 +83,7 @@ def test_c1_param_reaches_the_c1_fwd_hook(param):
   assert lib.safety_fwd_hook(0, 0x10) == -1, param
 
 
-@pytest.mark.parametrize("param", [18, 50, 178])
+@pytest.mark.parametrize("param", [18, 50, 114, 178])
 def test_c1_long_param_reaches_the_c1_optional_rx(param):
   # OP's 0x160 must copy a camera frame that only volvo_c1_optional_rx stores; then volvo_c1_fwd_hook holds the camera's back
   _hooks(param)

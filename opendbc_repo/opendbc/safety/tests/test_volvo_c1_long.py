@@ -1193,20 +1193,30 @@ C1_TAKEOVER = C1_BRAKE_TEST | 64
 
 
 class TestVolvoC1Takeover(unittest.TestCase):
-  """PoC: the camera held in standby the whole drive (AEB off), OP owns ACC and controls stay via the latch."""
+  """c1v40noaeb (param 114): the camera (FSM AEB) in standby only for OP's own low-speed stop, hold and launch. It arms on the
+  camera's drop right after OP's camera-only Cancel below 27 km/h; OP's frames must be the camera's captured clean active ones;
+  it ends on the pedals, the ECM's drop, 45 km/h, 190 s after the camera's last clean active 0x30, or the resync."""
   def setUp(self, param=C1_TAKEOVER):
     lib.set_alternative_experience(0)
     self.assertEqual(0, lib.set_safety_hooks(VOLVO, param))
     lib.init_tests()
-    lib.set_timer(1_000_000)
-    self._speed(40)
-    self._cam(FSM0_ACTIVE)
+    self.t = 1_000_000
+    lib.set_timer(self.t)
+    self._speed(20)
+    self._ecm(ECM3_RELEASED)
     lib.safety_rx_hook(packet((0x10, BUTTONS_STOCK, 0)))
+    lib.safety_rx_hook(packet((WHEELSPEED, light(False), 0)))
+    self._cam(FSM0_ACTIVE)
+    lib.set_controls_allowed(True)
 
   def _cam(self, fsm0):
     lib.safety_rx_hook(packet((FSM0, fsm0, 2)))
     lib.safety_rx_hook(packet((ACC_REQUEST, REQUEST, 2)))
+    lib.safety_rx_hook(packet((ACC_REQUEST, REQUEST_MASKED, 2)))
     lib.safety_rx_hook(packet((ACC_MODE, MODE_DRIVE, 2)))
+
+  def _ecm(self, dat):
+    lib.safety_rx_hook(packet((0x145, dat, 0)))
 
   def _speed(self, kph):
     for _ in range(6):
@@ -1215,47 +1225,187 @@ class TestVolvoC1Takeover(unittest.TestCase):
   def _tx(self, addr, dat, bus=0):
     return bool(lib.safety_tx_hook(packet((addr, dat, bus))))
 
-  def _engage_then_standby(self):
-    lib.set_controls_allowed(True)
-    self._cam(FSM0_ACTIVE)
+  def _arm(self):
+    self.assertTrue(self._tx(ACC_REQUEST, REQUEST))  # OP driving (its long) when it cancels the camera
+    self.assertTrue(self._tx(0x10, CANCEL_STOCK, bus=2))  # the camera only, below 27 km/h
+    self._cam(FSM0_STANDBY)
     self.assertTrue(lib.get_controls_allowed())
-    self.assertTrue(self._tx(ACC_REQUEST, REQUEST))  # OP driving (50 Hz) when the camera goes standby
-    self._cam(FSM0_STANDBY)  # OP cancels the camera to standby while driving
-    self.assertTrue(self._tx(ACC_REQUEST, REQUEST))
 
-  def test_controls_held_through_standby(self):
-    self._engage_then_standby()
-    self.assertTrue(lib.get_controls_allowed())  # the latch keeps OP engaged though the camera is standby
-    # OP generates driving/braking frames by numeric limits (no live active template)
-    self.assertTrue(self._tx(ACC_REQUEST, with_flags(with_request(REQUEST, 5), 0, 0)))  # +0.4 drive
+  def _step(self, dt_us=50_000, ecm=None):
+    ecm = ECM3_RELEASED if ecm is None else ecm
+    self.t += dt_us
+    lib.set_timer(self.t)
+    self._ecm(ecm)
+    lib.safety_rx_hook(packet((WHEELSPEED, light(False), 0)))
+    self._cam(FSM0_STANDBY)
+    return self._tx(ACC_REQUEST, with_request(REQUEST, 2))
+
+  def test_arms_after_ops_camera_cancel_below_27(self):
+    self._arm()
+    self.assertTrue(self._tx(ACC_REQUEST, with_request(REQUEST, 5)))  # +0.4 drive on the active template
     self.assertTrue(self._tx(ACC_REQUEST, with_flags(with_request(REQUEST, -20), 1, 1)))  # braking
-    self.assertTrue(self._tx(ACC_MODE, MODE_DRIVE))
-    self.assertTrue(self._tx(ACC_MODE, MODE_BRAKE))
-    self.assertTrue(self._tx(FSM0, bytes.fromhex("b1906f002000638e")))  # 0x30 active to the car
-    self.assertTrue(self._tx(0x10, bytes.fromhex("f8b1906f00008010"), bus=2))  # camera-only Cancel, any speed
+    self.assertTrue(self._tx(ACC_REQUEST, with_request(REQUEST_MASKED, 5)))  # the masked copy's own template
+    self.assertTrue(self._tx(ACC_MODE, with_mode(MODE_DRIVE, 2, 40)))
+    self.assertTrue(self._tx(ACC_MODE, with_mode(MODE_DRIVE, 0, 0)))
+    self.assertTrue(self._tx(FSM0, FSM0_HELD))  # 0x30 active to the car
+    self.assertEqual(-1, lib.safety_fwd_hook(2, FSM0))  # the camera's standby 0x30 stays off the car
+
+  def test_no_camera_cancel_above_27(self):
+    self._speed(40)
+    self.assertFalse(self._tx(0x10, CANCEL_STOCK, bus=2))  # the scope: AEB stays on above
+    self._cam(FSM0_STANDBY)
+    self.assertFalse(lib.get_controls_allowed())
+
+  def test_not_on_the_cameras_own_drop(self):
+    self.assertTrue(self._tx(ACC_REQUEST, REQUEST))  # OP driving
+    self._cam(FSM0_STANDBY)  # no Cancel from OP: the camera's own cancel drops controls as always
+    self.assertFalse(lib.get_controls_allowed())
+
+  def test_not_long_after_the_cancel(self):
+    self.assertTrue(self._tx(0x10, CANCEL_STOCK, bus=2))
+    self.t += 1_600_000
+    lib.set_timer(self.t)
+    self._ecm(ECM3_RELEASED)
+    self._cam(FSM0_ACTIVE)
+    self.assertTrue(self._tx(ACC_REQUEST, REQUEST))  # OP driving
+    self._cam(FSM0_STANDBY)
+    self.assertFalse(lib.get_controls_allowed())
+
+  def test_not_if_the_drop_comes_above_27(self):
+    self.assertTrue(self._tx(0x10, CANCEL_STOCK, bus=2))  # cancelled at 20 km/h ...
+    self._speed(30)
+    self.assertTrue(self._tx(ACC_REQUEST, REQUEST))
+    self._cam(FSM0_STANDBY)  # ... the camera's drop at 30
+    self.assertFalse(lib.get_controls_allowed())
+
+  def test_not_with_the_ecm_off(self):
+    self._ecm(ECM3_DROPPED)
+    self.assertFalse(self._tx(0x10, CANCEL_STOCK, bus=2))
+    self._cam(FSM0_STANDBY)
+    self.assertFalse(lib.get_controls_allowed())
+
+  def test_frames_are_the_active_template(self):
+    self._arm()
+    lib.safety_rx_hook(packet((ACC_REQUEST, with_byte(REQUEST, 2, 0x02), 2)))  # the live standby frames
+    self.assertFalse(self._tx(ACC_REQUEST, with_byte(REQUEST, 2, 0x02)))  # standby marker byte 2 bit 1
+    self.assertFalse(self._tx(ACC_REQUEST, with_byte(REQUEST, 3, 0x80)))  # standby marker byte 3 bit 7
+    self.assertFalse(self._tx(ACC_REQUEST, with_byte(REQUEST, 4, 0x01)))  # anything else of the camera's
+    self.assertFalse(self._tx(ACC_REQUEST, with_byte(REQUEST, 0, 0x08)))  # the stopping bit above 5 km/h
+    self.assertFalse(self._tx(ACC_MODE, with_mode(MODE_DRIVE, 3, 0)))
+    self.assertFalse(self._tx(ACC_MODE, with_byte(MODE_DRIVE, 4, 0x01)))
+
+  def test_no_braking_relay_of_the_standby_0x30(self):
+    self._arm()
+    self.assertTrue(self._tx(ACC_REQUEST, with_flags(with_request(REQUEST, -20), 1, 1)))  # OP brakes (the relay window)
+    self.assertFalse(self._tx(FSM0, FSM0_STANDBY))  # the camera's live standby frame, unchanged
+    self.assertFalse(self._tx(FSM0, FSM0_STANDBY[:7] + bytes([FSM0_STANDBY[7] | 1])))  # nor with the tracking bit
 
   def test_limits_still_enforced(self):
-    self._engage_then_standby()
+    self._arm()
     self.assertFalse(self._tx(ACC_REQUEST, with_request(REQUEST, 40)))  # beyond the accel limit
     self.assertFalse(self._tx(ACC_REQUEST, with_request(REQUEST, -40)))  # beyond the brake floor
     self.assertFalse(self._tx(ACC_REQUEST, with_flags(REQUEST, 1, 0)))  # mismatched flags
 
-  def test_gas_and_brake_end_it(self):
-    self._engage_then_standby()
+  def test_the_bcm_hold_is_not_the_drivers_brake(self):
+    self._arm()
+    self._speed(0)
+    self._ecm(ECM3_ENGAGED)
+    lib.safety_rx_hook(packet((0x1B0, BRAKE_HOLD, 0)))
+    lib.safety_rx_hook(packet((0x55, bytes([0, 0, 0, 1, 0, 0, 0, 0]), 0)))  # the hold's pressure bits
+    self._cam(FSM0_STANDBY)
+    self.assertTrue(lib.get_controls_allowed())
+
+  def _hold(self):
+    self._arm()
+    self._speed(0)
+    for _ in range(3):
+      self._ecm(ECM3_ENGAGED)
+      lib.safety_rx_hook(packet((0x1B0, BRAKE_HOLD, 0)))
+      self._step(ecm=ECM3_ENGAGED)
+    for _ in range(12):  # 0.6 s held, OP's frames going on (they stopping would end it)
+      lib.safety_rx_hook(packet((0x1B0, BRAKE_HOLD, 0)))
+      self._step(ecm=ECM3_ENGAGED)
+    self.assertTrue(lib.get_controls_allowed())
+
+  def test_resume_launches_the_takeover_hold(self):
+    self._hold()
+    self.assertTrue(self._tx(0x10, BUTTONS_STOCK[:7] + bytes([0x20])))
+
+  def test_no_resume_without_the_ecm_hold(self):
+    self._hold()
+    self._ecm(ECM3_RELEASED)
+    self.assertFalse(self._tx(0x10, BUTTONS_STOCK[:7] + bytes([0x20])))
+
+  def test_no_resume_with_the_brake_light(self):
+    self._hold()
+    lib.safety_rx_hook(packet((WHEELSPEED, light(True), 0)))
+    self.assertFalse(self._tx(0x10, BUTTONS_STOCK[:7] + bytes([0x20])))
+
+  def test_resync_set_only_in_the_takeover_above_29(self):
+    self._arm()
+    set_ = BUTTONS_STOCK[:7] + bytes([0x80])
+    self.assertFalse(self._tx(0x10, set_, bus=2))  # 20 km/h
+    self._speed(35)
+    self._step()
+    self.assertTrue(self._tx(0x10, set_, bus=2))
+    self.assertFalse(self._tx(0x10, set_, bus=0))  # never to the ECM
+
+  def test_no_resync_after_the_driver_took_over(self):
+    self._arm()
+    self._speed(35)
     lib.safety_rx_hook(packet(packer.make_can_msg('PedalandBrake', 0, {'AccPedal': 30})))
     self._cam(FSM0_STANDBY)
     self.assertFalse(lib.get_controls_allowed())
+    self.assertFalse(self._tx(0x10, BUTTONS_STOCK[:7] + bytes([0x80]), bus=2))
 
-  def test_camera_waking_ends_it(self):
-    self._engage_then_standby()
-    self._cam(FSM0_ACTIVE)  # camera back to active
+  def test_clean_resync_keeps_the_controls(self):
+    self._arm()
+    self._speed(35)
+    self._step()
+    self._cam(FSM0_ACTIVE)  # the camera back on after OP's Set: ACC is the camera's again, OP engaged
+    self.assertTrue(lib.get_controls_allowed())
+    self.assertTrue(self._tx(ACC_REQUEST, with_request(REQUEST, 5)))  # OP long on the live frames again
+    self.t += 200_000  # past the button relay window of the last Cancel
+    lib.set_timer(self.t)
+    self.assertFalse(self._tx(0x10, CANCEL_STOCK, bus=2))  # above 27: no new takeover
+
+  def test_gas_ends_it_and_the_exit_runs(self):
+    self._arm()
+    lib.safety_rx_hook(packet(packer.make_can_msg('PedalandBrake', 0, {'AccPedal': 30})))
+    self._cam(FSM0_STANDBY)
     self.assertFalse(lib.get_controls_allowed())
+    self.assertTrue(self._tx(FSM0, FSM0_HELD))  # the ECM-led exit until the ECM drops
+    self._ecm(ECM3_DROPPED)
+    self.assertFalse(self._tx(FSM0, FSM0_HELD))
+
+  def test_the_ecms_drop_ends_it(self):
+    self._arm()
+    self._step(ecm=ECM3_DROPPED)
+    self.assertFalse(lib.get_controls_allowed())
+
+  def test_too_fast_ends_it_with_the_exit(self):
+    self._arm()
+    self._speed(46)
+    self._step()
+    self.assertFalse(lib.get_controls_allowed())
+    self.assertTrue(self._tx(FSM0, FSM0_HELD))  # the exit runs at this speed for the takeover
+
+  def test_ends_before_the_template_ceiling(self):
+    self._arm()
+    steps = 0
+    while self._step() and steps < 4000:
+      steps += 1
+    self.assertFalse(lib.get_controls_allowed())
+    held_s = steps * 0.05
+    self.assertGreater(held_s, 185.)
+    self.assertLess(held_s, 191.)  # VOLVO_C1_TKO_MAX_US after the last active 0x30, inside the 200 s replay ceiling
+    self.assertTrue(self._tx(FSM0, FSM0_HELD))  # the exit's 0x30 replay is still inside it
 
   def test_not_without_the_param(self):
     self.setUp(C1_BRAKE_TEST)
     lib.set_controls_allowed(True)
     self._cam(FSM0_ACTIVE)
-    self.assertTrue(self._tx(ACC_REQUEST, REQUEST))
+    self.assertFalse(self._tx(0x10, CANCEL_STOCK, bus=2))
     self._cam(FSM0_STANDBY)
     self.assertFalse(lib.get_controls_allowed())  # no takeover: standby drops controls as normal
 

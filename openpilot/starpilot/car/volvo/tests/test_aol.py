@@ -66,12 +66,28 @@ def test_v40_keeps_aol_with_the_pullaway(tmp_path, monkeypatch):
   assert aol.policy_for(cp).alternative_experience_addition == 32
   assert aol.native_profile_supported(model, 178) and aol.native_accepts_cp(cp, model, 178)
   assert not aol.native_accepts_cp(cp, model, 50)  # the exact running profile only
-  for wrong in (128, 2 | 128, 18 | 128, 114, 242):  # pull-away only with the brake test; never with the takeover
+  for wrong in (128, 2 | 128, 18 | 128, 64, 2 | 64, 242):  # pull-away/takeover only with the brake test; never both
     cp.safetyConfigs[0].safetyParam = wrong
     assert not aol.qualified(cp), wrong
   v60 = params()
   v60.safetyConfigs[0].safetyParam = 178
   assert not aol.qualified(v60)
+
+
+def test_v40_keeps_aol_with_the_takeover(tmp_path, monkeypatch):
+  # c1v40noaeb: the takeover toggle's profile (114) must keep AOL as the pull-away's 178 does (route 72's lesson)
+  from opendbc.car.volvo.values import CarControllerParams
+  flag = tmp_path / "volvo_c1_takeover"
+  flag.touch()
+  monkeypatch.setattr(CarControllerParams, "C1_OP_TAKEOVER_FLAG", str(flag))
+  monkeypatch.setattr(CarControllerParams, "C1_OP_PULLAWAY_FLAG", str(tmp_path / "absent"))
+  model = int(structs.CarParams.SafetyModel.volvo)
+  cp = CarInterface.get_params(CAR.VOLVO_V40, {i: {} for i in range(8)}, [], True, False, False)
+  cp.alternativeExperience = 32
+  assert cp.safetyConfigs[0].safetyParam == 114
+  assert aol.qualified(cp, marked_only=True) and aol.policy_for(cp).intent_supported
+  assert aol.native_profile_supported(model, 114) and aol.native_accepts_cp(cp, model, 114)
+  assert not aol.native_accepts_cp(cp, model, 178)
 
 
 def test_profiles_match_pandads_list():

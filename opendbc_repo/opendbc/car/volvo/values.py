@@ -18,7 +18,7 @@ class VolvoSafetyFlags(IntFlag):
   EUCD = 8
   C1_LONG = 16  # V40 experimental OP longitudinal, with C1
   C1_BRAKE_TEST = 32  # test branch only, with C1_LONG: OP's own braking for the button-triggered brake test
-  C1_TAKEOVER = 64  # PoC, with C1_BRAKE_TEST: OP runs the camera in standby the whole drive (AEB OFF) to full-stop and hold
+  C1_TAKEOVER = 64  # with C1_BRAKE_TEST (param 114, c1v40noaeb): the camera (FSM AEB) in standby for OP's low-speed stop and launch
   C1_PULLAWAY = 128  # test, with C1_BRAKE_TEST and never C1_TAKEOVER: OP's drive-off from a camera-led no-lead hold
 
 
@@ -229,8 +229,11 @@ class CarControllerParams:
   # is bridged (volvo_c1.h fs_standstill_hold). The camera still self-faults ~90 ms after the stop; the bridge keeps the
   # brake-module latch past it. City Safety (CVM, independent module) is unaffected by the FSM state.
   C1_OP_FULLSTOP_HOLD_FLAG = "/data/volvo_c1_fullstop_hold"
-  # Takeover PoC (VolvoSafetyFlags.C1_TAKEOVER): the camera held in standby the whole drive (AEB off). RETIRED: no toggle,
-  # its file is deleted at car start (C1_RETIRED_FLAGS) and never read; the code goes in a later commit.
+  # Takeover (VolvoSafetyFlags.C1_TAKEOVER, param 114; branch c1v40noaeb, 2026-12-18): read at car start (interface.py). The
+  # camera (its FSM AEB) is cancelled to standby only for OP's own stop approach below C1_SCOPED_ENTER_SPEED, OP holds the
+  # car itself (the C2 hold frames, no early Cancel), launches it with a Resume to the ECM (Resume Assist's lead-moved or the
+  # green light's request) and gives ACC back to the camera with a Set above C1_RESYNC_SPEED. CVM City Safety is untouched.
+  # Never together with the pull-away (volvo_c1.h: PULLAWAY needs !TAKEOVER): with this file the param is 114, not 178.
   C1_OP_TAKEOVER_FLAG = "/data/volvo_c1_takeover"
   # Pull-away (VolvoSafetyFlags.C1_PULLAWAY, v40_pullaway_spec.md): in a camera-led no-lead stock hold OP clears the
   # camera's 0x160 stopping bit so a Resume releases the brake module, then ramps a small drive request while it shows the
@@ -321,6 +324,24 @@ class CarControllerParams:
   C1_RESYNC_SPEED = 33 * CV.KPH_TO_MS  # a margin above the panda's 29 km/h so the windowed speed is clearly over it
   C1_RESYNC_SET_FRAMES = 30  # the Set burst, 0.3 s like a real press
   C1_RESYNC_MAX_FRAMES = int(12. / DT_CTRL)  # give up this long after the drive-off (the driver can Set themselves)
+  C1_RESYNC_RETRY_FRAMES = int(2. / DT_CTRL)  # the camera not back this long after a burst: another (EUCD_GO_RETRY_TIME)
+  C1_RESYNC_TRIES = 3
+  # The takeover's own bounds, each inside volvo_c1.h's: OP gives ACC back (the ECM-led exit, then the driver) this long
+  # after the camera's last clean active template (panda: VOLVO_C1_TKO_MAX_US 190 s, its replay ceiling VOLVO_C1_C2_MAX_US
+  # 200 s; the V40's own service-brake hold limit is 240 s), or at this speed with no resync (panda 45 km/h)
+  C1_TKO_TPL_MAX_FRAMES = int(185. / DT_CTRL)
+  C1_TKO_MAX_SPEED = 43 * CV.KPH_TO_MS
+  C1_TKO_EXIT_MAX_SPEED = 48 * CV.KPH_TO_MS  # the ECM-led exit after a takeover (panda: VOLVO_C1_TKO_MAX_KPH + 5)
+  # OP's Resume in its own hold: the hold (stage 4) this long first, the ECM in its hold (0x145 byte 0 bit 4, b9) and the
+  # brake light off this long (OP's own standstill squeeze lights it, route 86; panda VOLVO_C1_BRAKE_LIGHT_HOLD_US 0.5 s)
+  C1_TKO_RESUME_MIN_FRAMES = int(1.0 / DT_CTRL)
+  C1_TKO_LIGHT_OFF_FRAMES = int(0.6 / DT_CTRL)
+  # The launch after the Resume (as the pull-away's DRIVE, v40_pullaway_spec.md): the request ramps C1_PA_PREP_REQ ->
+  # C1_PA_REQ_MAX at one count per C1_PA_REQ_STEP_FRAMES (openpilot's own long sits in stopping/starting at a standstill),
+  # then OP's long takes over at this speed or after this long; a planner braking a moving car ends it at once
+  C1_TKO_LAUNCH_END_SPEED = 5 * CV.KPH_TO_MS
+  C1_TKO_LAUNCH_MAX_FRAMES = int(6. / DT_CTRL)
+  C1_TKO_RELEASE_MAX_FRAMES = int(1.5 / DT_CTRL)  # the Resume sent, the ECM still in its hold: no launch (stays held)
   # Where the full stop ends: below C1_FULLSTOP_PLAN_SPEED the planner's braking alone (the model's stop point, with
   # StarPilot's Stop Distance Adjustment), not the stop decel and C1_OP_STOP_BRAKE_FLOOR, which stopped the car 4-5 m short
   # (routes 00000040-42). The brake flags stay on (at least C1_FULLSTOP_MIN_WANT): the brake module ignored their return
@@ -402,8 +423,7 @@ class CarControllerParams:
   # RETIRED: no toggle, deleted at every car start (the tests still use it to reach OP's stop and hold)
   C1_OP_CMD_STOP_FLAG = "/data/volvo_c1_cmd_stop"
   # the flag files of the retired test toggles, deleted at every car start (interface.py) so none lingers without a switch
-  C1_RETIRED_FLAGS = (C1_OP_TAKEOVER_FLAG, C1_OP_CMD_STOP_FLAG, C1_OP_PULLAWAY_STAGE_FLAG, C1_OP_PULLAWAY_P2_FLAG,
-                      C1_OP_PULLAWAY_P3_FLAG)
+  C1_RETIRED_FLAGS = (C1_OP_CMD_STOP_FLAG, C1_OP_PULLAWAY_STAGE_FLAG, C1_OP_PULLAWAY_P2_FLAG, C1_OP_PULLAWAY_P3_FLAG)
   C1_OP_NO_CLAMP_FLAG = "/data/volvo_c1_no_clamp"  # A/B test: disable only the creep clamp (does the firm end-braking make the camera fault?)
   C1_CMD_STOP_DECEL = -1.3  # m/s^2: the commanded decel on the approach (below C1_FULLSTOP_PLAN_SPEED the stop-point logic takes over)
   C1_CMD_STOP_MIN_KPH = 30.

@@ -36,13 +36,19 @@ def capability(owner):
   return (str(cp.carFingerprint), str(cp.brand), selection.raw) if selection.readable and selection.valid else None
 
 
+def _takeover_on() -> bool:
+  # the hands-off takeover (takeover_settings, param 114) excludes the pull-away (volvo_c1.h never runs both)
+  return enabled(CarControllerParams.C1_OP_TAKEOVER_FLAG)
+
+
 def row(owner, parked: bool, cap) -> FeatureRow:
   on = enabled()
-  # Off is always allowed; On only while parked
-  allowed = on or (parked and owner.authority('parked_preferences'))
+  # Off is always allowed; On only while parked and with the takeover off
+  allowed = on or (parked and owner.authority('parked_preferences') and not _takeover_on())
+  reason = (DESCRIPTION if allowed else 'Turn Hands-off stop and go off first' if _takeover_on() else
+            'Can be turned on only while parked')
   return FeatureRow(KEY, LABEL, 'On' if on else 'Off', b'1' if on else b'0', ('Off', 'On'), available=allowed,
-                    default_value='Off', capability=cap,
-                    reason=DESCRIPTION if allowed else 'Can be turned on only while parked')
+                    default_value='Off', capability=cap, reason=reason)
 
 
 def apply(owner, request, path: str = FLAG) -> bool:
@@ -53,7 +59,7 @@ def apply(owner, request, path: str = FLAG) -> bool:
       request.vehicle_fingerprint != owner.vehicle_fingerprint() or
       request.expected not in (None, b'0', b'1') or (request.expected is not None and request.expected != (b'1' if enabled(path) else b'0'))):
     return False
-  if turning_on and not owner.authority('parked_preferences'):
+  if turning_on and (not owner.authority('parked_preferences') or _takeover_on()):
     return False
   try:
     if turning_on:

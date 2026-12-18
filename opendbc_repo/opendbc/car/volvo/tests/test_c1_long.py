@@ -144,6 +144,7 @@ class Drive:
   def __init__(self, param=18):
     self.cc = CarController(DBCS[CAR.VOLVO_V40], long_params())
     self.c2_hold = False  # CarState.c1_c2_hold, kept between steps as the car's CarState keeps it
+    self.tko_hold = False  # CarState.c1_tko_hold, the same
     assert lib.set_safety_hooks(36, param) == 0
     lib.init_tests()
     lib.set_timer(1_000_000)
@@ -153,7 +154,7 @@ class Drive:
            lka=False, lead=False, gas=False, brake_msg=None, fsm0=None, a_ego=0., lead_braking=None, stop_braking=False,
            stop_decel=0., plan_ahead=0., plan_accel=None, stopped_lead_decel=0., signal_ahead=0., brake_hold=False,
            resume=False, brake=False, cam_active=True, button=None, ecm=False, feed_speed=False, ecm3=ECM3_HOLD, fsm3=None, fsm5=None,
-           brake_light=False):
+           brake_light=False, cruise_resume=False, stock_buttons=False):
     if feed_speed:
       for _ in range(3):
         lib.safety_rx_hook(packet(CANPacker(DBC).make_can_msg('VehicleSpeed1', 0, {'VehicleSpeed': (0. if standstill else v_ego) * 3.6})))
@@ -177,21 +178,23 @@ class Drive:
     # cruiseState.enabled as CarState sets it: the camera's ACC active, or OP's C2/C3 hold reporting it active
     out = structs.CarState.new_message(standstill=standstill, vEgo=0. if standstill else v_ego, gasPressed=gas, aEgo=a_ego,
                                        brakePressed=brake, buttonEvents=buttons,
-                                       cruiseState={'enabled': bool(cam_active or self.c2_hold)}).as_reader()
-    cs = SimpleNamespace(out=out, c1_lka_torque=0, c1_brake_hold=brake_hold, c1_buttons_stock=None, c1_lka_on=lka, c1_brake_light=brake_light,
+                                       cruiseState={'enabled': bool(cam_active or self.c2_hold or self.tko_hold)}).as_reader()
+    stock = parse("CCButtons", BUTTONS, 50, button) if (stock_buttons and button is not None) else None
+    cs = SimpleNamespace(out=out, c1_lka_torque=0, c1_brake_hold=brake_hold, c1_buttons_stock=stock, c1_lka_on=lka, c1_brake_light=brake_light,
                          c1_msg_pscm={'SteeringAngleServo': 0, 'byte0': 0, 'byte3': 0, 'byte4': 0, 'byte7': 0, 'LKAActive': 0},
                          c1_stock_acc_request_frames=[parse("FSM2", FSM2, 50, request)],
                          c1_stock_acc_mode_frames=[parse("FSM4", FSM4, 40, mode)],
                          c1_brake_msg_frames=[] if brake_msg is None else [parse("BrakeMessages", BRAKE_MSGS, 50, brake_msg)],
                          c1_fsm0_frames=[] if fsm0 is None else [parse("FSM0", FSM0_ID, 100, fsm0)],
                          c1_button_frames=[] if button is None else [parse("CCButtons", BUTTONS, 50, button)],
-                         c1_cam_acc_active=cam_active, c1_c2_hold=self.c2_hold,
+                         c1_cam_acc_active=cam_active, c1_c2_hold=self.c2_hold, c1_tko_hold=self.tko_hold,
                          c1_ecm_acc_frames=[parse("ACC", 0x2C5, 17, ECM_ACC_ON)] if ecm else [],
                          c1_ecm7_frames=[parse("ECM7", 0x2B5, 25, ECM7_ON)] if ecm else [],
                          c1_ecm3_frames=[parse("ECM3", 0x145, 50, ecm3)] if ecm else [],
                          c1_fsm3_frames=[] if fsm3 is None else [parse("FSM3", FSM3_ID, 36, fsm3)],
                          c1_fsm5_frames=[] if fsm5 is None else [parse("FSM5", FSM5_ID, 10, fsm5)])
     cc = structs.CarControl.new_message(longActive=long_active, enabled=enabled)
+    cc.cruiseControl.resume = cruise_resume
     cc.actuators.accel = accel
     cc.hudControl.leadVisible = lead
     cc.hudControl.leadBraking = lead if lead_braking is None else lead_braking
@@ -203,6 +206,7 @@ class Drive:
     cc.hudControl.signalAhead = signal_ahead
     _, sends = self.cc.update(cc.as_reader(), cs, 0)
     self.c2_hold = cs.c1_c2_hold
+    self.tko_hold = cs.c1_tko_hold
     long_sends = [(a, d, b) for a, d, b in sends if a in (FSM2, FSM4)]
     for msg in long_sends:
       assert lib.safety_tx_hook(packet(msg)), msg
@@ -1899,8 +1903,20 @@ def test_hold_masked_for_190_seconds(cmd_stop_flag):
   assert checked > 30 and masked == checked  # stayed masked throughout
 
 
-# Takeover PoC: the camera held in standby the whole drive (C1_OP_TAKEOVER_FLAG, AEB off)
-FSM2_STANDBY = bytes.fromhex("9000df5454d001bd")  # the camera's 0x160 in standby (byte 0 = 0x90, the active bit clear)
+# c1v40noaeb takeover (C1_OP_TAKEOVER_FLAG, param 114): the camera (FSM AEB) in standby only from OP's own stop approach below
+# 25 km/h, through OP's hold and launch, to the resync Set above 33 km/h. Every frame OP sends goes through volvo_c1.h at 114.
+C1_TKO_PARAM = 50 | 64
+FSM2_STANDBY = bytes.fromhex("9000df5454d001bd")  # the camera's 0x160 in standby (byte 2 bit 1: its standby marker)
+FSM2_MASK = bytes.fromhex("6fff2abfff2fff7f")  # the camera's every-5th masked copy = the previous frame AND this
+ECM3_ENG = bytes.fromhex("a11068fc8dea51ff")  # 0x145: the ECM engaged (byte 7 ff), not holding (byte 0 a1)
+ECM3_ENG_HOLD = bytes.fromhex("b91068fc8dee11ff")  # engaged and in its standstill hold (byte 0 b9)
+BRAKE_MSG_HOLD = bytes.fromhex("fc00e0000000c000")  # 0x1B0 byte 2 bit 6: the BCM holds
+BRAKE_MSG_FREE = bytes.fromhex("fc00a0000000c000")
+FSM4_ACTIVE = bytes.fromhex("40000000001dde62")
+
+
+def masked(dat: bytes) -> bytes:
+  return bytes(a & b for a, b in zip(dat, FSM2_MASK, strict=True))
 
 
 @pytest.fixture
@@ -1911,111 +1927,178 @@ def takeover_flags(monkeypatch):
   monkeypatch.setattr(carcontroller.os.path, "exists", lambda path: path in flags)
 
 
-def tko_step(drive, standby=True, **kwargs):
-  return stop_brake(drive, 1, fsm0=FSM0_STANDBY if standby else FSM0_ACTIVE, button=BUTTONS_STOCK, feed_speed=True,
-                    cam_active=kwargs.pop("cam_active", not standby),
-                    request=kwargs.pop("request", FSM2_STANDBY), **kwargs)
+class Tko:
+  """A drive at 100 Hz with the panda's clock advancing: the camera's 0x160 at 50 Hz (every 5th its masked copy), 0x30,
+  the ECM's 0x145, the brake light and the car's buttons every step."""
+  def __init__(self):
+    self.drive = Drive(param=C1_TKO_PARAM)
+    self.t = 1_000_000
+    self.n = 0
+    self.sent = []
+
+  def step(self, cam="active", v=20., ecm3=ECM3_ENG, hold=False, **kwargs):
+    self.t += 10_000
+    lib.set_timer(self.t)
+    lib.safety_rx_hook(packet((0xF5, bytes([0, 0, 0, 0x40, 0, 0, 0, 0]), 0)))  # the brake light off
+    # the driver's pedal reaches the panda too (0x55 AccPedal, 0.1 %), not only CarState
+    lib.safety_rx_hook(packet(CANPacker(DBC).make_can_msg('PedalandBrake', 0, {'AccPedal': 300 if kwargs.get("gas") else 0})))
+    self.n += 1
+    base = FSM2_DRIVE if cam == "active" else FSM2_STANDBY
+    request = masked(base) if self.n % 5 == 0 else base
+    out = self.drive.step(kwargs.pop("accel", 0.3), request=request, mode=FSM4_ACTIVE,
+                          fsm0=FSM0_ACTIVE if cam == "active" else FSM0_STANDBY, cam_active=cam == "active",
+                          button=BUTTONS_STOCK, stock_buttons=True, ecm=True, ecm3=ecm3, feed_speed=True,
+                          v_ego=v, standstill=v < 0.05, brake_hold=hold,
+                          brake_msg=BRAKE_MSG_HOLD if hold else BRAKE_MSG_FREE, **kwargs)
+    self.sent.append(self.drive.cancels)
+    return out
 
 
-@pytest.mark.skip(reason="the takeover (AEB off) is retired: never armed; deleted with its code")
-def test_scoped_takeover_at_a_low_speed_stop(takeover_flags):
-  # eucd_p3: scoped arms while the camera is still active, approaching a stop below 25 km/h, then cancels it
-  drive = Drive(param=50 | 64)
-  for _ in range(200):
-    tko_step(drive, standby=False, cam_active=True, v_ego=6., accel=-1.5, stop_braking=True, stop_decel=1.5)
-  assert drive.cc.c1_fs_stage >= 1 and drive.cc.c1_tko_scoped  # approach engaged, scoped armed (camera still active)
+def tko_to_hold(tko):
+  """Drive, approach a stop below 25 km/h (the camera cancelled to standby), stop and hold; returns at stage 4."""
+  cc = tko.drive.cc
+  for _ in range(100):
+    tko.step(v=30.)  # the camera active: the templates
+  assert cc.c1_tpl_160s.keys() == {0x00, 0x80}
+  for _ in range(40):
+    tko.step(v=6., accel=-1.5, stop_braking=True, stop_decel=1.5)  # OP's stop: stage 1, the camera still active
+  assert cc.c1_fs_stage >= 1 and cc.c1_tko_scoped
+  assert any(b == 2 and d[7] == 0x10 for s in tko.sent[-40:] for _, d, b in s)  # cancelled for the camera only
+  for _ in range(20):
+    tko.step(cam="standby", v=6., accel=-1.5, stop_braking=True, stop_decel=1.5)
+  assert cc.c1_tko_standby and lib.get_controls_allowed()
+  for i in range(60):
+    tko.step(cam="standby", v=max(6. - i * 0.15, 0.5), accel=-1.5, stop_braking=True, stop_decel=1.5)  # ~-1.5 m/s^2
+  for _ in range(20):
+    tko.step(cam="standby", v=0., ecm3=ECM3_ENG_HOLD, stop_braking=True, accel=-0.4)
+  for _ in range(CarControllerParams.C1_FULLSTOP_FLAG_A_FRAMES + 20):
+    tko.step(cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=True, stop_braking=True, accel=-0.4)
+  assert cc.c1_fs_stage == 4 and lib.get_controls_allowed()
+
+
+def test_takeover_full_cycle(takeover_flags):
+  # stop, hold (no early Cancel), Resume Assist's request -> launch, resync above 33 km/h, the camera back: every frame
+  # accepted by volvo_c1.h at 114, the controls never dropped
+  tko = Tko()
+  cc = tko.drive.cc
+  tko_to_hold(tko)
+  hold_start = len(tko.sent)
+  for _ in range(300):  # 3 s held: no Cancel to the ECM, the BCM's hold not the driver's brake
+    tko.step(cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4)
+  assert not any(b == 0 and d[7] == 0x10 for s in tko.sent[hold_start:] for _, d, b in s)
+  assert cc.c1_fs_stage == 4 and lib.get_controls_allowed()
+  for _ in range(5):  # the lead moved: Resume Assist's request -> OP's Resume to the ECM
+    tko.step(cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4, cruise_resume=True)
+  assert any(b == 0 and d[7] == 0x20 for s in tko.sent[-5:] for _, d, b in s)
+  tko.step(cam="standby", v=0., ecm3=ECM3_ENG, hold=False, accel=-0.4)  # the ECM leaves its hold, the BCM lets go
+  assert cc.c1_fs_stage == 0 and cc.c1_tko_launch_frame is not None
   out = None
-  for _ in range(5):  # the camera now goes standby (OP cancelled it); OP takes over
-    out = tko_step(drive, standby=True, v_ego=6., accel=-1.5, stop_braking=True, stop_decel=1.5)
-  assert out[FSM2][0] & 0x20 and lib.get_controls_allowed()
-  assert [d for a, d, b in drive.relays if a == FSM0_ID and b == 0]
-  assert [d for a, d, b in drive.cancels if b == 2 and d[7] == 0x10]
+  for _ in range(40):
+    out = tko.step(cam="standby", v=0.3, accel=0.)  # openpilot not braking yet: the launch ramp drives
+  assert (out[FSM2][7] & 0x7F) - 64 >= 5 and out[FSM4][6] & 0x3 == LongMode.DRIVE
+  for i in range(60):
+    tko.step(cam="standby", v=0.5 + i * 0.1, accel=1.0)
+  assert cc.c1_tko_launch_frame is None  # OP's long has it from 5 km/h
+  sets = []
+  for i in range(400):
+    tko.step(cam="standby", v=min(6. + i * 0.05, 11.), accel=1.0)
+    sets += [d for s in tko.sent[-1:] for _, d, b in s if b == 2 and d[7] == 0x80]
+  assert sets and lib.get_controls_allowed()  # the resync Set burst to the camera only
+  for _ in range(20):
+    tko.step(cam="active", v=11., accel=0.5)  # the camera back on: ACC the camera's again, OP still engaged
+  assert not cc.c1_tko_scoped and lib.get_controls_allowed()
+
+
+def test_takeover_hold_outlasts_nothing_but_its_bounds(takeover_flags):
+  # held 60 s (the old C2 hold had no limit issue there either) with the template ceiling still far
+  tko = Tko()
+  tko_to_hold(tko)
+  for _ in range(6000):
+    tko.step(cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4)
+  assert tko.drive.cc.c1_fs_stage == 4 and lib.get_controls_allowed()
+
+
+def test_takeover_hands_over_before_the_template_ceiling(takeover_flags):
+  # the car side ends the hold 185 s after the camera's last clean active frame (panda 190 s, replay ceiling 200 s): stage 5
+  # (the BRAKE alert) and the ECM-led exit, every frame still accepted
+  tko = Tko()
+  cc = tko.drive.cc
+  tko_to_hold(tko)
+  ended = None
+  for i in range(19000):
+    tko.step(cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4)
+    if not cc.c1_tko_scoped:
+      ended = i
+      break
+  assert ended is not None and cc.c1_fs_stage == 5 and cc.c1_ecm_exit_frame is not None
+  assert (tko.n - 100) * DT_CTRL < 190.  # since the camera's last active frame
+
+
+def test_no_resume_while_the_planner_stops(takeover_flags):
+  # Resume Assist's lead left, but the planner still stops for a sign or a light: no Resume, still held
+  tko = Tko()
+  tko_to_hold(tko)
+  for _ in range(100):
+    tko.step(cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4, cruise_resume=True, stop_braking=True)
+  assert not any(b == 0 and d[7] == 0x20 for s in tko.sent[-100:] for _, d, b in s)
+  assert tko.drive.cc.c1_fs_stage == 4
 
 
 def test_scoped_takeover_not_above_25_kmh(takeover_flags):
-  # above 25 km/h the camera stays active (AEB preserved): no takeover, no active-marker injection
-  drive = Drive(param=50 | 64)
-  out = None
-  for _ in range(10):
-    out = tko_step(drive, standby=False, cam_active=True, v_ego=40., accel=1.0)
-  assert not drive.cc.c1_tko_scoped
-  assert not [d for a, d, b in drive.cancels if b == 2 and d[7] == 0x10]
-
-
-@pytest.mark.skip(reason="the takeover (AEB off) is retired: never armed; deleted with its code")
-def test_takeover_brakes_and_stops(takeover_flags):
-  drive = Drive(param=50 | 64)
-  tko_step(drive, standby=False, v_ego=6., accel=-1.5, stop_braking=True, stop_decel=1.5)
-  out = None
-  for _ in range(200):
-    out = tko_step(drive, v_ego=6., accel=-1.5, stop_braking=True, stop_decel=1.5)
-  assert drive.cc.c1_ob_active and braking(out) and (out[FSM2][0] & 0x20)
+  # above 25 km/h the camera stays active (its AEB on): no takeover, no camera Cancel
+  tko = Tko()
+  for _ in range(100):
+    tko.step(v=40., accel=-1.5, stop_braking=True, stop_decel=1.5)
+  assert not tko.drive.cc.c1_tko_scoped
+  assert not any(b == 2 and d[7] == 0x10 for s in tko.sent for _, d, b in s)
 
 
 def test_takeover_off_leaves_it_alone(fullstop_flags):
   drive = Drive(param=50)  # no takeover param or flag
-  tko_step(drive, standby=False, v_ego=20., accel=1.0)
-  out = tko_step(drive, standby=False, v_ego=20., accel=1.0)
-  assert not drive.cc.c1_tko_armed and not (out[FSM2][0] & 0x20)
+  out = None
+  for _ in range(2):
+    out = stop_brake(drive, 1, fsm0=FSM0_ACTIVE, button=BUTTONS_STOCK, feed_speed=True, v_ego=20., accel=1.0)
+  assert not drive.cc.c1_tko_armed and out[FSM2][0] == FSM2_DRIVE[0]
 
 
-@pytest.mark.skip(reason="the takeover (AEB off) is retired: never armed; deleted with its code")
-def test_takeover_enters_the_hold_not_the_handoff(takeover_flags):
-  # with the camera standby, OP owns braking and the standstill enters the hold (stopping bit), not the handoff
-  drive = Drive(param=50 | 64)
-  tko_step(drive, standby=False, v_ego=6., accel=-1.5, stop_braking=True, stop_decel=1.5)
-  for _ in range(200):
-    tko_step(drive, v_ego=6., accel=-1.5, stop_braking=True, stop_decel=1.5)
-  assert drive.cc.c1_fs_stage == 1  # approached, OP owns it despite the standby camera's flags
-  for _ in range(30):
-    out = tko_step(drive, v_ego=0.5, accel=-1.5, stop_braking=True, stop_decel=1.5)
-  assert drive.cc.c1_fs_stage == 2 and (out[FSM2][0] & 0x08)  # stopping bit, not handed over
-  for _ in range(40):
-    out = tko_step(drive, standstill=True, accel=-0.4, stop_braking=True)
-  assert drive.cc.c1_fs_stage == 3 and not drive.cc.c1_handoff  # the hold path, not stage 5
+@pytest.mark.parametrize("flags, param", [
+  ((CarControllerParams.C1_OP_TAKEOVER_FLAG,), 114),
+  ((CarControllerParams.C1_OP_TAKEOVER_FLAG, CarControllerParams.C1_OP_PULLAWAY_FLAG), 114),  # the takeover wins
+  ((CarControllerParams.C1_OP_PULLAWAY_FLAG,), 178),
+  ((), 50),
+])
+def test_takeover_param_at_car_start(monkeypatch, flags, param):
+  import os
+  monkeypatch.setattr(os.path, "exists", lambda path: path in flags)
+  monkeypatch.setattr(os, "remove", lambda path: None)
+  cp = long_params()
+  assert cp.safetyConfigs[0].safetyParam == param
+  assert CarController(DBCS[CAR.VOLVO_V40], cp).c1_tko_capable == (param == 114)
 
 
-@pytest.mark.skip(reason="the takeover (AEB off) is retired: never armed; deleted with its code")
-def test_resync_sends_set_above_30_after_a_scoped_stop(takeover_flags):
-  # eucd_p3: after a scoped stop drives off, OP sends the camera a Set above 30 km/h to re-engage it
-  drive = Drive(param=50 | 64)
-  for _ in range(200):
-    tko_step(drive, standby=False, v_ego=6., accel=-1.5, stop_braking=True, stop_decel=1.5)
-  for _ in range(5):
-    tko_step(drive, standby=True, v_ego=6., accel=-1.5, stop_braking=True, stop_decel=1.5)
-  assert drive.cc.c1_tko_scoped
-  # drive off: the gas at low speed (OP now disengaged) arms the resync, but no Set yet below 33 km/h
-  tko_step(drive, standby=True, v_ego=3., gas=True, cam_active=False, long_active=False, enabled=False)
-  assert drive.cc.c1_resync_frame is not None
-  tko_step(drive, standby=True, v_ego=3., cam_active=False, long_active=False, enabled=False, stop_braking=False)
-  assert not [d for a, d, b in drive.cancels if b == 2 and d[7] == 0x80]  # no Set below 33
-  # drive off above 33 km/h, OP disengaged: the Set burst goes to the camera (ramp so the panda speed window converges)
-  sets = []
-  for i in range(30):
-    tko_step(drive, standby=True, v_ego=4. + i, stop_braking=False, cam_active=False, long_active=False, enabled=False)
-    sets += [d for a, d, b in drive.cancels if b == 2 and d[7] == 0x80]
-  assert sets  # Set pressed to re-engage the camera
-  # the camera comes back active: resync done
-  tko_step(drive, standby=False, v_ego=15., cam_active=True, long_active=False, enabled=False)
-  assert drive.cc.c1_resync_frame is None
+def test_gas_ends_the_takeover_and_the_exit_runs(takeover_flags):
+  tko = Tko()
+  cc = tko.drive.cc
+  tko_to_hold(tko)
+  tko.step(cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4, gas=True)
+  assert not cc.c1_tko_scoped and cc.c1_ecm_exit_frame is not None
 
 
-@pytest.mark.skip(reason="the takeover (AEB off) is retired: never armed; deleted with its code")
-def test_takeover_replays_captured_active_template(takeover_flags):
-  # eucd_p3: in the standby hold OP replays the camera's captured ACTIVE 0x160 (byte 0 0xb0) not the standby one (0x90)
-  drive = Drive(param=50 | 64)
-  # drive with the camera active (a clean, non-braking active frame) so OP captures the template
-  for _ in range(5):
-    stop_brake(drive, 1, fsm0=FSM0_ACTIVE, cam_active=True, button=BUTTONS_STOCK, feed_speed=True,
-               request=FSM2_DRIVE, v_ego=15., accel=0.5, stop_braking=False)
-  assert drive.cc.c1_tpl_160 is not None  # captured
-  # approach a stop, then the camera goes standby: OP's 0x160 is built from the captured active template
-  for _ in range(200):
-    tko_step(drive, standby=False, v_ego=6., accel=-1.5, stop_braking=True, stop_decel=1.5)
-  out = tko_step(drive, standby=True, v_ego=6., accel=-1.5, stop_braking=True, stop_decel=1.5)
-  assert out[FSM2][0] & 0x20  # active bit set, from the active template (not the standby 0x90 + flip)
-  # the active template's byte 0 is the camera's active value, carried through
-  assert out[FSM2][0] == FSM2_DRIVE[0] | 0x08 or out[FSM2][0] == FSM2_DRIVE[0]  # 0xb0 (+ stopping bit at the stop)
+def test_gas_while_driving_off_runs_the_exit(takeover_flags):
+  # the driver's gas after the launch (the camera still in standby, the ECM engaged): the ECM-led exit at speed, accepted
+  tko = Tko()
+  cc = tko.drive.cc
+  tko_to_hold(tko)
+  for _ in range(150):
+    tko.step(cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4, cruise_resume=True)
+  assert cc.c1_tko_go_frame is not None
+  tko.step(cam="standby", v=0., ecm3=ECM3_ENG, accel=0.)
+  assert cc.c1_tko_launch_frame is not None
+  for i in range(100):
+    tko.step(cam="standby", v=0.3 + i * 0.05, accel=0.5)
+  tko.step(cam="standby", v=5.3, accel=0.5, gas=True)
+  assert not cc.c1_tko_scoped and cc.c1_ecm_exit_frame is not None and cc.c1_ecm_exit_fast
+  assert any(b == 0 and d[7] == 0x10 for s in tko.sent[-1:] for _, d, b in s)  # the Cancel to the ECM
 
 
 # Route 0000005d (ff2cb9f349): the hold latched, then let go ~0.2 s later. Two leaks of the camera's standby to the car:
