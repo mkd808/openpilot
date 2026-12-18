@@ -207,7 +207,7 @@ class Drive:
     _, sends = self.cc.update(cc.as_reader(), cs, 0)
     self.c2_hold = cs.c1_c2_hold
     self.tko_hold = cs.c1_tko_hold
-    long_sends = [(a, d, b) for a, d, b in sends if a in (FSM2, FSM4)]
+    long_sends = self.long_sends = [(a, d, b) for a, d, b in sends if a in (FSM2, FSM4)]
     for msg in long_sends:
       assert lib.safety_tx_hook(packet(msg)), msg
     self.cancels = [(a, d, b) for a, d, b in sends if a == BUTTONS]
@@ -1999,25 +1999,31 @@ def takeover_flags(monkeypatch):
 
 
 class Tko:
-  """A drive at 100 Hz with the panda's clock advancing: the camera's 0x160 at 50 Hz (every 5th its masked copy), 0x30,
-  the ECM's 0x145, the brake light and the car's buttons every step."""
-  def __init__(self):
+  """A drive at 100 Hz with the panda's clock advancing: the camera's 0x160 at 50 Hz (every 5th its masked copy), 0x30
+  (byte 4 alternating 0x00/0x5c 60/40 as the camera's, route 8f), the ECM's 0x145, the brake light and the car's buttons every
+  step; with fsm5 the camera's 0x355 at 10 Hz (0xCB active, 0xCF standby, byte 5 alternating)."""
+  def __init__(self, fsm5=False, active_fsm0=None):
     self.drive = Drive(param=C1_TKO_PARAM)
     self.t = 1_000_000
     self.n = 0
     self.sent = []
+    self.fsm5 = fsm5
+    self.active_fsm0 = active_fsm0 or FSM0_ACTIVE  # the camera's active 0x30 (route 8f: 0x8e, its last frame 0x9e)
 
-  def step(self, cam="active", v=20., ecm3=ECM3_ENG, hold=False, **kwargs):
+  def step(self, cam="active", v=20., ecm3=ECM3_ENG, hold=False, fsm2=None, **kwargs):
     self.t += 10_000
     lib.set_timer(self.t)
     lib.safety_rx_hook(packet((0xF5, bytes([0, 0, 0, 0x40, 0, 0, 0, 0]), 0)))  # the brake light off
     # the driver's pedal reaches the panda too (0x55 AccPedal, 0.1 %), not only CarState
     lib.safety_rx_hook(packet(CANPacker(DBC).make_can_msg('PedalandBrake', 0, {'AccPedal': 300 if kwargs.get("gas") else 0})))
     self.n += 1
-    base = FSM2_DRIVE if cam == "active" else FSM2_STANDBY
+    base = fsm2 or (FSM2_DRIVE if cam == "active" else FSM2_STANDBY)
     request = masked(base) if self.n % 5 == 0 else base
-    out = self.drive.step(kwargs.pop("accel", 0.3), request=request, mode=FSM4_ACTIVE,
-                          fsm0=FSM0_ACTIVE if cam == "active" else FSM0_STANDBY, cam_active=cam == "active",
+    fsm0 = self.active_fsm0 if cam == "active" else FSM0_STANDBY
+    fsm0 = fsm0[:4] + bytes([fsm0[4] | (0x5c if self.n % 5 in (1, 3) else 0)]) + fsm0[5:]
+    if self.fsm5 and self.n % 10 == 0:
+      kwargs.setdefault("fsm5", (FSM5_ACTIVE_65 if cam == "active" else FSM5_STANDBY_65)[(self.n // 10) % 2])
+    out = self.drive.step(kwargs.pop("accel", 0.3), request=request, mode=FSM4_ACTIVE, fsm0=fsm0, cam_active=cam == "active",
                           button=BUTTONS_STOCK, stock_buttons=True, ecm=True, ecm3=ecm3, feed_speed=True,
                           v_ego=v, standstill=v < 0.05, brake_hold=hold,
                           brake_msg=BRAKE_MSG_HOLD if hold else BRAKE_MSG_FREE, **kwargs)
@@ -2078,6 +2084,100 @@ def test_takeover_full_cycle(takeover_flags):
   for _ in range(20):
     tko.step(cam="active", v=11., accel=0.5)  # the camera back on: ACC the camera's again, OP still engaged
   assert not cc.c1_tko_scoped and lib.get_controls_allowed()
+
+
+# Handoff 0.33: the takeover's hold in the stock hold's shape. Every OP-owned hold with the camera in standby was dropped by the
+# ECM after 6-15 s (60/65/67/8f), while the camera's own hold ran 102 s (route 77). What the car saw differed in: the 0x160
+# request (0 vs the camera's -1 count), its measured-accel bytes (8f: the moving capture's, frozen), 0x355 byte 0 (8f: 0xCB in
+# the ECM's b9, the camera's own is 0xCF), 0x30 byte 4 (8f: one variant only) and byte 7 bit 4 (all four: 0x9e throughout).
+FSM0_ACTIVE_9E = FSM0_ACTIVE[:7] + bytes([FSM0_ACTIVE[7] | 0x10])  # the camera's last active frame before its standby (8f)
+
+
+def tko_hold_frames(tko, steps, **kwargs):
+  """OP's 0x160 / 0x30 / 0x355 to the car over steps of the takeover's hold (each one tx-validated in Drive.step)"""
+  req, fsm0, fsm5 = [], [], []
+  for _ in range(steps):
+    tko.step(cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4, **kwargs)
+    req += [d for a, d, b in tko.drive.long_sends if a == FSM2 and b == 0]
+    fsm0 += [d for a, d, b in tko.drive.relays if a == FSM0_ID and b == 0]
+    fsm5 += [d for a, d, b in tko.drive.relays if a == FSM5_ID and b == 0]
+  return req, fsm0, fsm5
+
+
+def test_takeover_hold_asks_for_minus_one_count(takeover_flags):
+  # route 77: flag B only, request -1 on both 0x160 types (route 8f sent 0), the stopping bit on
+  tko = Tko()
+  tko_to_hold(tko)
+  req, _, _ = tko_hold_frames(tko, 100)
+  assert {d[0] & 0x80 for d in req} == {0x00, 0x80}
+  assert all(d[0] & 0x08 and not d[2] & 0x20 and d[5] & 0x20 and (d[7] & 0x7F) - 64 == -1 for d in req)
+
+
+@pytest.mark.parametrize("request_counts, ok", [(0, True), (-1, True), (-2, True), (-3, False)])
+def test_panda_hold_request_floor(takeover_flags, request_counts, ok):
+  # volvo_c1.h: flag B alone at a standstill down to VOLVO_C1_HOLD_REQUEST_MIN (-2: 8e's lead hold), not below
+  tko = Tko()
+  tko_to_hold(tko)
+  req, _, _ = tko_hold_frames(tko, 5)
+  for d in req[-2:]:  # one of each type
+    frame = d[:7] + bytes([(d[7] & 0x80) | (64 + request_counts)])
+    assert lib.safety_tx_hook(packet((FSM2, frame, 0))) == ok
+
+
+def test_takeover_measured_accel_stays_live(takeover_flags):
+  # route 8f held -0.9 m/s^2 (the moving capture) through the standstill; the camera's own hold reports ~0 (77: 0x14 0x04)
+  tko = Tko()
+  tko_to_hold(tko)
+  live = FSM2_STANDBY[:3] + bytes([(FSM2_STANDBY[3] & 0xF8) | 0x04, 0x04]) + FSM2_STANDBY[5:]
+  req, _, _ = tko_hold_frames(tko, 50, fsm2=live)
+  assert req and all(d[3] & 0x07 == 0x04 and d[4] == 0x04 for d in req)
+  assert all(d[3] & 0x80 == 0 for d in req)  # the template's bits, never the standby marker of the live frame
+  frozen = req[-1][:4] + FSM2_DRIVE[4:5] + req[-1][5:]  # the template's own measured accel: refused now
+  assert FSM2_DRIVE[4] != 0x04 and not lib.safety_tx_hook(packet((FSM2, frozen, 0)))
+
+
+def test_takeover_fsm5_cf_in_the_ecm_hold_cb_after(takeover_flags):
+  # the camera's own 0x355 goes 0xCB -> 0xCF with the ECM's b9 and back at the resume (8e 475.66 / 484.37); 8f sent 0xCB
+  tko = Tko(fsm5=True)
+  cc = tko.drive.cc
+  tko_to_hold(tko)
+  _, _, held = tko_hold_frames(tko, 300)
+  assert len(held) >= 25 and all(d[0] == 0xCF for d in held)
+  for _ in range(5):
+    tko.step(cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4, cruise_resume=True)
+  after = []
+  for i in range(100):  # the ECM out of its hold, the launch
+    tko.step(cam="standby", v=0.3 + i * 0.02, ecm3=ECM3_ENG, accel=0.3)
+    after += [d for a, d, b in tko.drive.relays if a == FSM5_ID and b == 0]
+  assert cc.c1_tko_scoped and len(after) >= 8 and all(d[0] == 0xCB for d in after)
+  bad = after[-1][:1] + after[-1][1:5] + bytes([0x55 if after[-1][5] == 0xAA else 0xAA]) + after[-1][6:]
+  assert not lib.safety_tx_hook(packet((FSM5_ID, bytes([0xCF]) + bad[1:], 0)))  # 0xCF only in the ECM's hold
+
+
+def test_takeover_hold_fsm0_follows_both_variants_bit4_clear(takeover_flags):
+  # route 8f: both variants captured but the hold sent 0x00 only (1611/1616: _c1_fsm0_hold_src ran twice a frame and its flip
+  # landed on the same template), all 0x9e. Now each hold frame takes the live frame's variant, byte 7 bit 4 cleared
+  tko = Tko(active_fsm0=FSM0_ACTIVE_9E)
+  tko_to_hold(tko)
+  _, fsm0, _ = tko_hold_frames(tko, 500)
+  assert len(fsm0) == 500
+  assert sum(d[4] == 0x5c for d in fsm0) == 200 and sum(d[4] == 0x00 for d in fsm0) == 300  # the camera's 60/40
+  assert all(d[7] == 0x8e and d[3] == 0 for d in fsm0)
+  assert not lib.safety_tx_hook(packet((FSM0_ID, fsm0[-1][:7] + bytes([0x9a]), 0)))  # never the standby status
+
+
+def test_takeover_hold_keeps_the_stock_shape_past_30_s(takeover_flags):
+  # F2's pass mark (> 30 s): 35 s of the hold in the stock hold's shape, every frame accepted, controls and the takeover kept
+  tko = Tko(fsm5=True, active_fsm0=FSM0_ACTIVE_9E)
+  cc = tko.drive.cc
+  tko_to_hold(tko)
+  req, fsm0, fsm5 = tko_hold_frames(tko, 3500)
+  assert cc.c1_fs_stage == 4 and cc.c1_tko_scoped and cc.c1_tko_standby and lib.get_controls_allowed()
+  assert len(req) == 3500 and all((d[7] & 0x7F) - 64 == -1 and d[5] & 0x20 and not d[2] & 0x20 for d in req)
+  assert all(d[3] & 0x07 == FSM2_STANDBY[3] & 0x07 and d[4] == FSM2_STANDBY[4] for d in req)  # live measured accel
+  assert len(fsm0) == 3500 and {d[4] for d in fsm0} == {0x00, 0x5c} and all(d[7] == 0x8e for d in fsm0)
+  assert len(fsm5) >= 340 and all(d[0] == 0xCF for d in fsm5)
+  assert not any(b == 0 and d[7] == 0x10 for s in tko.sent[-3500:] for _, d, b in s)  # no Cancel to the ECM
 
 
 def test_takeover_hold_outlasts_nothing_but_its_bounds(takeover_flags):
@@ -2176,6 +2276,7 @@ def test_gas_while_driving_off_runs_the_exit(takeover_flags):
 FSM0_ACTIVE_00 = bytes.fromhex("b1906f000000639e")  # the camera's active 0x30 toggles byte 4 0x00/0x5c frame to frame
 FSM0_ACTIVE_5C = bytes.fromhex("b1906f005c00639e")
 FSM0_STANDBY_5D = bytes.fromhex("b1906f107c00639a")
+FSM0_STANDBY_20 = bytes.fromhex("b1906f102000639a")  # its other variant
 FSM2_STOP_5D = bytes.fromhex("9000dd534ad001bf")  # the camera's 0x160 at the stop, active (byte 2 bit 1 clear)
 FSM2_STANDBY_5D = bytes.fromhex("9000df5395d001bf")  # ... going to standby: byte 2 bit 1 set (ACC not active)
 
@@ -2183,7 +2284,8 @@ FSM2_STANDBY_5D = bytes.fromhex("9000df5395d001bf")  # ... going to standby: byt
 def test_hold_fsm0_survives_the_byte4_toggle(cmd_stop_flag):
   # OP's single captured active 0x30 had byte 4 0x5c, the panda's (one frame later) 0x00: once the live active frames
   # aged out the panda refused OP's hold frame and the camera's standby 0x30 reached the brake module, which let go.
-  # Every 0x30 OP sends is panda-validated in step(); both byte 4 variants go out, as the camera sends them.
+  # Every 0x30 OP sends is panda-validated in step(); both byte 4 variants go out, in the live standby frame's variant (the
+  # camera's standby keeps alternating, route 8f: 0x20/0x7c), with byte 7 bit 4 cleared (0x9e -> 0x8e, handoff 0.33).
   drive = Drive(param=50)
   double_tap(drive, v_ego=10.)
   for i in range(200):
@@ -2192,11 +2294,11 @@ def test_hold_fsm0_survives_the_byte4_toggle(cmd_stop_flag):
   lib.safety_rx_hook(packet((FSM0_ID, FSM0_ACTIVE_00, 2)))  # the panda's last one: byte 4 0x00
   cmd_step(drive, v_ego=0.5, fsm0=FSM0_STANDBY_5D, cam_active=False)
   held = []
-  for _ in range(300):  # the live active frames are long gone from the panda's store
-    cmd_step(drive, standstill=True, fsm0=FSM0_STANDBY_5D, cam_active=False, brake_hold=True)
+  for i in range(300):  # the live active frames are long gone from the panda's store
+    cmd_step(drive, standstill=True, fsm0=(FSM0_STANDBY_5D, FSM0_STANDBY_20)[i % 2], cam_active=False, brake_hold=True)
     held += fsm0_hold_sent(drive)
   assert drive.cc.c1_fs_stage == 4 and len(held) >= 299
-  assert {d[4] for d in held} == {0x00, 0x5c} and all(d[7] == 0x9e and d[3] == 0 for d in held)
+  assert {d[4] for d in held} == {0x00, 0x5c} and all(d[7] == 0x8e and d[3] == 0 for d in held)
 
 
 def test_hold_request_hides_the_camera_standby_bit(cmd_stop_flag):
@@ -2237,7 +2339,6 @@ def test_cmd_stop_holds_through_a_lead_at_the_standstill(cmd_stop_flag):
 # "fresh" forever. Route 5d's own frames, the camera in standby the whole hold, every OP frame panda-validated in step().
 FSM4_STANDBY_5D = bytes.fromhex("4000000000fcdc00")  # the camera's 0x280 in standby: SpeedTarget 252
 BRAKE_HOLD_5D = bytes.fromhex("fcb1e1000076c000")  # 0x1B0 holding: status 1, hold bit (byte 2 bit 6), pressure 0xb1
-FSM0_STANDBY_20 = bytes.fromhex("b1906f102000639a")
 
 
 @pytest.mark.parametrize("seconds", [12, 60, 190])
@@ -2265,13 +2366,13 @@ def test_hold_stays_at_0_on_a_real_clock(cmd_stop_flag, seconds):
     sent = fsm0_hold_sent(drive)
     car_0x30 += sent
     # what the brake module sees: OP's frames only, all ACC active, none of the camera's standby ones forwarded
-    ok = (lib.get_controls_allowed() and drive.c2_hold and drive.cc.c1_c2 and sent and all(d[7] == 0x9e and d[3] == 0 for d in sent)
+    ok = (lib.get_controls_allowed() and drive.c2_hold and drive.cc.c1_c2 and sent and all(d[7] == 0x8e and d[3] == 0 for d in sent)
           and out[FSM2][2] & 0x02 == 0 and lib.safety_fwd_hook(2, FSM0_ID) == -1 and lib.safety_fwd_hook(2, FSM2) == -1
           and lib.safety_fwd_hook(2, FSM4) == -1 and (i < 150 or drive.cc.c1_fs_stage == 4))
     if not ok:
       flipped.append(i * DT_CTRL)
   assert not flipped, f"hold flipped at {flipped[:5]} s"
-  assert drive.cc.c1_fs_stage == 4 and fs_bits(out) == (True, False, True, 0)  # stopping bit, flag A off, B on, request 0
+  assert drive.cc.c1_fs_stage == 4 and fs_bits(out) == (True, False, True, -1)  # stopping bit, flag A off, B on, request -1
   assert {d[4] for d in car_0x30} == {0x00, 0x5c}  # the active byte-4 toggle, as the camera sends it
   relayed = [d for a, d, b in drive.relays if a == BRAKE_MSGS and b == 2]
   assert relayed and relayed[-1][2] & 0x40 == 0  # the camera never sees the brake module holding
@@ -2563,7 +2664,9 @@ def held_with_fsm5(drive, tick, tick5, ecm3=ECM3_ENGAGED_60, seconds=5):
   assert not fsm5_sent(drive)  # not above the full-stop speed
   tick(v_ego=0.5, ecm3=ecm3, fsm5=FSM5_ACTIVE_65[0])
   sent += fsm5_sent(drive)
-  assert drive.cc.c1_fs_stage >= 2 and sent == [FSM5_ACTIVE_65[1]]  # from OP's stopping frames on, the other byte 5
+  # from OP's stopping frames on, the other byte 5; byte 0 0xCF while the ECM holds (b9), as the active camera's own
+  b0 = 0xCF if ecm3[0] & 0x10 else 0xCB
+  assert drive.cc.c1_fs_stage >= 2 and sent == [bytes([b0]) + FSM5_ACTIVE_65[1][1:]]
   tick5(FSM5_STANDBY_65, v_ego=0.5, fsm0=FSM0_STANDBY, cam_active=False, ecm3=ecm3)
   sent += fsm5_sent(drive)
   for _ in range(seconds * 100):
@@ -2582,7 +2685,7 @@ def test_fsm5_active_replay_through_the_stop_and_hold(cmd_stop_flag):
   tick = clock(drive)
   sent = held_with_fsm5(drive, tick, fsm5_clock(tick))
   assert len(sent) >= 50  # 10 Hz over 5 s, the camera's cadence
-  assert all(d[0] == 0xCB and d[1:5] == bytes.fromhex("2f000808") and d[6:] == bytes.fromhex("2000") for d in sent)
+  assert all(d[0] == 0xCF and d[1:5] == bytes.fromhex("2f000808") and d[6:] == bytes.fromhex("2000") for d in sent)  # b9
   assert all(d[5] in (0x55, 0xAA) for d in sent)
   assert all(a[5] != b[5] for a, b in zip(sent, sent[1:], strict=False))  # strictly alternating
 
@@ -2615,7 +2718,7 @@ def test_fsm5_replayed_in_the_ecm_exit(cmd_stop_flag):
     assert not lib.get_controls_allowed() and drive.cc.c1_ecm_exit_frame is not None
     sent += fsm5_sent(drive)  # without controls, tx-validated in step()
     assert lib.safety_fwd_hook(2, FSM5_ID) == -1
-  assert len(sent) == 3 and all(d[0] == 0xCB for d in sent)
+  assert len(sent) == 3 and all(d[0] == 0xCF for d in sent)  # the ECM still in its b9 hold
   tick5(FSM5_STANDBY_65, gas=True, long_active=False, enabled=False, ecm3=ECM3_DROPPED_60, **standby)
   assert drive.cc.c1_ecm_exit_frame is None and not fsm5_sent(drive)
   assert lib.safety_fwd_hook(2, FSM5_ID) != -1
@@ -2959,5 +3062,6 @@ def test_fsm0_template_variant_expires_after_200_s():
   cc.c1_tpl_fsm0s_frame[False] -= 1
   cc._c1_tpl_hygiene(enabled)
   assert set(cc.c1_tpl_fsm0s) == {True} and set(cc.c1_tpl_fsm0s_frame) == {True}
-  assert cc._c1_fsm0_hold_src(SimpleNamespace(c1_fsm0_frames=[{}, {}])) == [cc.c1_tpl_fsm0s[True]] * 2
+  live = [{"Byte_4_b6_0": 0x00}, {"Byte_4_b6_0": 0x5c}]  # the 0x00 variant gone: both live variants get the 0x5c one
+  assert cc._c1_fsm0_hold_src(SimpleNamespace(c1_fsm0_frames=live)) == [cc.c1_tpl_fsm0s[True]] * 2
   assert CarControllerParams.C1_TPL_MAX_FRAMES * DT_CTRL == 200.

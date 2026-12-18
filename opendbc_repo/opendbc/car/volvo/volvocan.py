@@ -161,8 +161,11 @@ def create_c1_fsm5_active(packer, stock: dict, active_b0: int, parity: int):
 
 
 def create_c1_fsm0_hold(packer, stock: dict):
-  """Phase C2: the camera's standby 0x30 for the car with ACCStatusActive set and its cancel reason cleared (volvo_c1.h)."""
-  values = {**stock, "ACCStatusActive": 1, "Byte_3_b7_2": 0, "FCWSomething": 0}
+  """Phase C2: the camera's standby 0x30 for the car with ACCStatusActive set and its cancel reason cleared (volvo_c1.h).
+  Byte 7 bit 4 (Byte_7_b7_3 0x02) is cleared too: the camera shows it only around its stop (route 77's hold: 5.2 s after the
+  ECM's b9, then 87 s clear), and every OP hold that replayed it throughout (0x9e, 60/65/67/8f) was dropped after 6-15 s."""
+  values = {**stock, "ACCStatusActive": 1, "Byte_3_b7_2": 0, "FCWSomething": 0,
+            "Byte_7_b7_3": int(stock["Byte_7_b7_3"]) & ~0x02}
   return packer.make_can_msg("FSM0", 0, values)
 
 

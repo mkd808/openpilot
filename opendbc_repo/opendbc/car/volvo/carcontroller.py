@@ -83,8 +83,8 @@ class CarController(CarControllerBase):
     self.c1_tpl_fsm0 = None  # the camera's last clean ACTIVE 0x30 (route 57: the hold frame synthesized from the live frame
     #                          carried byte4=0x5c (standby) when the camera dropped out -> the BCM let go; replay the active one
     self.c1_tpl_fsm0s_frame = {}  # the frame each c1_tpl_fsm0s variant was last captured (C1_TPL_MAX_FRAMES)
-    self.c1_tpl_fsm0s = {}  # one per byte 4 variant (it toggles 0x00/0x5c while active), replayed alternately as the camera
-    self.c1_fsm0_flip = 0  # does; volvo_c1.h keeps one of each (route 5d: OP's one frame wasn't the panda's -> refused)
+    self.c1_tpl_fsm0s = {}  # one per byte 4 variant (it toggles 0x00/0x5c while active), replayed in the live frame's variant
+    # (_c1_fsm0_hold_src); volvo_c1.h keeps one of each (route 5d: OP's one frame wasn't the panda's -> refused)
     self.c1_resync_frame = None  # eucd_p3: the frame a scoped stop drove off, within which OP re-engages the camera
     self.c1_resync_set = 0  # the Set burst to the camera, frames left
     # c1v40noaeb takeover (C1_OP_TAKEOVER_FLAG, param 114): the panda allows it only with the C1_TAKEOVER flag
@@ -1015,7 +1015,10 @@ class CarController(CarControllerBase):
       # the takeover: the captured active templates instead of the camera's standby frames, one per live frame of the same
       # type so the 50 Hz cadence and the every-5th masked copy carry on (a type never captured: no frame, the panda would
       # refuse it)
-      request_frames = [self.c1_tpl_160s[int(f["Byte_0"]) & 0x80] for f in request_frames if int(f["Byte_0"]) & 0x80 in self.c1_tpl_160s]
+      # ACC_MeasuredAccel (the camera's measured-accel feedback) stays live: route 8f held the moving capture's -0.9 m/s^2
+      # through a 15 s standstill (volvo_c1.h volvo_c1_tko_measured_live)
+      request_frames = [{**self.c1_tpl_160s[int(f["Byte_0"]) & 0x80], "ACC_MeasuredAccel": f["ACC_MeasuredAccel"]}
+                        for f in request_frames if int(f["Byte_0"]) & 0x80 in self.c1_tpl_160s]
       mode_frames = [self.c1_tpl_280] * len(mode_frames) if self.c1_tpl_280 is not None else []
     plan = getattr(CC.hudControl, 'planAccel', None)
     self.c1_want = CC.actuators.accel if plan is None else max(CC.actuators.accel, float(plan) - CCP.C1_PLAN_WINDUP_MARGIN)
@@ -1292,7 +1295,8 @@ class CarController(CarControllerBase):
       # OP eases to the normal hold sequence (request 0, flag A off).
       clamp = (s in (2, 3, 4) and not self.c1_no_clamp and not bool(getattr(CS, "c1_brake_hold", False)) and
                CS.out.vEgo > CCP.C1_FULLSTOP_CLAMP_RELEASE)
-      accel = CCP.C1_FULLSTOP_CLAMP_ACCEL if clamp else {2: CCP.C1_FULLSTOP_STOP_ACCEL, 5: CCP.C1_FULLSTOP_FALLBACK_ACCEL}.get(s, 0.)
+      accel = CCP.C1_FULLSTOP_CLAMP_ACCEL if clamp else {2: CCP.C1_FULLSTOP_STOP_ACCEL, 4: CCP.C1_FULLSTOP_HOLD_ACCEL,
+                                                          5: CCP.C1_FULLSTOP_FALLBACK_ACCEL}.get(s, 0.)
       flag_a = clamp or s in (2, 5) or (s == 3 and since < CCP.C1_FULLSTOP_FLAG_A_FRAMES)
       self.c1_accel, self.c1_long_mode, self.c1_bt_flags = accel, LongMode.BRAKE, True
       self.c1_bt_relay_until = self.frame + CCP.C1_BRAKE_TEST_RELAY_TAIL_FRAMES
@@ -1666,9 +1670,12 @@ class CarController(CarControllerBase):
 
   def _c1_fsm5_active(self, CS) -> list:
     """FSM5 active replay: one 0x355 per camera frame (its 10 Hz cadence) with the captured active byte 0 and byte 5
-    alternating 0x55/0xAA, only while the ECM has ACC engaged; once it drops, the camera's own 0x355 follows as in stock."""
+    alternating 0x55/0xAA, only while the ECM has ACC engaged; once it drops, the camera's own 0x355 follows as in stock.
+    In the ECM's hold (b9) byte 0 carries bit 2 (0xCF), as the active camera's own does from the b9 to the resume (8e 475.66 /
+    484.37, route 77)."""
     if not self.c1_ecm_engaged or self.c1_tpl_fsm5_b0 is None:
       return []
+    b0 = self.c1_tpl_fsm5_b0 | (0x04 if self.c1_ecm_hold else 0)
     out = []
     for f in getattr(CS, "c1_fsm5_frames", []):
       recent = self.c1_fsm5_frame is not None and self.frame - self.c1_fsm5_frame <= CarControllerParams.C1_FSM5_PARITY_FRAMES
@@ -1676,7 +1683,7 @@ class CarController(CarControllerBase):
       last = self.c1_fsm5_parity if recent else int(f["NEW_SIGNAL_5"])
       self.c1_fsm5_parity = 0xAA if last == 0x55 else 0x55
       self.c1_fsm5_frame = self.frame
-      out.append(create_c1_fsm5_active(self.packer, f, self.c1_tpl_fsm5_b0, self.c1_fsm5_parity))
+      out.append(create_c1_fsm5_active(self.packer, f, b0, self.c1_fsm5_parity))
     return out
 
   def _c1_tpl_hygiene(self, CS) -> None:
@@ -1693,17 +1700,14 @@ class CarController(CarControllerBase):
       del self.c1_tpl_fsm0s[k], self.c1_tpl_fsm0s_frame[k]
 
   def _c1_fsm0_hold_src(self, CS) -> list:
-    """The captured clean active 0x30s for the hold, one per live frame (the camera's cadence), alternating the byte 4
-    variants as the camera does; the live frames only if nothing was captured."""
+    """The captured clean active 0x30s for the hold, one per live frame (the camera's cadence), each in the live frame's byte 4
+    variant (0x00 or 0x5c, the standby's 0x20 bit aside), so the car sees the camera's own 60/40 alternation; the other variant
+    if only one was captured, the live frames if none. Stateless: in a stop it runs twice a frame (the full-stop block, then
+    the takeover's), and a flip advanced per call sent route 8f's 15 s hold a single variant."""
     live = getattr(CS, "c1_fsm0_frames", [])
-    tpls = [self.c1_tpl_fsm0s[k] for k in sorted(self.c1_tpl_fsm0s)]
-    if not tpls:
+    if not self.c1_tpl_fsm0s:
       return [self.c1_tpl_fsm0] * len(live) if self.c1_tpl_fsm0 is not None else live
-    out = []
-    for _ in live:
-      self.c1_fsm0_flip = (self.c1_fsm0_flip + 1) % len(tpls)
-      out.append(tpls[self.c1_fsm0_flip])
-    return out
+    return [self.c1_tpl_fsm0s.get((int(f["Byte_4_b6_0"]) & ~0x20) != 0, next(iter(self.c1_tpl_fsm0s.values()))) for f in live]
 
   def _c1_takeover(self, CC, CS, sends):
     """The takeover (C1_OP_TAKEOVER_FLAG, param 114, c1v40noaeb): from OP's stop approach below C1_SCOPED_ENTER_SPEED the

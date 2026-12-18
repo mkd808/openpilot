@@ -234,6 +234,9 @@ static uint8_t volvo_c1_aol_permission(void) {
 // Step 2c stage 1 (v40op2c): -28 counts (-2.24), the brake table's -2.2 request for -2.0 actual, the deepest test.
 #define VOLVO_C1_BRAKE_TEST_REQUEST_MIN (-28)
 #define VOLVO_C1_FULLSTOP_KPH 5.0f   // Phase C: OP's stopping bit only below this
+// the hold's request with flag B only (the standstill): the camera's own holds send -1 (route 77, 102 s, no lead) or -2 counts
+// (8e, a lead), never 0; every OP hold that sent exactly 0 was dropped by the ECM after 6-15 s (60/65/67/8f, handoff 0.31)
+#define VOLVO_C1_HOLD_REQUEST_MIN (-2)
 // OP's braking target (0x280 byte 5) is never below the current speed less this (the car code sends start speed - 15;
 // 2 km/h margin for speed jitter), so a bug can't send the camera's hard-stop target of 0-2
 #define VOLVO_C1_BRAKE_TARGET_MAX_DROP_KPH 17
@@ -413,7 +416,20 @@ static bool volvo_c1_tko_tpl_fresh(const VolvoC1CamFrames *frames, uint8_t i) {
 
 // a 0x160 in the takeover: a fresh template of the same type with only the request (byte 7 bits 6-0), the hydraulic flags
 // (byte 2/5 bit 5) and the stopping bit (byte 0 bit 3, the caller's fullstop rule) OP's; the standby markers (byte 2 bit 1,
-// byte 3 bit 7) stay the template's, which never has them
+// byte 3 bit 7) stay the template's, which never has them. ACC_MeasuredAccel (byte 3 bits 2-0 + byte 4, the camera's
+// measured-accel feedback) is the camera's live value from one of its recent frames, never the template's: route 8f held
+// the moving capture's -0.9 m/s^2 frozen through a 15 s standstill, while the camera's own holds report ~0 (route 77)
+static bool volvo_c1_tko_measured_live(const CANPacket_t *msg) {
+  bool ok = false;
+  for (uint8_t i = 0U; i < VOLVO_C1_CAM_FRAMES; i++) {
+    if (volvo_c1_cam_frame_fresh(&volvo_c1_cam_request, i)) {
+      const uint8_t *cam = volvo_c1_cam_request.data[i];
+      ok = ok || (((msg->data[3] & 0x07U) == (cam[3] & 0x07U)) && (msg->data[4] == cam[4]));
+    }
+  }
+  return ok;
+}
+
 static bool volvo_c1_tko_request_ok(const CANPacket_t *msg) {
   const VolvoC1CamFrames *frames = ((msg->data[0] & 0x80U) != 0U) ? &volvo_c1_tko_tpl_req : &volvo_c1_tko_tpl_req_masked;
   bool ok = false;
@@ -422,13 +438,14 @@ static bool volvo_c1_tko_request_ok(const CANPacket_t *msg) {
       const uint8_t *tpl = frames->data[i];
       bool same = (msg->data[7] & 0x80U) == (tpl[7] & 0x80U);
       for (uint8_t byte = 0U; byte < 7U; byte++) {
-        const uint8_t keep = (byte == 0U) ? 0xF7U : (((byte == 2U) || (byte == 5U)) ? 0xDFU : 0xFFU);
+        const uint8_t keep = (byte == 0U) ? 0xF7U : (((byte == 2U) || (byte == 5U)) ? 0xDFU : (byte == 3U) ? 0xF8U :
+                             (byte == 4U) ? 0x00U : 0xFFU);
         same = same && ((msg->data[byte] & keep) == (tpl[byte] & keep));
       }
       ok = ok || same;
     }
   }
-  return ok;
+  return ok && volvo_c1_tko_measured_live(msg);
 }
 
 // a 0x280 in the takeover: a fresh template with only the mode (byte 6 bits 1-0) and traction (byte 7) OP's, and in brake
@@ -459,12 +476,12 @@ static bool volvo_c1_acc_request_tx_ok(const CANPacket_t *msg) {
   const bool op_brake_b = (msg->data[5] & 0x20U) != 0U;
   // Phase C full stop (with the brake test permission): below VOLVO_C1_FULLSTOP_KPH OP may set the camera's "stopping" bit
   // (byte 0 bit 3, set by the camera itself ~1.5 s before its own standstill) with flag B on and a request at or below 0;
-  // at a standstill it may then drop flag A and keep B with a zero request, the camera's hold pattern (route 00000035:
-  // 0x1B0 then shows the brake hold). Nothing else in byte 0 may differ from the camera's.
+  // at a standstill it may then drop flag A and keep B with a request of 0 down to VOLVO_C1_HOLD_REQUEST_MIN, the camera's hold
+  // pattern (route 00000035: 0x1B0 then shows the brake hold). Nothing else in byte 0 may differ from the camera's.
   const bool stopping_bit = (msg->data[0] & 0x08U) != 0U;
   const bool fullstop_ok = volvo_c1_brake_test && stopping_bit && op_brake_b && (request <= 0) &&
                            (vehicle_speed.max < (VOLVO_C1_FULLSTOP_KPH * VEHICLE_SPEED_FACTOR / 3.6f));
-  const bool hold_flags = fullstop_ok && !op_brake && !vehicle_moving && (request == 0);
+  const bool hold_flags = fullstop_ok && !op_brake && !vehicle_moving && (request >= VOLVO_C1_HOLD_REQUEST_MIN);
   const bool brake_ok = ((op_brake == op_brake_b) && (!op_brake || (volvo_c1_brake_test && (request <= 0)))) || hold_flags;
   const bool in_limits = (request >= request_min) && (request <= VOLVO_C1_LONG_REQUEST_MAX) && brake_ok;
   // without the brake test the flags are part of the camera's bytes OP must copy
@@ -930,8 +947,12 @@ static void volvo_c1_tko_update(void) {
 // (byte 3) cleared
 static bool volvo_c1_fsm0_frame_match(const CANPacket_t *msg, const uint8_t *cam) {
   // OP's hold frame = a camera ACTIVE 0x30 (byte 7 bit 1 on) with ACCStatusActive (bit 2) set and the cancel reason
-  // (byte 3) cleared; every other byte identical, so it carries the active byte 4 = 0, not the standby 0x5c
-  bool same = (msg->data[3] == 0U) && (msg->data[7] == (cam[7] | 0x04U)) && ((cam[7] & 0x02U) != 0U);
+  // (byte 3) cleared; every other byte identical, so it carries the active byte 4 = 0, not the standby 0x5c. Byte 7 bit 4
+  // may be cleared, never set: the camera shows it (0x9e/0x9f) around its stop for ~1-5 s and holds with it clear (route 77:
+  // 5.2 s after the ECM's b9, then 87 s clear), while the captured frame is often its last one before standby (0x9e) and
+  // every OP hold that replayed it for the whole hold was dropped after 6-15 s (60/65/67/8f)
+  const uint8_t b7 = cam[7] | 0x04U;
+  bool same = (msg->data[3] == 0U) && ((msg->data[7] == b7) || (msg->data[7] == (b7 & 0xEFU))) && ((cam[7] & 0x02U) != 0U);
   for (uint8_t byte = 0U; byte < 7U; byte++) {
     same = same && ((byte == 3U) || (msg->data[byte] == cam[byte]));
   }
@@ -1028,10 +1049,13 @@ static bool volvo_c1_fsm5_mask_on(void) {
 }
 
 // the FSM5 active replay's 0x355: one of the camera's recent frames with byte 0 = its last active byte 0 (bit 2 clear) and
-// byte 5 = 0x55/0xAA, the other one than OP's previous copy; every other byte the camera's
+// byte 5 = 0x55/0xAA, the other one than OP's previous copy; every other byte the camera's. While the ECM holds (0x145 byte 0
+// bit 4, b9) byte 0 may carry bit 2 as well: the active camera itself goes 0xCB -> 0xCF within 30 ms of the ECM's b9 and back
+// at the resume (8e 475.66 / 484.37; route 77's 102 s hold is 0xCF throughout), so 0xCB in a b9 hold is OP's invention
 static bool volvo_c1_fsm5_tx_ok(const CANPacket_t *msg) {
-  const bool active_b0 = volvo_c1_recent(volvo_c1_fsm5_active_valid, volvo_c1_fsm5_active_ts, VOLVO_C1_C2_MAX_US) &&
-                         (msg->data[0] == volvo_c1_fsm5_active_b0);
+  const bool b0_ok = (msg->data[0] == volvo_c1_fsm5_active_b0) ||
+                     (volvo_c1_ecm_hold() && (msg->data[0] == (volvo_c1_fsm5_active_b0 | 0x04U)));
+  const bool active_b0 = volvo_c1_recent(volvo_c1_fsm5_active_valid, volvo_c1_fsm5_active_ts, VOLVO_C1_C2_MAX_US) && b0_ok;
   const bool parity = ((msg->data[5] == VOLVO_C1_FSM5_PARITY_A) || (msg->data[5] == VOLVO_C1_FSM5_PARITY_B)) &&
                       (!volvo_c1_recent(volvo_c1_fsm5_sent, volvo_c1_fsm5_ts, VOLVO_C1_FSM5_MAX_GAP_US) ||
                        (msg->data[5] != volvo_c1_fsm5_parity));

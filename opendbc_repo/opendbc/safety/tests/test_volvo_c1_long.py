@@ -697,6 +697,19 @@ class TestVolvoC1Hold(unittest.TestCase):
     self._cam(FSM0_STANDBY)
     self.assertTrue(lib.get_controls_allowed())
 
+  def test_fsm0_byte7_bit4_cleared_never_set(self):
+    # handoff 0.33: the captured active 0x30 is often the camera's last before standby (0x9e: byte 7 bit 4); OP may clear it
+    active_9e = FSM0_ACTIVE[:7] + bytes([0x9e])
+    for _ in range(5):  # the camera's 0x9e frames fill the live store: setUp's 0x8e is gone from it
+      self._cam(active_9e)
+    self._hold()
+    self.assertTrue(self._tx(FSM0, active_9e))
+    self.assertTrue(self._tx(FSM0, FSM0_ACTIVE))  # 0x8e: cleared
+    TestVolvoC1Hold.setUp(self)  # captured 0x8e: never set by OP
+    self._hold()
+    self.assertTrue(self._tx(FSM0, FSM0_ACTIVE))
+    self.assertFalse(self._tx(FSM0, active_9e))
+
   def _keep_sending(self):
     lib.safety_rx_hook(packet((ACC_REQUEST, REQUEST, 2)))  # the camera keeps sending in standby
     self.assertTrue(self._tx(ACC_REQUEST, stopping(REQUEST, 0, 1, 0)))
@@ -1104,12 +1117,24 @@ class TestVolvoC1Fsm5Replay(unittest.TestCase):
 
   def test_only_the_active_byte0(self):
     self._hold()
+    self._ecm(ECM3_RELEASED)  # the ECM engaged, out of its hold
     self._fsm5()
-    self.assertFalse(self._tx(FSM5, FSM5_STANDBY[:5] + bytes([0xAA]) + FSM5_STANDBY[6:]))  # never the standby 0xCF
+    self.assertFalse(self._tx(FSM5, FSM5_STANDBY[:5] + bytes([0xAA]) + FSM5_STANDBY[6:]))  # the standby 0xCF: not outside b9
     self.assertFalse(self._tx(FSM5, bytes([0xC0]) + FSM5_REPLAY_A[1:]))
     self.assertFalse(self._tx(FSM5, FSM5_REPLAY_A[:2] + bytes([0x05]) + FSM5_REPLAY_A[3:]))  # the camera's speed unchanged
     self.assertFalse(self._tx(FSM5, FSM5_REPLAY_A[:4] + bytes([0x0A]) + FSM5_REPLAY_A[5:]))  # and its road sign
     self.assertTrue(self._tx(FSM5, FSM5_REPLAY_A))
+
+  def test_cf_only_in_the_ecm_hold(self):
+    # handoff 0.33: the active camera's own 0x355 reads 0xCF from the ECM's b9 to the resume (route 77, 8e 475.66 / 484.37)
+    self._hold()
+    self._fsm5()
+    self.assertTrue(self._tx(FSM5, bytes([0xCF]) + FSM5_REPLAY_A[1:]))  # ECM3_ENGAGED is the b9 hold
+    self.assertFalse(self._tx(FSM5, bytes([0xC7]) + FSM5_REPLAY_B[1:]))  # only bit 2 on top of the active byte 0
+    self._ecm(ECM3_RELEASED)
+    self._fsm5()
+    self.assertFalse(self._tx(FSM5, bytes([0xCF]) + FSM5_REPLAY_B[1:]))
+    self.assertTrue(self._tx(FSM5, FSM5_REPLAY_B))
 
   def test_needs_a_captured_active_frame(self):
     TestVolvoC1Hold.setUp(self)  # a fresh drive: no 0x355 seen while the camera was active

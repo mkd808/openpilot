@@ -214,6 +214,10 @@ class CarControllerParams:
   C1_FULLSTOP_HOLD_WAIT_FRAMES = 80  # with FLAG_A within openpilot's 2 s controls-mismatch tolerance
   C1_FULLSTOP_CREEP = 1 * CV.KPH_TO_MS
   C1_FULLSTOP_FALLBACK_ACCEL = -1.5
+  # the latched hold (stage 4) asks for -1 count with flag B, as the camera's own holds do (route 77: 102 s; 8e with a lead -2);
+  # every OP hold that asked for exactly 0 was dropped by the ECM after 6-15 s (60/65/67/8f, handoff 0.31). volvo_c1.h
+  # VOLVO_C1_HOLD_REQUEST_MIN
+  C1_FULLSTOP_HOLD_ACCEL = -0.08
   # Route 00000040 (stops at 92.4 s and 137.1 s): OP stopped the car and the hold came on, but 0.6 s after the standstill
   # the camera faulted (0x30 byte 3 0x10, as at the roundabout): it won't keep a stop it didn't command. Phase C2 (as the
   # V60 port's no-target stop): at the standstill OP cancels the camera only (bus 2), and once it shows standby OP tells
