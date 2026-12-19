@@ -422,6 +422,11 @@ class CarControllerParams:
   C1_PRESS_GAS_MAX_FRAMES = int(4.0 / DT_CTRL)
   C1_PRESS_GAS_MOVING = 0.3  # m/s
   C1_PRESS_GAS_ALERT_FILE = "/dev/shm/volvo_c1_press_gas"
+  # hold diagnostics (carcontroller _c1_hold_diag, logging only): a rise of the BCM's hold pressure (0x1B0 BrakePress0) this
+  # far above its settled level, C1_HOLD_DIAG_SETTLE_FRAMES into the hold (route 92: holds flat at 0x70-0x8f, the pedal's
+  # ramp +30-50 per 20 ms)
+  C1_HOLD_DIAG_SETTLE_FRAMES = int(1.0 / DT_CTRL)
+  C1_HOLD_DIAG_RISE = 48
   # FSM5 active replay: OP keeps its own 0x355 byte 5 alternation (0x55/0xAA) for this long after its last copy, longer than the
   # panda's VOLVO_C1_FSM5_MAX_GAP_US (0.25 s), so a copy the panda checks against OP's previous one always alternates
   C1_FSM5_PARITY_FRAMES = 100

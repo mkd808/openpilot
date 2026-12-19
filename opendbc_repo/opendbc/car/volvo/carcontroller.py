@@ -105,6 +105,12 @@ class CarController(CarControllerBase):
     self.c1_tko_cancel_first = None  # the takeover's first camera-only Cancel press (C1_TKO_C3_DELAY_FRAMES)
     self.c1_tko_cancel_frame = None  # the current press (C1_TKO_CANCEL_FRAMES, C1_TKO_CANCEL_RETRY_FRAMES)
     self.c1_tko_c3 = False  # the camera shown the ECM's standby before its drop (handoff 0.34)
+    self.c1_tko_stop_guard = False  # the takeover's stop carried on by _c1_op_brake_allowed's no-coast rule (logged once)
+    self.c1_tko_go_driver = False  # c1_tko_go_frame came from the driver's own Resume press (handoff 0.38)
+    self.c1_hd_light = False  # hold diagnostics (_c1_hold_diag): the brake light's last state in the hold
+    self.c1_hd_base = None  # the hold's settled 0x1B0 pressure (BrakePress0), None outside a hold
+    self.c1_hd_rise = False  # a pressure rise already logged in this hold
+    self.c1_hd_frame = None  # the hold's start
     self.c1_c2_end = None  # the frame the reported hold ends after the stage machine let go
     self.c1_c2_failed = False  # stage 5 came after the camera's standby: nothing more to send
     self.c1_c3_frame = None  # the last frame OP sent the camera C3's masked ECM frames in a stop (starts the C3 tail)
@@ -350,6 +356,11 @@ class CarController(CarControllerBase):
       request = green
     elif self.c1_tko_scoped and self.c1_tko_standby:
       # the takeover's own hold: Resume Assist's (the lead moved) or the green light's request, once the hold is settled
+      if at_hold and self._c1_resume_pressed(CS) and self._c1_tko_resume_ready(CC, CS, driver=True):
+        # the driver's own Resume (handoff 0.38, route 92: it only showed "Press Gas"): the press already reaches the ECM on
+        # the car side, so no burst; the launch follows the ECM's release (b9 -> a1, routes 92: +71-73 ms) as for OP's
+        self.c1_tko_go_frame, self.c1_tko_go_driver = self.frame, True
+        carlog.warning(f"volvo_c1_tko resume driver after {(self.frame - self.c1_fs_frame) * DT_CTRL:.2f} s held")
       at_hold = at_hold and self._c1_tko_resume_ready(CC, CS)
       request = bool(CC.cruiseControl.resume)
     if not at_hold:
@@ -381,14 +392,15 @@ class CarController(CarControllerBase):
         can_sends.append(create_c1_resume(self.packer, frame, bus=2))
       self.c1_resume_frames -= 1
 
-  def _c1_tko_resume_ready(self, CC, CS) -> bool:
+  def _c1_tko_resume_ready(self, CC, CS, driver=False) -> bool:
     """OP's Resume in the takeover's hold (volvo_c1.h volvo_c1_tko_resume_ok + volvo_c1_resume_allowed): holding (stage 4)
     C1_TKO_RESUME_MIN_FRAMES, the ECM engaged and in its hold (b9/ff), the brake light off C1_TKO_LIGHT_OFF_FRAMES, and the
-    planner not stopping for a sign or a light (Resume Assist's lead may leave a red light or a stop sign behind it)."""
+    planner not stopping for a sign or a light (Resume Assist's lead may leave a red light or a stop sign behind it). The
+    driver's own press is the driver's call at a sign or a light: without the planner's stop condition."""
     CCP = CarControllerParams
     light_off = self.c1_tko_light_frame is None or self.frame - self.c1_tko_light_frame > CCP.C1_TKO_LIGHT_OFF_FRAMES
     return (self.c1_fs_stage == 4 and self.frame - self.c1_fs_frame >= CCP.C1_TKO_RESUME_MIN_FRAMES and self.c1_ecm_engaged and
-            self.c1_ecm_hold and light_off and not CC.hudControl.stopBraking and self.c1_tko_go_frame is None)
+            self.c1_ecm_hold and light_off and (driver or not CC.hudControl.stopBraking) and self.c1_tko_go_frame is None)
 
   @staticmethod
   def _c1_green_request() -> bool:
@@ -558,6 +570,16 @@ class CarController(CarControllerBase):
     if self.c1_cmd_stop and not CC.hudControl.leadVisible:
       self.c1_ob_stop = True  # commanded stop (LKA double-tap): brake as if the planner commanded a firm stop
       return True
+    if self.c1_fs_stage in (1, 2) and self.c1_tko_scoped and self.c1_tko_standby:
+      # never coast with the FSM (its AEB) in standby: the takeover's stop brakes on to the standstill whatever the planner's
+      # stop or lead signal does (route 92 at 241.3 s: the stop dropped at 14.3 km/h, 9.7 km/h towards a stationary object).
+      # The planner's want still counts when it is firmer (a lead); the pedals end it (and the takeover) above
+      if not (lead or stop) and not self.c1_tko_stop_guard:
+        carlog.warning(f"volvo_c1_tko stop carries on at {CS.out.vEgo * 3.6:.1f} km/h: the camera is in standby, no coasting")
+      self.c1_tko_stop_guard = not (lead or stop)
+      self.c1_ob_stop = True
+      return True
+    self.c1_tko_stop_guard = False
     return bool(lead or stop)
 
   def _c1_deepen(self, CC, CS, cam_braking: bool) -> None:
@@ -767,17 +789,56 @@ class CarController(CarControllerBase):
         self._c1_alert_file(CCP.C1_PRESS_GAS_ALERT_FILE, False)
       return
     window = self.c1_pa_state in ("prep", "release", "drive")
-    if pressed and CC.enabled and CS.out.standstill and hold and not window:
+    # the takeover's hold: the driver's Resume starts OP's launch (_c1_resume_buttons, handoff 0.38), no cue meanwhile; if the
+    # ECM keeps its hold the release timeout raises the cue (_c1_fullstop)
+    tko = self.c1_tko_scoped and self.c1_tko_standby
+    if pressed and CC.enabled and CS.out.standstill and hold and not window and not tko:
       self.c1_pg_resume_frame = self.frame
     if self.c1_pg_resume_frame is None:
       return
-    if CS.out.gasPressed or moving or not hold or window:
+    if CS.out.gasPressed or moving or not hold or window or tko:
       self.c1_pg_resume_frame = None  # it let go (stock, with the camera's target) or the driver went
     elif self.frame - self.c1_pg_resume_frame >= CCP.C1_PRESS_GAS_DELAY_FRAMES:
       carlog.warning(f"volvo_c1_press_gas start: Resume {(self.frame - self.c1_pg_resume_frame) * DT_CTRL:.2f} s ago, the hold "
                      f"still latched, no pull-away window (state {self.c1_pa_state})")
       self.c1_pg_resume_frame, self.c1_pg_frame = None, self.frame
       self._c1_alert_file(CCP.C1_PRESS_GAS_ALERT_FILE, True)
+
+  def _c1_hold_diag(self, CS) -> None:
+    """Hold diagnostics (logging only, handoff 0.38): in a BCM hold (0x1B0 BrakeHold) a carlog line for each brake light edge
+    (0x0F5) and for the first pressure rise (BrakePress0 C1_HOLD_DIAG_RISE above the hold's settled level), with the ECM's
+    state. CarState's brakePressed can't tell the driver's pedal there: volvo_c1_acc_owns_brake masks the pressure bits in
+    a hold and for 1 s after (route 92: hold #2's end, and route 8f's "self re-squeeze", read as late or absent pedals)."""
+    CCP = CarControllerParams
+    hold = bool(getattr(CS, "c1_brake_hold", False))
+    light = bool(getattr(CS, "c1_brake_light", False))
+    p0 = int(getattr(CS, "c1_brake_pressure", 0))
+    if not hold:
+      if self.c1_hd_frame is not None:
+        carlog.warning(f"volvo_c1_hold end after {(self.frame - self.c1_hd_frame) * DT_CTRL:.2f} s: p0 {p0}, light {int(light)}, "
+                       f"ECM {'b9' if self.c1_ecm_hold else 'a1'}/{'ff' if self.c1_ecm_engaged else 'fe'}")
+      self.c1_hd_frame = self.c1_hd_base = None
+      self.c1_hd_rise = False
+      self.c1_hd_light = light
+      return
+    if self.c1_hd_frame is None:
+      self.c1_hd_frame, self.c1_hd_light = self.frame, light
+    held = (self.frame - self.c1_hd_frame) * DT_CTRL
+    ecm = f"ECM {'b9' if self.c1_ecm_hold else 'a1'}/{'ff' if self.c1_ecm_engaged else 'fe'}"
+    if light != self.c1_hd_light:
+      self.c1_hd_light = light
+      carlog.warning(f"volvo_c1_hold brake light {'on' if light else 'off'} at {held:.2f} s held: p0 {p0} "
+                     f"(settled {self.c1_hd_base}), {ecm}{', after the pressure rise' if self.c1_hd_rise else ''}")
+    if self.frame - self.c1_hd_frame < CCP.C1_HOLD_DIAG_SETTLE_FRAMES:
+      return
+    if self.c1_hd_base is None:
+      self.c1_hd_base = p0
+    elif not self.c1_hd_rise and p0 > self.c1_hd_base + CCP.C1_HOLD_DIAG_RISE:
+      self.c1_hd_rise = True
+      carlog.warning(f"volvo_c1_hold pressure rise at {held:.2f} s held: p0 {self.c1_hd_base} -> {p0}, brake light "
+                     f"{'on' if light else 'off'}, {ecm} (light off = before the pedal's switch or the BCM's own)")
+    elif p0 > self.c1_hd_base and not self.c1_hd_rise:
+      self.c1_hd_base = min(p0, self.c1_hd_base + 1)  # the hold's slow creep (route 92: 96 -> 139 in 38 s), not a ramp
 
   def _c1_pa_status(self, CS, request_frames) -> None:
     """C1_PA_STATUS_FILE for the stop-sign 2 s shadow (controlsd, another process): the pull-away window's state and the
@@ -851,9 +912,10 @@ class CarController(CarControllerBase):
       CS.c1_c2_hold, self.c1_c2, self.c1_c2_end = False, False, None
       self.c1_fs_lead_seen = self.c1_fs_lead_stop = False
       self.c1_ob_active = False
+      self.c1_cmd_stop = False  # a commanded stop's hold launched: its forced stop must not brake the launch again
       self.c1_tko_launch_frame = self.c1_tko_launch_inc = self.frame
       self.c1_tko_launch_req = CarControllerParams.C1_PA_PREP_REQ
-      self.c1_tko_go_frame = None
+      self.c1_tko_go_frame, self.c1_tko_go_driver = None, False
       return
     if stage in (0, 5) and self.c1_fs_stage >= 2:
       # v40aeb0 latch test: did this hold attempt drive the BCM through BrakeStatus 5 (ACC braking) and latch BrakeHold?
@@ -953,8 +1015,13 @@ class CarController(CarControllerBase):
           self._c1_fs_go(0, CS, "launch")
           return
         if self.frame - self.c1_tko_go_frame > CCP.C1_TKO_RELEASE_MAX_FRAMES:
-          carlog.warning("volvo_c1_tko resume: the ECM kept its hold, still held")
-          self.c1_tko_go_frame = None
+          carlog.warning(f"volvo_c1_tko resume ({'driver' if self.c1_tko_go_driver else 'OP'}): the ECM kept its hold, still held")
+          if self.c1_tko_go_driver and self.c1_pg_frame is None:
+            # the driver pressed and nothing moved: the "press gas to move" cue, as in a stock hold (_c1_press_gas ends it)
+            carlog.warning("volvo_c1_press_gas start: the driver's Resume in the takeover's hold, the ECM kept its hold")
+            self.c1_pg_frame = self.frame
+            self._c1_alert_file(CCP.C1_PRESS_GAS_ALERT_FILE, True)
+          self.c1_tko_go_frame, self.c1_tko_go_driver = None, False
       if v > CCP.C1_FULLSTOP_CREEP:
         self._c1_fs_go(5, CS, "creeping")
       elif s == 3 and hold and since >= CCP.C1_FULLSTOP_FLAG_A_FRAMES:
@@ -990,6 +1057,7 @@ class CarController(CarControllerBase):
         self.c1_tko_light_frame = self.frame
     self._c1_tap_brake(CC, CS)
     self._c1_press_gas(CC, CS)
+    self._c1_hold_diag(CS)
     request_frames, mode_frames = CS.c1_stock_acc_request_frames, CS.c1_stock_acc_mode_frames
     cam_active = getattr(CS, "c1_cam_acc_active", False)
     pa_sends = self._c1_pullaway(CC, CS, request_frames, mode_frames)
@@ -1068,6 +1136,12 @@ class CarController(CarControllerBase):
         self.c1_cam_mode = LongMode(raw_mode)
     cam_hydraulic = any(f["ACC_BrakeRequest"] or f["ACC_BrakeRequest_B"] for f in request_frames)
     cam_brakes = cam_hydraulic or self.c1_cam_accel < CCP.C1_LONG_ACCEL_MIN
+    tko_standby = self.c1_tko_scoped and CC.longActive and not getattr(CS, "c1_cam_acc_active", True)
+    if tko_standby:
+      # takeover: request_frames are the frozen active template, not the camera's command. Route 92 at 240.3 s: the
+      # camera's last active frame asked -1.84 m/s^2 (engine braking), so cam_brakes stayed True for the whole standby,
+      # _c1_op_brake_allowed refused OP's stop at 14.3 km/h and the car coasted with the FSM AEB in standby (FCW)
+      cam_hydraulic = cam_brakes = False
     if cam_hydraulic:
       self.c1_cam_hydraulic_frame = self.frame
     cam_releasing = (self.c1_cam_hydraulic_frame is not None and
@@ -1105,7 +1179,6 @@ class CarController(CarControllerBase):
       carlog.warning("volvo_c1_handoff gave up: stock ACC still on after the cancels")
       self.c1_handoff, self.c1_handoff_gave_up = False, True
     cam_owns = cam_brakes or not cam_mode_known or (CS.out.standstill and not self.c1_handoff)
-    tko_standby = self.c1_tko_scoped and CC.longActive and not getattr(CS, "c1_cam_acc_active", True)
     if tko_standby:
       cam_owns = False  # takeover: the camera is standby, its frames aren't commands; OP owns the drive
     self._c1_deepen(CC, CS, cam_hydraulic and cam_owns and cam_mode_known and not CS.out.standstill)
@@ -1658,6 +1731,7 @@ class CarController(CarControllerBase):
                    f"resync tries {self.c1_resync_tries}")
     self.c1_tko_scoped = self.c1_tko_standby = False
     self.c1_tko_go_frame = self.c1_tko_launch_frame = None
+    self.c1_tko_go_driver = self.c1_tko_stop_guard = False
     CS.c1_tko_hold = False
     self.c1_resync_set, self.c1_resync_tries, self.c1_resync_last = 0, 0, None
     self.c1_tko_cancel_first = self.c1_tko_cancel_frame = None

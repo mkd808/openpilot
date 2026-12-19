@@ -154,7 +154,7 @@ class Drive:
            lka=False, lead=False, gas=False, brake_msg=None, fsm0=None, a_ego=0., lead_braking=None, stop_braking=False,
            stop_decel=0., plan_ahead=0., plan_accel=None, stopped_lead_decel=0., signal_ahead=0., brake_hold=False,
            resume=False, brake=False, cam_active=True, button=None, ecm=False, feed_speed=False, ecm3=ECM3_HOLD, fsm3=None, fsm5=None,
-           brake_light=False, cruise_resume=False, stock_buttons=False, strict=True):
+           brake_light=False, cruise_resume=False, stock_buttons=False, strict=True, brake_pressure=0):
     if feed_speed:
       for _ in range(3):
         lib.safety_rx_hook(packet(CANPacker(DBC).make_can_msg('VehicleSpeed1', 0, {'VehicleSpeed': (0. if standstill else v_ego) * 3.6})))
@@ -181,6 +181,7 @@ class Drive:
                                        cruiseState={'enabled': bool(cam_active or self.c2_hold or self.tko_hold)}).as_reader()
     stock = parse("CCButtons", BUTTONS, 50, button) if (stock_buttons and button is not None) else None
     cs = SimpleNamespace(out=out, c1_lka_torque=0, c1_brake_hold=brake_hold, c1_buttons_stock=stock, c1_lka_on=lka, c1_brake_light=brake_light,
+                         c1_brake_pressure=brake_pressure,
                          c1_msg_pscm={'SteeringAngleServo': 0, 'byte0': 0, 'byte3': 0, 'byte4': 0, 'byte7': 0, 'LKAActive': 0},
                          c1_stock_acc_request_frames=[parse("FSM2", FSM2, 50, request)],
                          c1_stock_acc_mode_frames=[parse("FSM4", FSM4, 40, mode)],
@@ -2404,6 +2405,189 @@ def test_no_resume_while_the_planner_stops(takeover_flags):
     tko.step(cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4, cruise_resume=True, stop_braking=True)
   assert not any(b == 0 and d[7] == 0x20 for s in tko.sent[-100:] for _, d, b in s)
   assert tko.drive.cc.c1_fs_stage == 4
+
+
+# Handoff 0.38, route 92. Hold #4 (236.9 s): the camera's last active 0x160 before its standby asked -23 counts (-1.84 m/s^2,
+# engine braking, no flags); the takeover's frozen template carried it, cam_brakes stayed True, OP's braking was refused and the
+# stop dropped at 14.3 km/h with the FSM AEB in standby. Hold #2 (its template +11) finished.
+FSM2_ENGINE_BRAKE = FSM2_DRIVE[:7] + bytes([0x80 | (64 - 23)])
+
+
+def logs_of(monkeypatch):
+  import opendbc.car.volvo.carcontroller as carcontroller
+  logs = []
+  monkeypatch.setattr(carcontroller.carlog, "warning", lambda m, *a, **k: logs.append(m))
+  return logs
+
+
+def tko_engine_brake_approach(tko):
+  """Route 92 hold #4: the camera active and engine braking (-1.84 m/s^2) through OP's stop onset, then its standby."""
+  cc = tko.drive.cc
+  for _ in range(100):
+    tko.step(v=8., fsm2=FSM2_ENGINE_BRAKE, accel=-1.4, stop_braking=True, stop_decel=2.5)
+  for i in range(150):  # ~-1 m/s^2 to 21.6 km/h (the panda's target floor follows its own max speed)
+    tko.step(v=8. - i * 0.0133, fsm2=FSM2_ENGINE_BRAKE, accel=-1.4, stop_braking=True, stop_decel=2.5)
+  assert cc.c1_tko_scoped and cc.c1_fs_stage >= 1 and cc.c1_ob_active
+  assert cc.c1_tpl_160s and all((f["ACC_AccelRequest"]) < -1.8 for f in cc.c1_tpl_160s.values())  # the frozen -1.84
+  for i in range(20):
+    tko.step(cam="standby", v=6. - i * 0.01, accel=-1.4, stop_braking=True, stop_decel=2.5)
+  assert cc.c1_tko_standby
+  for i in range(200):  # on down to 14.3 km/h (route 92 at 241.3 s)
+    tko.step(cam="standby", v=5.8 - i * 0.0089, accel=-1.4, stop_braking=True, stop_decel=2.5)
+
+
+def op_brakes(tko) -> bool:
+  return any(a == FSM2 and b == 0 and d[2] & 0x20 and d[5] & 0x20 for a, d, b in tko.drive.long_sends)
+
+
+def test_takeover_frozen_brake_template_doesnt_stop_op_braking(takeover_flags):
+  tko = Tko()
+  cc = tko.drive.cc
+  tko_engine_brake_approach(tko)
+  for _ in range(100):  # 14.3 km/h, the stop's signal weaker than the template (route 92 at 240.9-241.3 s)
+    tko.step(cam="standby", v=14.3 / 3.6, accel=-1.3, stop_braking=True, stop_decel=1.5)
+    assert op_brakes(tko) and cc.c1_ob_active and cc.c1_fs_stage >= 1
+  assert lib.get_controls_allowed()
+
+
+def test_takeover_stop_never_coasts_in_standby(takeover_flags, monkeypatch):
+  # the planner lets go mid-stop (route 92 at 241.28 s: stopDecel 0): the takeover's stop still brakes on to the standstill
+  logs = logs_of(monkeypatch)
+  tko = Tko()
+  cc = tko.drive.cc
+  tko_engine_brake_approach(tko)
+  for _ in range(CarControllerParams.C1_OP_STOP_LATCH_FRAMES + 100):  # past the planner's own 6 s stop latch
+    tko.step(cam="standby", v=14.3 / 3.6, accel=0., stop_braking=False, stop_decel=0.)
+    assert op_brakes(tko) and cc.c1_fs_stage >= 1
+  assert sum("volvo_c1_tko stop carries on at 14.3 km/h" in m for m in logs) == 1, [m for m in logs if "tko" in m]
+  for i in range(60):
+    tko.step(cam="standby", v=max(4. - i * 0.1, 0.), accel=0.)
+  assert cc.c1_fs_stage >= 2 and lib.get_controls_allowed()
+
+
+def test_takeover_stop_ends_on_the_brake(takeover_flags):
+  # the no-coast rule never outlasts the driver: the brake ends the stop and the takeover
+  tko = Tko()
+  cc = tko.drive.cc
+  tko_engine_brake_approach(tko)
+  tko.step(cam="standby", v=4., accel=0., brake=True, strict=False)
+  assert not cc.c1_tko_scoped and cc.c1_fs_stage == 0
+
+
+def press_gas_files(monkeypatch):
+  import opendbc.car.volvo.carcontroller as carcontroller
+  files = []
+  real = carcontroller.CarController._c1_alert_file
+  def record(path, on):
+    files.append((path, on))
+    real(path, on)
+  monkeypatch.setattr(carcontroller.CarController, "_c1_alert_file", staticmethod(record))
+  return files
+
+
+@pytest.mark.parametrize("stop_braking", [False, True])
+def test_takeover_driver_resume_launches(takeover_flags, monkeypatch, stop_braking):
+  # route 92: the steering-wheel Resume in OP's hold only showed "Press Gas". Now it starts the launch: no OP burst (the press
+  # reaches the ECM itself), the ECM leaves b9, +5 counts in drive mode ramping to +12, no "press gas"; also at a stop sign
+  # (the planner still stopping) and after a commanded stop (its forced stop must not brake the launch)
+  logs = logs_of(monkeypatch)
+  files = press_gas_files(monkeypatch)
+  CCP = CarControllerParams
+  tko = Tko()
+  cc = tko.drive.cc
+  tko_to_hold(tko)
+  for _ in range(300):
+    tko.step(cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4, stop_braking=stop_braking)
+  cc.c1_cmd_stop = True  # as in a commanded stop's hold
+  start = len(tko.sent)
+  tko.step(cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4, resume=True, stop_braking=stop_braking)
+  assert cc.c1_tko_go_frame is not None and cc.c1_tko_go_driver
+  assert any("volvo_c1_tko resume driver after" in m for m in logs), logs
+  for _ in range(7):  # ~70 ms: the ECM takes the press (route 92: +71-73 ms)
+    tko.step(cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4, stop_braking=stop_braking)
+  assert not any(b == 0 and d[7] & 0x20 for s in tko.sent[start:] for _, d, b in s)  # no OP Resume burst
+  tko.step(cam="standby", v=0., ecm3=ECM3_ENG, hold=False, accel=-0.4)
+  assert cc.c1_fs_stage == 0 and cc.c1_tko_launch_frame is not None and not cc.c1_cmd_stop
+  reqs = []
+  for _ in range(100):
+    out = tko.step(cam="standby", v=0.3, accel=0.)
+    reqs.append((out[FSM2][7] & 0x7F) - 64)
+    assert out[FSM4][6] & 0x3 == LongMode.DRIVE and not out[FSM2][2] & 0x20 and not out[FSM2][0] & 0x08
+    assert cc.c1_fs_stage == 0
+  assert reqs[0] >= CCP.C1_PA_PREP_REQ and max(reqs) == CCP.C1_PA_REQ_MAX
+  assert not any(p == CCP.C1_PRESS_GAS_ALERT_FILE and on for p, on in files)
+  assert cc.c1_pg_frame is None and lib.get_controls_allowed()
+  for i in range(60):
+    tko.step(cam="standby", v=0.5 + i * 0.1, accel=1.0)
+  assert cc.c1_tko_launch_frame is None  # OP's long from 5 km/h
+  sets = []
+  for i in range(400):
+    tko.step(cam="standby", v=min(6. + i * 0.05, 11.), accel=1.0)
+    sets += [d for s in tko.sent[-1:] for _, d, b in s if b == 2 and d[7] == 0x80]
+  assert sets and lib.get_controls_allowed()  # then the resync Set to the camera above 33 km/h
+
+
+def test_takeover_driver_resume_the_ecm_keeps_its_hold(takeover_flags, monkeypatch):
+  # the ECM ignores the press: still held, and only then the "press gas" cue
+  logs = logs_of(monkeypatch)
+  files = press_gas_files(monkeypatch)
+  CCP = CarControllerParams
+  tko = Tko()
+  cc = tko.drive.cc
+  tko_to_hold(tko)
+  for _ in range(300):
+    tko.step(cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4)
+  tko.step(cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4, resume=True)
+  for _ in range(CCP.C1_TKO_RELEASE_MAX_FRAMES - 10):
+    tko.step(cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4)
+  assert not any(p == CCP.C1_PRESS_GAS_ALERT_FILE and on for p, on in files)  # not before the release timeout
+  for _ in range(20):
+    tko.step(cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4)
+  assert cc.c1_fs_stage == 4 and cc.c1_tko_go_frame is None
+  assert any("volvo_c1_tko resume (driver): the ECM kept its hold" in m for m in logs), logs
+  assert (CCP.C1_PRESS_GAS_ALERT_FILE, True) in files
+
+
+def test_takeover_driver_resume_needs_the_brake_light_off(takeover_flags):
+  # the brake light (or the pedal) within C1_TKO_LIGHT_OFF_FRAMES: no launch
+  tko = Tko()
+  cc = tko.drive.cc
+  tko_to_hold(tko)
+  for _ in range(300):
+    tko.step(cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4)
+  cc.c1_tko_light_frame = cc.frame
+  tko.step(cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4, resume=True)
+  assert cc.c1_tko_go_frame is None
+
+
+def test_stock_hold_resume_still_shows_press_gas(takeover_flags, monkeypatch):
+  # outside the takeover (a Set at 0 km/h, route 92 holds #3/#5: the camera active and holding) the cue is unchanged
+  files = press_gas_files(monkeypatch)
+  CCP = CarControllerParams
+  tko = Tko()
+  for _ in range(100):
+    tko.step(cam="active", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4)
+  tko.step(cam="active", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4, resume=True)
+  for _ in range(CCP.C1_PRESS_GAS_DELAY_FRAMES + 5):
+    tko.step(cam="active", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4)
+  assert (CCP.C1_PRESS_GAS_ALERT_FILE, True) in files and tko.drive.cc.c1_tko_go_frame is None
+
+
+def test_hold_diag_logs_the_pressure_rise_and_the_brake_light(takeover_flags, monkeypatch):
+  # route 92 hold #2 end: p0 flat ~139, then 188 (178.584 s) ... and the light 90 ms later, the ECM still b9/ff
+  logs = logs_of(monkeypatch)
+  tko = Tko()
+  for i in range(300):  # settling and a slow creep 120 -> 139
+    tko.step(cam="active", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4, brake_pressure=120 + i // 16)
+  assert not any("volvo_c1_hold" in m for m in logs), logs
+  for p in (160, 188, 217):
+    tko.step(cam="active", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4, brake_pressure=p)
+  tko.step(cam="active", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4, brake_pressure=250, brake_light=True)
+  tko.step(cam="active", v=0., ecm3=ECM3_ENG, hold=False, accel=-0.4, brake_pressure=528, brake_light=True)
+  rise = [m for m in logs if "volvo_c1_hold pressure rise" in m]
+  assert len(rise) == 1 and "-> 188" in rise[0] and "brake light off" in rise[0] and "ECM b9/ff" in rise[0], logs
+  assert any("volvo_c1_hold brake light on at" in m and "p0 250" in m and "after the pressure rise" in m for m in logs), logs
+  assert any("volvo_c1_hold end after" in m for m in logs), logs
 
 
 def test_scoped_takeover_not_above_25_kmh(takeover_flags):
