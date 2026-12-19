@@ -1,60 +1,52 @@
 # StarPilot
-# StarPilot
-## Volvo V40 (`c12v40712`) — OpenPilot Longitudinal & Stop-and-Go Progress
+## Volvo V40 (`c1v40noaeb` / `c12v40712`) — OpenPilot Longitudinal & Full Hands-Off Stop-and-Go
 
-**Overall Progress: `96%` Ready**
+**Overall Progress: `98%` Ready (`F1–F5` Full Loop Verified on Car)**
 
-`[████████████████████████████████████████████████░░] 96%`
+`[█████████████████████████████████████████████████░] 98%`
 
-* **Branch:** `c12v40712` (`aff046cffd`): `c1v40` (`908a2b9827`) rebased on **StarPilot 7.1.2** (`38d83cf8bb`). `c1v40` on StarPilot 7.1.0 stays the rollback
-* **Panda Firmware:** `DEV-f306bb13-Pf38f504f-DEBUG`, rebuilt on the device for `f306bb1317` with `pandad`, the `car.capnp` C++ bindings and the static libs (`aff046cffd`). Signature matches on the bench; the ignition-on checks (`param 178`, AOL wire, no `controlsMismatch`) are still to run at the first car start
-* **Safety Mode & Param:** `VOLVO` / `178` (`C1 + LONG + BRAKE_TEST + PULLAWAY`) with Always-On-Lateral (`alternativeExperience: 32`)
-* **ACC Health:** One ignition-cycle lockout since the Early ECM Cancel (Route `7c`: the ECM ignored the Cancel with a radar lead at the stop) → **"TAP THE BRAKE NOW"** alert added; none in Route `7f` (Cancel dropped ACC in `0.37 s`) or Route `81` (21 stock holds, every `Set` → `ff`/`b9`); none in Routes `83`/`84`
+* **Active Development Branch (`param 114` Hands-Off Stop & Go):** `c1v40noaeb` (`a36093def9`): scoped `< 27 km/h` dual-bus (`Bus 0` + `Bus 2`) takeover stop-and-go on **StarPilot 7.1.2**, preserving factory `FSM` radar+camera AEB (`4–80 km/h`) above `27 km/h` and behind tracked leads, with independent windshield laser **CVM City Safety (`0x260`, `4–50 km/h`)** untouched at all speeds.
+* **Daily Fallback Branch (`param 178` Full-Time FSM AEB):** `c12v40712` (`bf044be5cf`): StarPilot 7.1.2 rebase with full-time active `FSM` (`4–80 km/h` AEB at all speeds), `0x28C` `0.30 m` `8f` abort, `9 m` start-braking onset margin, and visible-lead radar filter (`DEV-393f54b4` / `bf044be5cf`).
+* **Panda Firmware (`c1v40noaeb`):** `DEV-c1b3a4b8-Pf38f504f-DEBUG` (signature `a6fd4843021dd869` verified on device). Enforces `0x160` `50 Hz` cadence (every 5th copy masked), `0x355` `CB`/`CF` + `55/AA` handshake, `0x270` cancel bit masking, `0x145` b7 (`ff → fe`) standby masking in `volvo_c1_tko_arming()`, `0.3 s` `0x160` `0x20` launch Resume marker, and `185 s` car / `190 s` Panda bounded hand-back inside the `200 s` template & `240 s` BCM hold limits.
+* **Safety Modes & Params:** `VOLVO` / `114` (`C1 + LONG + BRAKE_TEST + TAKEOVER`, scoped `< 27 km/h`) or `VOLVO` / `178` (`C1 + LONG + BRAKE_TEST + PULLAWAY`) with Always-On-Lateral (`alternativeExperience: 32`).
+* **ACC Health:** Zero `f9` ignition-cycle lockouts in normal operation across `Routes 84–96` (`Route 95`: every `Set` accepted, brake-cancel → `Set` re-engaged in `50 ms` with `fb`).
 
 ### Milestone Roadmap
 
 | Stage | Status | Milestone | Key Engineering Unlock |
 | :--- | :---: | :--- | :--- |
-| **1. Full Stop & AEB Hold** | ✅ **CLEARED** | Stop smoothly to `0 km/h` with City Safety ON | 5-signal CAN masking stack (`0x30`, `0x160`, `0x280`, `0x270`, `0x355`) |
-| **2. ECM Lockout Trap** | ✅ **CLEARED** | Eliminate ignition-cycle ACC faults | `+0.3 s` Early ECM Cancel beats the ECM's `2.6 s` `b9` lockout timer |
-| **3. StarPilot 7.1.0 Port (`c1v40`)** | ✅ **CLEARED** | Rebased onto `c1v40` & daily drivable | Unified V40 UI registry + ARM-built Panda firmware, `pandad`, and `aol.py` (`param 178`) |
-| **3b. StarPilot 7.1.2 Rebase (`c12v40712`)** | 🎯 **IN PROGRESS** | Same V40 behaviour on 7.1.2 | 60 commits on `38d83cf8bb`; allowlist guards (`safety.h` 0/2/8/18/50/114/178, AOL 2/8/18/50/178) + mutation-checked tests; no new V40 test failures. Firmware/`pandad` flashed with a matching signature; the first car start and drive must match the **`c1v40` baseline: 8 lights / 0 FP** |
-| **4. P1/P2 Release & Ramp Timing** | ✅ **CLEARED** | Release `BrakeHold` & step acceleration cleanly | **20/20 releases (`18–40 ms`)** + TX-timed ramp jitter fix + immediate `+5 -> +12` launch ramp |
-| **5. Camera Override Bridge (`0x28C`)** | ✅ **CLEARED** | Bypass `0.53 m` watchdog & hand over at `~4.1 km/h` | **5/5 hands-off passes in Route `7b`** + Routes `7c`/`7f` passes via Bus 2 `0x28C` b1 bit 6 mask; upgraded to **`2.4 s / 2.5 s` cap**, **`120 s` red-light window**, and **`0.0 km/h` lead-flicker guard** (`e8e9354725`). **Route `81`: 13/15 hands-off passes**; the 2 misses were a parked car ahead in the kerb lane keeping the camera's target (`0x30` `8f`) set, so the spoof never started and the camera cancelled (`0x08`) at `0.51`/`0.54 m` → the window now ends at **`0.40 m`** if `8f` hasn't cleared (`0d3ab37739`, not driven yet) |
-| **6. Stop-Sign Stop & Hand-Back** | 🎯 **IN PROGRESS** | Stop at the line, hand back cleanly | Commit latch: no more fade-out at `5–7 km/h`, brake flags stay on (`≤ −0.08`), onset capped at `−1.0` (`d568a1d1c4`). Onset now waits for the required decel (`stopDecel ≥ 1.3`, `264f7af443`): **Route `83`: stop #1 `~1.7 m` short of the line** (was `20–37 m` in Routes `7c`/`7f`/`82`), stop #2 still `~15 m` short (hard brake build, downhill). Stop #3 (same sign as #1) lost its stop signal mid-stop at `21.4 km/h`, `~4 m` from the line: the model's horizon jumped `54 → 73–85 m`, StarPilot's `light_cleared` ended the stop (confirmed by replaying Enhanced Stop on the log) → **mid-stop latch** keeps braking through a signal dropout below `30 km/h` (`908a2b9827`, not driven yet). Both OP hand-backs showed "Controls Mismatch" (also in Route `82`) |
-| **7. Driver Cues** | ✅ **CLEARED** (Routes `81`/`83`) | Tell the driver what the car needs | **"Hold the Brake"** silent on **21/21 stock holds** and **shown at both of OP's own stops** (Route `83`; at stop #1 the car rolled `~0.7 m` on the hand-back until the driver braked); **"Press Gas to Move"** **3/3** correct, gone `0.01 s` / `7 ms` after the gas; **"TAP THE BRAKE NOW"** never needed (`f49cfb0171`) |
-| **8. Green-Light Shadow** | 🎯 **IN PROGRESS** | Autonomous green-light go | **`faceDetected ∧ ¬isDistracted` shadow logger**: **8 / ~20** lights logged (Routes `7f` + `83` + `84`: 5 front of queue, 3 queued, 4 turns), **0 false positives** (the `c1v40` baseline for `c12v40712`). **First live `planner_would_go` ahead of the driver (Route `83`, front of queue):** `+0.39 s` after green with nothing blocking, **`0.51 s` before the driver's `Resume`** (model `+0.97 s`). Route `84`: `0.20 s` ahead of `Resume` at one light, a tie at the other. Queued holds correctly blocked by the lead |
-| **9. Stop-Sign 2 s Shadow** | 🎯 **IN PROGRESS** (logs only) | Auto-`Resume` 2 s after a stop-sign hold | **3 / ~20** real stop signs (Routes `7f`, `81`), 0 false positives on the gates, but **Route `81` 216.9 s: a crossing ute visible on the wide camera was missed by radar until `0.7 s` before it crossed** (`yvRel = 0` on every track, narrow field of view). **Stays shadow-only** until there's a wide-camera cross-traffic check |
+| **1. Full Stop & City Safety** | ✅ **CLEARED** | Stop smoothly to `0 km/h` with City Safety ON | 5-signal CAN masking stack (`0x30`, `0x160`, `0x280`, `0x270`, `0x355`) + untouched `CVM` (`0x260`, `4–50 km/h`) |
+| **2. ECM Lockout Trap** | ✅ **CLEARED** | Eliminate ignition-cycle ACC faults | `+0.30 s` Early ECM Cancel (`param 178`) / active `b9` hold arbitration (`param 114`) |
+| **3. StarPilot 7.1.2 Rebase (`c12v40712`)** | ✅ **CLEARED** | V40 daily baseline running on StarPilot 7.1.2 | Rebased onto `7.1.2`; `0x28C` `0.30 m` `8f` abort + `120 s` red-light window + `0.0 km/h` lead-flicker guard (`bf044be5cf`) |
+| **4. Solo Stop Onset & Mid-Stop Latch** | ✅ **CLEARED** | Start braking reliably & survive horizon dropouts | `stopDecel ≥ 1.30 m/s²` using **`9 m` start-braking margin** (`6 m` target margin once braking), `-c1_want` wind-up gate, and visible-lead radar filter (`e1d1fd5785`) |
+| **5. `< 27 km/h` Clean Camera Standby (`F1`)** | ✅ **CLEARED** | Drop `FSM` to standby without fault pulses | `0.3 s` camera Cancel + `Bus 2` `0x145 b7` (`ff→fe`) + continuous `0x1B0` masking drops `FSM` into clean `8a` standby in **`30 ms`** with zero `0x270` cancel pulse (`Routes 92`, `95`) |
+| **6. Indefinite Hands-Off `0.0 km/h` Hold (`F2`)** | ✅ **CLEARED** | Hold standstill without foot brake or `Set` | Replays captured active `0x30` (`00/5c` stateless split, bit 4 clear) + `0x160` (`-1` count `3f/bf`, live measured accel) + `0x355 cf` in `b9` → **`40.1 s` flat `BrakeHold` (`0x70–0x8f`) verified** (`Route 92`) |
+| **7. Standstill Launch & `> 33 km/h` Resync (`F3–F5`)** | ✅ **CLEARED** | Release hold, accelerate & re-arm `FSM AEB` | **Route `95` verified:** Steering `Resume` unlocks `b9 → a1` in **`61 ms`**, fires `0.32 s` `0x160` `0x20` marker + `0x280` `DRIVE` mode (`37→89` traction), releases `BrakeHold` (`0` pressure in `0.32 s`), and **`c2_set` at `33.0 km/h` wakes `FSM` back into `8e` ACC in `132 ms`** while OP stays engaged; brake-dab + re-`Set` re-engages in **`50 ms`** with zero `f9` lockout |
+| **8. `card` CPU Headroom & Launch Handoff (`a36093def9`)** | 🎯 **VERIFYING** | Eliminate `selfdrivedLagging` on slow boots | Audited `Routes 84–96` (`card` averages `74.8%` on core 4; Volvo code adds only `+1.4%`). Decoded only the `4` used radar signals (`41%` faster parser), offloaded `params_thread` to cores `0–2`, and fixed the `1 km/h` stale-planner-stop launch handoff to `4.2–5.0 km/h` (`a36093def9`, deployed for road verification) |
+| **9. Green-Light Auto-Launch (`param 114`)** | 🎯 **NEXT** | Hands-free launch on green at solo red lights | `faceDetected ∧ ¬isDistracted` green-light planner (`planner_would_go`) verified in shadow mode (`0` false positives); ready to unlock under `param 114` once `a36093def9` confirms zero `selfdrivedLagging` |
+| **10. Stop-Sign 2 s Shadow** | 🎯 **IN PROGRESS** (logs only) | Auto-`Resume` 2 s after a stop-sign hold | `3 / ~20` real stop signs logged, `0` false positives on gates; stays **logs-only** until wide-camera cross-traffic detection is added (`Route 81` `216.9 s` crossing ute) |
 
-### Current Daily-Driver Toggle Setup (`c12v40712` @ `aff046cffd`)
+### Toggle Setup (`c1v40noaeb` @ `a36093def9`)
 
-| Toggle | Current State | Purpose |
-| :--- | :---: | :--- |
-| **Alpha Longitudinal** | **ON** | Enables openpilot longitudinal control (`param 178`). |
-| **Resume Assist** | **ON** | Auto-resumes behind departing lead cars (yields automatically while no-lead pull-away is armed). |
-| **Pull-away with no car ahead** | **ON** (`15 km/h` / `28c`) | Holds `PREP` up to **`120 s`** (ignoring `0.0 km/h` lead flicker), releases `BrakeHold` on `Resume`, and bridges `0 → ~4.1 km/h` via Bus 2 `0x28C` mask (`≤ 2.4 s` / `≤ 5.5 km/h`) until stock ACC takes over. Ends the window at `0.40 m` if the camera's target (`8f`) never clears. |
-| **Stop-sign 2 s auto-resume (shadow, logs only)** | **ON** | Logs when it *would* `Resume` 2 s after a stop-sign hold; sends nothing. |
-| **OP Braking** | **ON** | Smooth deceleration behind radar leads above 20 km/h. |
-| **OP Braking for stops** | **ON** | Slows for stop signs and red lights via StarPilot's planner. |
-| **OP stops and holds at a stop** | **ON** | Unified stop-and-go stack: `< 15 km/h` committed stop-distance latch, cross-traffic closer-target braking, AEB-active hold, and coupled Early ECM Cancel (`+0.3 s`) with the **"TAP THE BRAKE NOW"** backup and the **"Hold the Brake"** cue at OP's standstill. Keeps braking through a stop-signal dropout below `30 km/h` (≤ `6 s`). |
-| **NVMe** | **OFF** *(optional)* | Logs routes to internal storage when disabled to reduce heat and power draw. |
+| Toggle | Test (`param 114`) | Daily Fallback (`param 178`) | Purpose |
+| :--- | :---: | :---: | :--- |
+| **Alpha Longitudinal** | **ON** | **ON** | Enables openpilot longitudinal control. |
+| **Hands-off stop and go (AEB off at stops)** | **ON** (`114`) | **OFF** | Scoped `< 27 km/h` solo stop takeover (`8a` standby in `30 ms`, flat `0.0 km/h` hold up to `185 s`, `Resume` launch, `> 33 km/h` `c2_set` camera resync). Requires ignition cycle when toggled. |
+| **Pull-away with no car ahead** | **OFF** | **ON** (`178`) | Mutually exclusive with Takeover; uses `0x28C` byte 1 bit 6 bridge (`≤ 2.4 s` / `0.30 m` `8f` abort) while keeping `FSM` active full-time. Requires ignition cycle when toggled. |
+| **Commanded stop (double-tap LKA)** | **ON** | **ON** | Double-tapping LKA (`≤ 1.5 s`) at `≥ 30.0 km/h` with no lead commands a solo stop to `0.0 km/h`. |
+| **Resume Assist** | **ON** | **ON** | Auto-resumes behind departing lead cars (`8.7 s` hold → auto-launch verified in `Route 8e`). |
+| **Green-light Resume (alpha)** | **OFF** *(unlock next)* | **OFF** / **ON** | Launches automatically from hold when `planner_would_go` detects green (`faceDetected ∧ ¬isDistracted`). |
+| **Stop-sign 2 s auto-resume (logs only)** | **ON** | **ON** | Shadow telemetry only (`volvo_stop_sign_2s`); sends no actuation. |
+| **OP Braking / Stops / Holds** | **ON** | **ON** | Smooth radar braking, `stopDecel ≥ 1.30` (`9 m` onset margin), and standstill hold stack. |
 
-### Final Steps (`96% → 100%`)
+### Final Steps (`98% → 100%`)
 
-- [x] **`120 s` Red-Light Window:** long reds stay armed (Route `7c` `51.8 s`, Route `7f` `32.9 s` / `46 s`) and `Resume` pulls away.
-- [x] **No Stop-Sign Fade-Out:** the commit latch keeps braking to `0 km/h` (Routes `7c`/`7f`).
-- [x] **Drive the Route `7f` fixes in stock holds (Route `81`):** no "Hold the Brake" in 21 stock holds; "Press Gas to Move" 2/2 and gone on the gas.
-- [x] **"Hold the Brake" after OP's own stop:** shown at both OP standstills in Route `83`.
-- [ ] **First `c12v40712` car start (parked, ignition on):** `pandaStates` safety `volvo` / `178` (never `noOutput`); `aolSafetyWire` publishing; no `commIssue` / `controlsMismatch`.
-- [ ] **Drive the `8f` abort (`0d3ab37739`):** behind a parked car, expect `spoof never started: camera target at 0.40 m` with **no `0x08` afterwards** (only ~`0.12 m` margin; lower to `0.30 m` if it still fires).
-- [x] **Start stop braking later (`264f7af443`):** Route `83` stop #1 `~1.7 m` short of the line (was `20–37 m`).
-- [ ] **Drive the mid-stop latch (`908a2b9827`):** at the Route `83` stop-sign, look for `stop latched` in the carlog; hard brake builds still stop `~15 m` short; Controls Mismatch at OP hand-backs.
-- [ ] **Camera keeps its brake flag all hold (`n = 4` with Route `83`'s late red):** no pull-away window, so `Resume` can't release — it only lets go when the camera clears its own stop bit; find the trigger (the driver gets "Press Gas to Move" meanwhile).
-- [ ] **Collect ~20 Real Stop Signs in the 2 s Shadow (`volvo_stop_sign_2s`):** `3 / ~20` so far; review every `would_go` on the **wide camera**; needs a cross-traffic check radar can't give.
-- [ ] **Collect ~20 Real Traffic Lights in Shadow Mode (`volvo_pullaway_shadow`):** `8 / ~20` so far, 0 false positives, live planner detections ahead of the driver in Routes `83`/`84`; review `planner_would_go` against `qcamera` green.
-- [ ] **Flip Green-Light Actuation ON (`100%` Hands-Free Stop & Go):** automatic `Resume` on verified green lights.
-
-
+- [x] **Clean `< 27 km/h` Camera Standby (`F1`):** `30 ms` transition to `8a` with zero `0x270` cancel pulse (`Routes 92`, `95`).
+- [x] **Indefinite Hands-Off `0.0 km/h` Hold (`F2`):** `40.1 s` flat `BrakeHold` (`0x70–0x8f`) with `-1` count `0x160`, `0x355 cf`, and `00/5c` `0x30` (`Route 92`).
+- [x] **Standstill `Resume` Launch & `33.0 km/h` Resync (`F3–F5`):** `61 ms` `b9 → a1`, `DRIVE` mode `0x280`, `132 ms` camera resync to `8e` at `33.0 km/h`, and `50 ms` re-`Set` with zero `f9` lockout (`Route 95`).
+- [ ] **Verify `a36093def9` Onroad (`§0.42 D`):** Confirm `card` stays at `10.0 ms` (`~70–75%` core 4, zero `selfdrivedLagging` alerts), launches hand over cleanly at `4.2–5.0 km/h` instead of `1 km/h`, and `3+` clean resyncs pass above `33 km/h`. *(Optional: turn off Speed Limit Controller if extra `1–2 ms` `core 4` headroom is desired.)*
+- [ ] **Unlock Green-Light Auto-Launch Under `param 114`:** Enable `"Green-light Resume (alpha)"` alongside `Hands-off stop and go` (`114`) and verify full hands-free solo red-light stop → hold → green-light launch → `> 33 km/h` camera resync in traffic.
+- [ ] **Final Toggle Cleanup & Stop-Sign Shadow (`~20` signs):** Retire temporary alpha toggles once green-light auto-launch passes, keep `volvo_stop_sign_2s` logs-only until wide-camera cross-traffic detection is implemented, and preserve `c12v40712` (`bf044be5cf`) as the `param 178` fallback.
 
 
 ---
