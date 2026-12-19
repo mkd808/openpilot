@@ -169,14 +169,16 @@ def create_c1_fsm0_hold(packer, stock: dict):
   return packer.make_can_msg("FSM0", 0, values)
 
 
-def create_c1_ecm_acc_off(packer, name: str, stock: dict):
+def create_c1_ecm_acc_off(packer, name: str, stock: dict, standby: bool = False):
   """C3 double logic (leomonde's method): the car's ECM frame for the camera (bus 2) masked to the ACC STANDBY state, so the
   FSM believes ACC is standby (the driver stopped the car) and raises no fault, while OP keeps the brake module believing the
   FSM is active (create_c1_fsm0_hold). The mask must be COMPLETE and consistent or the FSM faults (route 51: active markers are
   0x2B5 byte4 bit0 + byte2 bit6, i.e. 0x63/0xf2; standby = 0x62/0xb2; 0x2C5 byte1 = 0x45 standby / 0x00 off). The earlier C3
   cleared only 0x2B5 byte4 bit0 and set 0x2C5 byte1=0 (off), leaving byte2 bit6 active -> half-standby/half-active -> fault."""
   values = {k: int(v) for k, v in stock.items() if k.startswith("Byte_")}
-  if name == "ACC":  # 0x2C5: SpeedTargetACC zeroed (byte0 bit0 + byte1) = ACC off. NB byte1 is the speed target and VARIES
+  if standby and name == "ACC":
+    pass  # the takeover (handoff 0.34): unchanged, stock standby keeps the set speed in byte 1 (8e/90: 0x38/0x41)
+  elif name == "ACC":  # 0x2C5: SpeedTargetACC zeroed (byte0 bit0 + byte1) = ACC off. NB byte1 is the speed target and VARIES
     values["Byte_0"] &= 0xFE  # (0x45/0x52/0x5e... across drives) - do NOT hardcode a standby value; the active/standby
     values["Byte_1"] = 0      # signal lives in 0x2B5, so 0x2C5 just shows "no speed target" (off)
   elif name == "ECM3":  # 0x145: hide the ECM's standstill-hold flag (byte0 0xA1 normal -> 0xA9/0xB9 bits 3/4 set ~at the
@@ -184,6 +186,8 @@ def create_c1_ecm_acc_off(packer, name: str, stock: dict):
     #                           C3 tells the same camera "ACC off" - the contradiction the FSM faults on. byte6 is the frame
     #                           checksum and does NOT depend on byte0 (identical for 0xA1/0xA9 at matched counter), so clearing
     #                           bits 3/4 keeps the frame valid; byte5 (counter), byte6 (checksum), byte7 (status) are replayed.
+    if standby:  # the takeover (handoff 0.34): byte 7 bit 0 cleared too, ff -> fe / fb -> fa as at the ECM's own drop
+      values["Byte_7"] &= 0xFE
   else:  # 0x2B5 ECM7: clear BOTH ACC-active markers - byte 4 bit 0 AND byte 2 bit 6 (THIS was the real fix; the old C3
     values["Byte_4"] &= 0xFE  # cleared only byte4, leaving byte2 bit6 active -> half-standby/half-active -> fault)
     values["Byte_2"] &= 0xBF

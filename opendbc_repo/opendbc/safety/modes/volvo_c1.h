@@ -1001,6 +1001,17 @@ static bool volvo_c1_ecm_exit_mode_ok(const CANPacket_t *msg) {
   return ((msg->data[6] & 0x3U) == 0U) && (msg->data[7] == 0U) && volvo_c1_acc_mode_tx_ok(msg);
 }
 
+// Handoff 0.34 Part B: the takeover between OP's camera-only Cancel and the camera's drop. The camera follows the ECM, not
+// the button: at all 6 real Cancels (8e/8f/90) the ECM's 0x145 byte 7 went ff/fb -> fe/fa, then 0x2B5's active markers, and
+// the camera went to a clean standby (byte 3 zero, no 0x270 pulse) 10-40 ms later. Route 8f's camera-only Cancel left the ECM
+// engaged on bus 2 and the camera stayed active 5 s, to its own no-lead drop at the standstill (byte 3 0x10). In this window OP
+// may show the camera the ECM's standby (C3), mask its 0x270/0x355 and relay the 0x1B0, as from the drop on.
+static bool volvo_c1_tko_arming(void) {
+  return volvo_c1_takeover && controls_allowed && volvo_c1_acc_active && volvo_c1_ecm_engaged() &&
+         !volvo_c1_kph_at_least(VOLVO_C1_TKO_ARM_KPH) &&
+         volvo_c1_recent(volvo_c1_tko_cancel_sent, volvo_c1_tko_cancel_ts, VOLVO_C1_TKO_CANCEL_US);
+}
+
 // C3 inside the stop: while OP stops (VOLVO_C1_FULLSTOP_KPH, its stopping frames) or holds
 // and the whole takeover (c1v40noaeb): the camera, cancelled by OP, must see the ECM's ACC off (and its 0x270 cancel pulse /
 // "ACC on, not engaged" 0x355 must not reach the engaged ECM) from the cancel to the resync, as the V60 port shows its camera
@@ -1022,7 +1033,7 @@ static bool volvo_c1_c3_tail(void) {
 // the FSM3 cancel mask's window (see volvo_c1_fsm3_frames): OP's stop or hold, or the ECM-led exit; never in the collision
 // warning, when the camera's frames always reach the car
 static bool volvo_c1_fsm3_mask_on(void) {
-  return (volvo_c1_c3_in_stop() || volvo_c1_ecm_exit_on()) && !volvo_c1_cam_alert_active();
+  return (volvo_c1_c3_in_stop() || volvo_c1_tko_arming() || volvo_c1_ecm_exit_on()) && !volvo_c1_cam_alert_active();
 }
 
 // the FSM3 cancel mask's 0x270: one of the camera's recent frames with at most byte 6 bit 0 cleared, never set
@@ -1074,9 +1085,12 @@ static bool volvo_c1_fsm5_tx_ok(const CANPacket_t *msg) {
 }
 
 // C3: the car's ECM frame for the camera with only its ACC-active state cleared (0x2C5 SpeedTargetACC, byte 0 bit 0 and
-// byte 1; 0x2B5 byte 4 bit 0; 0x145 byte0 bits 3/4), in the stop or hold, or in the tail after it
+// byte 1; 0x2B5 byte 4 bit 0; 0x145 byte0 bits 3/4), in the stop or hold, or in the tail after it. The takeover's (handoff
+// 0.34) is the ECM's stock standby: also from OP's camera-only Cancel (volvo_c1_tko_arming), 0x145 byte 7 bit 0 cleared
+// (ff -> fe, fb -> fa, as the ECM's own drop; no checksum covers it, bytes 5-6 are its counter/check) and 0x2C5 unchanged
+// (stock standby keeps the set speed in byte 1)
 static bool volvo_c1_c3_tx_ok(const CANPacket_t *msg) {
-  const bool when = volvo_c1_c3_in_stop() || volvo_c1_c3_tail();
+  const bool when = volvo_c1_c3_in_stop() || volvo_c1_c3_tail() || volvo_c1_tko_arming();
   const VolvoC1CamFrames *frames = (msg->addr == VOLVO_C1_ECM_ACC) ? &volvo_c1_ecm_acc_frames :
                                    ((msg->addr == VOLVO_C1_ECM3) ? &volvo_c1_ecm3_frames : &volvo_c1_ecm7_frames);
   bool ok = false;
@@ -1084,8 +1098,21 @@ static bool volvo_c1_c3_tx_ok(const CANPacket_t *msg) {
     if (volvo_c1_cam_frame_fresh(frames, i)) {
       const uint8_t *car = frames->data[i];
       bool same = true;
+      bool standby = volvo_c1_takeover;
       for (uint8_t byte = 0U; byte < 8U; byte++) {
         uint8_t want = car[byte];
+        uint8_t want_standby = car[byte];
+        if ((msg->addr == VOLVO_C1_ECM3) && (byte == 0U)) {
+          want_standby = (uint8_t)(car[0] & 0xE7U);
+        } else if ((msg->addr == VOLVO_C1_ECM3) && (byte == 7U)) {
+          want_standby = (uint8_t)(car[7] & 0xFEU);
+        } else if ((msg->addr == VOLVO_C1_ECM7) && (byte == 4U)) {
+          want_standby = (uint8_t)(car[4] & 0xFEU);
+        } else if ((msg->addr == VOLVO_C1_ECM7) && (byte == 2U)) {
+          want_standby = (uint8_t)(car[2] & 0xBFU);
+        } else {
+        }
+        standby = standby && (msg->data[byte] == want_standby);
         // C3 double logic: 0x2C5 (ACC) SpeedTargetACC zeroed (byte0 bit0 + byte1=0); 0x2B5 (ECM7) BOTH active markers
         // cleared - byte4 bit0 AND byte2 bit6 (the old C3 cleared only byte4 -> half-standby/half-active -> fault).
         if (msg->addr == VOLVO_C1_ECM_ACC) {
@@ -1101,7 +1128,7 @@ static bool volvo_c1_c3_tx_ok(const CANPacket_t *msg) {
         }
         same = same && (msg->data[byte] == want);
       }
-      ok = ok || same;
+      ok = ok || same || standby;
     }
   }
   return ok;
@@ -1545,9 +1572,11 @@ static bool volvo_c1_tx_hook(const CANPacket_t *msg) {
     // relay allowed while OP braked recently OR through the standstill hold (c2): the hold mask must cover the whole stop,
     // not just the ~0.3 s brake-relay window, so the camera never sees the brake module's hold (byte 2 bit 6) and faults
     // and in the C3 tail without controls (the camera keeps a consistent view while the ECM's hold flag clears)
+    // the takeover's too from OP's camera-only Cancel (volvo_c1_tko_arming): routes 8e/8f had a ~0.7 s hole between stage 3's
+    // last flag A frame (+0.3 s) and the camera's drop that arms tko_active, and the camera got the BCM's raw hold (handoff 0.34)
     const bool relay_stop = volvo_c1_long_allowed() &&
                             (volvo_c1_recent(volvo_c1_op_braked, volvo_c1_op_brake_ts, VOLVO_C1_BRAKE_RELAY_WINDOW_US) ||
-                             volvo_c1_c2_hold || volvo_c1_tko_active);
+                             volvo_c1_c2_hold || volvo_c1_tko_active || volvo_c1_tko_arming());
     tx &= volvo_c1_brake_test && (relay_stop || volvo_c1_c3_tail()) && volvo_c1_brake_relay_ok(msg);
     if (tx) {
       volvo_c1_relayed = true;

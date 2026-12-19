@@ -102,6 +102,9 @@ class CarController(CarControllerBase):
     self.c1_ecm_exit_fast = False  # the ECM-led exit is the takeover's (moving, up to C1_TKO_EXIT_MAX_SPEED)
     self.c1_resync_tries = 0
     self.c1_resync_last = None  # the frame the last Set burst began
+    self.c1_tko_cancel_first = None  # the takeover's first camera-only Cancel press (C1_TKO_C3_DELAY_FRAMES)
+    self.c1_tko_cancel_frame = None  # the current press (C1_TKO_CANCEL_FRAMES, C1_TKO_CANCEL_RETRY_FRAMES)
+    self.c1_tko_c3 = False  # the camera shown the ECM's standby before its drop (handoff 0.34)
     self.c1_c2_end = None  # the frame the reported hold ends after the stage machine let go
     self.c1_c2_failed = False  # stage 5 came after the camera's standby: nothing more to send
     self.c1_c3_frame = None  # the last frame OP sent the camera C3's masked ECM frames in a stop (starts the C3 tail)
@@ -640,11 +643,17 @@ class CarController(CarControllerBase):
       carlog.warning(f"volvo_c1_c3_tail end after {(self.frame - self.c1_c3_frame) * DT_CTRL:.1f} s at {CS.out.vEgo * 3.6:.1f} km/h")
       self.c1_c3_frame = None
       return
-    can_sends += [create_c1_ecm_acc_off(self.packer, "ACC", f) for f in getattr(CS, "c1_ecm_acc_frames", [])]
-    can_sends += [create_c1_ecm_acc_off(self.packer, "ECM7", f) for f in getattr(CS, "c1_ecm7_frames", [])]
-    can_sends += [create_c1_ecm_acc_off(self.packer, "ECM3", f) for f in getattr(CS, "c1_ecm3_frames", [])]
+    can_sends += self._c1_c3_frames(CS)
     if not any(addr == 0x1B0 and bus == 2 for addr, _, bus in can_sends):
       can_sends += [create_c1_brake_relay(self.packer, f) for f in getattr(CS, "c1_brake_msg_frames", [])]
+
+  def _c1_c3_frames(self, CS) -> list:
+    """C3: the car's ECM frames for the camera with its ACC state off. At param 114 in the ECM's stock standby shape (handoff
+    0.34: 0x145 byte 7 fe/fa, 0x2C5 unchanged), which volvo_c1.h allows only with the takeover."""
+    standby = self.c1_tko_armed
+    return ([create_c1_ecm_acc_off(self.packer, "ACC", f, standby) for f in getattr(CS, "c1_ecm_acc_frames", [])] +
+            [create_c1_ecm_acc_off(self.packer, "ECM7", f, standby) for f in getattr(CS, "c1_ecm7_frames", [])] +
+            [create_c1_ecm_acc_off(self.packer, "ECM3", f, standby) for f in getattr(CS, "c1_ecm3_frames", [])])
 
   def _c1_ecm_exit(self, CS, request_frames, mode_frames) -> list | None:
     """ECM-led exit (C1_ECM_EXIT_FRAMES, route 00000060): after the standby hold, until the ECM drops ACC (0x145 byte 7), the
@@ -1281,9 +1290,7 @@ class CarController(CarControllerBase):
       if self._c1_c3_mode():
         # C3 (every standby hold: the C3 flag, the AEB-on hold, the LKA double-tap commanded stop): the camera sees the
         # ECM's ACC state off from OP's stopping frames on, so the FSM takes the stop as the driver's and doesn't fault
-        sends += [create_c1_ecm_acc_off(self.packer, "ACC", f) for f in getattr(CS, "c1_ecm_acc_frames", [])]
-        sends += [create_c1_ecm_acc_off(self.packer, "ECM7", f) for f in getattr(CS, "c1_ecm7_frames", [])]
-        sends += [create_c1_ecm_acc_off(self.packer, "ECM3", f) for f in getattr(CS, "c1_ecm3_frames", [])]
+        sends += self._c1_c3_frames(CS)
         self.c1_c3_frame = self.frame
       elif (s == 3 and CCP.C1_FULLSTOP_HOLD and getattr(CS, "c1_cam_acc_active", False) and
             since < CCP.C1_C2_CANCEL_FRAMES):
@@ -1602,6 +1609,9 @@ class CarController(CarControllerBase):
       self.c1_resync_set, self.c1_resync_last = CCP.C1_RESYNC_SET_FRAMES, self.frame
       self.c1_resync_tries += 1
       carlog.warning(f"volvo_c1_tko resync Set {self.c1_resync_tries} at {CS.out.vEgo * 3.6:.1f} km/h")
+      # the C3 masks drop with the burst's first Set (_c1_takeover queued this frame's before it started): the panda then lets
+      # the car's own ECM frames (ff) through, so the camera gets the Set and then the engaged ECM, as at a driver's Set
+      can_sends[:] = [m for m in can_sends if not (m[2] == 2 and m[0] in (0x145, 0x2B5, 0x2C5))]
     if self.c1_resync_set > 0 and getattr(CS, "c1_button_frames", None):
       self.c1_resync_set -= 1
       can_sends += [create_c1_set(self.packer, f, bus=2) for f in CS.c1_button_frames]
@@ -1645,6 +1655,8 @@ class CarController(CarControllerBase):
     self.c1_tko_go_frame = self.c1_tko_launch_frame = None
     CS.c1_tko_hold = False
     self.c1_resync_set, self.c1_resync_tries, self.c1_resync_last = 0, 0, None
+    self.c1_tko_cancel_first = self.c1_tko_cancel_frame = None
+    self.c1_tko_c3 = False
 
   def _c1_tko_launch(self, CC, CS) -> float | None:
     """The takeover's launch after OP's Resume (C1_TKO_LAUNCH_*): the request in m/s^2, None once OP's long has the car."""
@@ -1716,24 +1728,43 @@ class CarController(CarControllerBase):
     the ECM's ACC off (C3), as the V60 port shows its camera ACC standby while OP owns the ECM. CarState keeps ACC active for
     openpilot (c1_tko_hold). The resync's Set burst (_c1_resync) goes out without the Cancel and the C3 masks, so the camera
     sees the engaged ECM as at a driver's Set."""
+    CCP = CarControllerParams
     CS.c1_tko_hold = True
     buttons = getattr(CS, "c1_button_frames", [])
     if getattr(CS, "c1_cam_acc_active", True):
       if self.c1_tko_standby:
         return sends  # the camera back (the resync): the episode ends in _c1_longitudinal
-      # the approach, the camera still active: cancel it for the camera only, so volvo_c1.h arms on its drop
-      return sends + [create_c1_cancel(self.packer, f, bus=2) for f in buttons]
+      # the approach, the camera still active: a camera-only Cancel press (again each C1_TKO_CANCEL_RETRY_FRAMES while it
+      # stays active, so volvo_c1.h's window stays open for its drop), then the ECM's standby to the camera as at a driver's
+      # Cancel (handoff 0.34), from OP's braking (its 0x30 relay keeps the camera's first standby frame off the car)
+      if self.c1_tko_cancel_frame is None or self.frame - self.c1_tko_cancel_frame >= CCP.C1_TKO_CANCEL_RETRY_FRAMES:
+        self.c1_tko_cancel_frame = self.frame
+        if self.c1_tko_cancel_first is None:
+          self.c1_tko_cancel_first = self.frame
+      out = list(sends)
+      if self.frame - self.c1_tko_cancel_frame < CCP.C1_TKO_CANCEL_FRAMES:
+        out += [create_c1_cancel(self.packer, f, bus=2) for f in buttons]
+      if not self.c1_tko_c3 and self.c1_bt_flags and self.frame - self.c1_tko_cancel_first >= CCP.C1_TKO_C3_DELAY_FRAMES:
+        self.c1_tko_c3 = True
+        carlog.warning(f"volvo_c1_tko the ECM's standby to the camera at {CS.out.vEgo * 3.6:.1f} km/h, stage {self.c1_fs_stage}")
+      if self.c1_tko_c3:
+        if not any(a == 0x2C5 and b == 2 for a, _, b in out):
+          out += self._c1_c3_frames(CS)
+        if not any(a == 0x270 and b == 0 for a, _, b in out):
+          out += [create_c1_fsm3_clean(self.packer, f) for f in getattr(CS, "c1_fsm3_frames", [])]
+        if not any(a == 0x355 and b == 0 for a, _, b in out):
+          out += self._c1_fsm5_active(CS)
+      return out
     if not self.c1_tko_standby:
       self.c1_tko_standby = True
       carlog.warning(f"volvo_c1_tko the camera is in standby at {CS.out.vEgo * 3.6:.1f} km/h, stage {self.c1_fs_stage}: OP owns ACC")
     # never the camera's live (standby) 0x30 to the car, e.g. the braking relay's copy: the lockout signal (route 60)
     out = [(a, d, b) for a, d, b in sends if not (a == 0x30 and b == 0)]
     if self.c1_resync_set == 0:
-      out += [create_c1_cancel(self.packer, f, bus=2) for f in buttons]
+      # no Cancel in standby (the car's own buttons reach the camera, as in stock standby); the C3 masks drop for the
+      # resync's Set burst, so the camera sees the engaged ECM (fe -> ff) with the Set, as at a driver's Set
       if not any(a == 0x2C5 and b == 2 for a, _, b in out):
-        out += [create_c1_ecm_acc_off(self.packer, "ACC", f) for f in getattr(CS, "c1_ecm_acc_frames", [])]
-        out += [create_c1_ecm_acc_off(self.packer, "ECM7", f) for f in getattr(CS, "c1_ecm7_frames", [])]
-        out += [create_c1_ecm_acc_off(self.packer, "ECM3", f) for f in getattr(CS, "c1_ecm3_frames", [])]
+        out += self._c1_c3_frames(CS)
       if CS.out.vEgo < CarControllerParams.C1_C3_TAIL_MAX_SPEED:
         self.c1_c3_frame = self.frame  # a hand-back at a stop keeps the camera's view masked a few seconds (the C3 tail)
     if not any(a == 0x270 and b == 0 for a, _, b in out):

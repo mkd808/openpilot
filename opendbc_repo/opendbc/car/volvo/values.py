@@ -330,6 +330,12 @@ class CarControllerParams:
   C1_RESYNC_MAX_FRAMES = int(12. / DT_CTRL)  # give up this long after the drive-off (the driver can Set themselves)
   C1_RESYNC_RETRY_FRAMES = int(2. / DT_CTRL)  # the camera not back this long after a burst: another (EUCD_GO_RETRY_TIME)
   C1_RESYNC_TRIES = 3
+  # Handoff 0.34 Part B: the camera follows the ECM, not the button (all 6 real Cancels: 0x145 byte 7 to fe/fa, then 0x2B5,
+  # then its clean standby 10-40 ms later; 8f's camera-only Cancel, held 21 s, left it active 5 s). So the takeover presses
+  # Cancel for the camera like a driver, then shows it the ECM's stock standby (C3, create_c1_ecm_acc_off standby=True)
+  C1_TKO_CANCEL_FRAMES = 30  # the camera-only Cancel, 0.3 s like a real press
+  C1_TKO_CANCEL_RETRY_FRAMES = int(1. / DT_CTRL)  # the camera still active: another press, inside volvo_c1.h's 1.5 s window
+  C1_TKO_C3_DELAY_FRAMES = 6  # the ECM's standby to the camera this long after the press (stock: 60-70 ms)
   # The takeover's own bounds, each inside volvo_c1.h's: OP gives ACC back (the ECM-led exit, then the driver) this long
   # after the camera's last clean active template (panda: VOLVO_C1_TKO_MAX_US 190 s, its replay ceiling VOLVO_C1_C2_MAX_US
   # 200 s; the V40's own service-brake hold limit is 240 s), or at this speed with no resync (panda 45 km/h)

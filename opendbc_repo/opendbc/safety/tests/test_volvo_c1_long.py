@@ -2022,3 +2022,125 @@ class TestVolvoC1PullAwaySpoof(TestVolvoC1PullAway):
     lib.set_controls_allowed(True)
     self.spoof_ok = []
     self._released()
+
+
+# Handoff 0.34 Part B: the camera follows the ECM, not the Cancel button (all 6 real Cancels on 8e/8f/90: 0x145 byte 7 ff/fb ->
+# fe/fa, then 0x2B5's active markers, then the camera's clean standby 10-40 ms later). In the takeover OP may show the camera
+# that standby from its camera-only Cancel on (before the drop): 0x145 byte 7 bit 0 cleared, 0x2C5 unchanged (stock standby
+# keeps the set speed); and the 0x1B0 relay runs from the Cancel too (8e/8f: the camera got the BCM's raw hold for ~0.7 s
+# between stage 3's last flag A frame + 0.3 s and its own drop, which arms tko_active).
+ECM3_RELEASED_STANDBY = ECM3_RELEASED[:7] + bytes([0xfe])
+ECM3_HOLD_STANDBY = bytes([0xa1]) + ECM3_ENGAGED[1:7] + bytes([0xfe])
+
+
+class TestVolvoC1TakeoverStandbyRx(TestVolvoC1Takeover):
+  def setUp(self, param=C1_TAKEOVER):
+    super().setUp(param)
+    self._ecm_frames()
+
+  def _ecm_frames(self):
+    lib.safety_rx_hook(packet((0x2C5, ECM_ACC_ON, 0)))
+    lib.safety_rx_hook(packet((0x2B5, ECM7_ON, 0)))
+
+  def _cancel(self):
+    self.assertTrue(self._tx(ACC_REQUEST, REQUEST))  # OP driving
+    self.assertTrue(self._tx(0x10, CANCEL_STOCK, bus=2))  # the camera only; it stays active (no drop yet)
+
+  def _c3_ok(self, ecm3=ECM3_RELEASED_STANDBY):
+    return [self._tx(0x145, ecm3, bus=2), self._tx(0x2B5, ECM7_OFF, bus=2), self._tx(0x2C5, ECM_ACC_ON, bus=2)]
+
+  def test_ecm_standby_from_the_cancel_before_the_drop(self):
+    self.assertEqual([False] * 3, self._c3_ok())  # not before OP's Cancel
+    self._cancel()
+    self.assertEqual([True] * 3, self._c3_ok())  # ff -> fe, 0x2B5's markers off, 0x2C5 with its set speed
+    for addr in (0x145, 0x2B5, 0x2C5):
+      self.assertEqual(-1, lib.safety_fwd_hook(0, addr))  # the car's own frames stay off the camera meanwhile
+    self.assertTrue(lib.get_controls_allowed())
+    self._cam(FSM0_STANDBY)  # the camera's drop: the takeover arms as before
+    self.assertTrue(lib.get_controls_allowed())
+    self.assertTrue(self._tx(0x145, ECM3_RELEASED_STANDBY, bus=2))
+
+  def test_byte7_only_bit0_cleared(self):
+    self._cancel()
+    self.assertTrue(self._tx(0x145, ECM3_RELEASED, bus=2))  # unchanged (C3's old shape) still allowed
+    self.assertFalse(self._tx(0x145, ECM3_RELEASED[:7] + bytes([0xfc]), bus=2))  # bit 1 too
+    self.assertFalse(self._tx(0x145, ECM3_RELEASED[:7] + bytes([0xfa]), bus=2))  # bit 2: not the ECM's own fa from ff
+    self._ecm(ECM3_DROPPED)  # the ECM itself not engaged (fe): never set to engaged
+    self.assertFalse(self._tx(0x145, ECM3_DROPPED[:7] + bytes([0xff]), bus=2))
+    self.assertFalse(self._tx(0x145, ECM3_RELEASED_STANDBY[:5] + bytes([0x00]) + ECM3_RELEASED_STANDBY[6:], bus=2))
+
+  def test_the_hold_flag_and_byte7_together_in_the_hold(self):
+    self._cancel()
+    self._cam(FSM0_STANDBY)
+    self._speed(0)
+    self._ecm(ECM3_ENGAGED)
+    self.assertTrue(self._tx(0x145, ECM3_HOLD_STANDBY, bus=2))  # b9 ff -> a1 fe
+    self.assertFalse(self._tx(0x145, ECM3_ENGAGED[:7] + bytes([0xfe]), bus=2))  # the hold flag must go with it
+
+  def test_2c5_set_speed_kept_or_zeroed_never_other(self):
+    self._cancel()
+    self.assertTrue(self._tx(0x2C5, ECM_ACC_ON, bus=2))
+    self.assertTrue(self._tx(0x2C5, ECM_ACC_OFF, bus=2))  # C3's old shape still allowed
+    self.assertFalse(self._tx(0x2C5, ECM_ACC_ON[:1] + bytes([0x50]) + ECM_ACC_ON[2:], bus=2))
+
+  def test_no_ecm_standby_above_27(self):
+    self._cancel()
+    self._speed(30)
+    self._ecm_frames()
+    self.assertEqual([False] * 3, self._c3_ok())
+
+  def test_no_ecm_standby_long_after_the_cancel(self):
+    self._cancel()
+    self.t += 1_600_000
+    lib.set_timer(self.t)
+    self._ecm(ECM3_RELEASED)
+    self._ecm_frames()
+    self._cam(FSM0_ACTIVE)
+    self.assertEqual([False] * 3, self._c3_ok())
+
+  def test_no_ecm_standby_with_the_ecm_off(self):
+    self._cancel()
+    self._ecm(ECM3_DROPPED)
+    self.assertFalse(self._tx(0x145, ECM3_DROPPED, bus=2))
+
+  def test_no_byte7_mask_without_the_takeover(self):
+    # 178/50 keep C3's old shape: only the hold flag (0x145) and 0x2C5 zeroed
+    self.setUp(C1_BRAKE_TEST)
+    lib.set_controls_allowed(True)
+    self._speed(2)
+    self.assertTrue(self._tx(ACC_REQUEST, stopping(REQUEST, 1, 1, 0)))  # OP's stop: C3's own window
+    self.assertTrue(self._tx(0x145, ECM3_RELEASED, bus=2))
+    self.assertFalse(self._tx(0x145, ECM3_RELEASED_STANDBY, bus=2))
+    self.assertTrue(self._tx(0x2C5, ECM_ACC_OFF, bus=2))
+    self.assertFalse(self._tx(0x2C5, ECM_ACC_ON, bus=2))
+
+  def test_brake_relay_has_no_hole_before_the_drop(self):
+    # 8f 125.62-126.37: at the standstill, stage 3's flag A over > 0.3 s ago, the camera still active and the BCM holding
+    self._cancel()
+    self._speed(0)
+    self.assertTrue(self._tx(ACC_REQUEST, with_flags(with_request(REQUEST, -20), 1, 1)))  # OP's flag A
+    self.t += 400_000
+    lib.set_timer(self.t)
+    self._ecm(ECM3_ENGAGED)
+    lib.safety_rx_hook(packet((0x1B0, BRAKE_HOLD, 0)))
+    self.assertTrue(self._tx(0x1B0, BRAKE_NONE, bus=2))  # the hold masked for the camera
+    self.assertEqual(-1, lib.safety_fwd_hook(0, 0x1B0))  # and the car's own frame held back
+    self.assertFalse(self._tx(0x1B0, BRAKE_HOLD[:2] + bytes([0xe1]) + BRAKE_HOLD[3:], bus=2))  # never anything else
+
+  def test_brake_relay_hole_still_closed_without_the_cancel(self):
+    # without OP's camera-only Cancel there is no takeover window: the relay needs OP's braking as before
+    self.assertTrue(self._tx(ACC_REQUEST, with_flags(with_request(REQUEST, -20), 1, 1)))
+    self._speed(0)
+    self.t += 400_000
+    lib.set_timer(self.t)
+    self._ecm(ECM3_ENGAGED)
+    lib.safety_rx_hook(packet((0x1B0, BRAKE_HOLD, 0)))
+    self.assertFalse(self._tx(0x1B0, BRAKE_NONE, bus=2))
+
+  def test_fsm3_mask_from_the_cancel(self):
+    fsm3 = bytes.fromhex("0000ffff87000100")  # the camera's 0x270 with its cancel pulse (8f's standby)
+    lib.safety_rx_hook(packet((0x270, fsm3, 2)))
+    self.assertFalse(self._tx(0x270, fsm3[:6] + bytes([0]) + fsm3[7:]))  # not before OP's Cancel
+    self._cancel()
+    lib.safety_rx_hook(packet((0x270, fsm3, 2)))
+    self.assertTrue(self._tx(0x270, fsm3[:6] + bytes([0]) + fsm3[7:]))

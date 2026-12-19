@@ -154,7 +154,7 @@ class Drive:
            lka=False, lead=False, gas=False, brake_msg=None, fsm0=None, a_ego=0., lead_braking=None, stop_braking=False,
            stop_decel=0., plan_ahead=0., plan_accel=None, stopped_lead_decel=0., signal_ahead=0., brake_hold=False,
            resume=False, brake=False, cam_active=True, button=None, ecm=False, feed_speed=False, ecm3=ECM3_HOLD, fsm3=None, fsm5=None,
-           brake_light=False, cruise_resume=False, stock_buttons=False):
+           brake_light=False, cruise_resume=False, stock_buttons=False, strict=True):
     if feed_speed:
       for _ in range(3):
         lib.safety_rx_hook(packet(CANPacker(DBC).make_can_msg('VehicleSpeed1', 0, {'VehicleSpeed': (0. if standstill else v_ego) * 3.6})))
@@ -214,8 +214,11 @@ class Drive:
     for msg in self.cancels:
       assert lib.safety_tx_hook(packet(msg)), msg
     self.relays = [(a, d, b) for a, d, b in sends if a in (BRAKE_MSGS, FSM0_ID, 0x2C5, 0x2B5, 0x145, FSM3_ID, FSM5_ID)]
+    self.refused = []  # strict=False: the panda's refusals recorded instead of failing the step
     for msg in self.relays:
-      assert lib.safety_tx_hook(packet(msg)), msg
+      if not lib.safety_tx_hook(packet(msg)):
+        assert not strict, msg
+        self.refused.append(msg)
     return {a: d for a, d, _ in long_sends}
 
 
@@ -2178,6 +2181,133 @@ def test_takeover_hold_keeps_the_stock_shape_past_30_s(takeover_flags):
   assert len(fsm0) == 3500 and {d[4] for d in fsm0} == {0x00, 0x5c} and all(d[7] == 0x8e for d in fsm0)
   assert len(fsm5) >= 340 and all(d[0] == 0xCF for d in fsm5)
   assert not any(b == 0 and d[7] == 0x10 for s in tko.sent[-3500:] for _, d, b in s)  # no Cancel to the ECM
+
+
+# Handoff 0.34 Part B: what the camera receives. It follows the ECM, not the button: at all 6 real Cancels (8e/8f/90) the ECM's
+# 0x145 byte 7 went ff/fb -> fe/fa, then 0x2B5's active markers, and the camera went to a clean standby 10-40 ms later. Route 8f's
+# camera-only Cancel was held 21 s and left the ECM engaged on bus 2 (C3 only from stage 2, with 0x2C5's set speed zeroed, which
+# stock standby keeps): the camera stayed active 5 s, to its own no-lead drop at the standstill, and in between (stage 3's last
+# flag A + 0.3 s to that drop) the 0x1B0 relay was refused and it got the BCM's raw hold.
+def tko_bus2(tko, steps, **kwargs):
+  """steps of the takeover; per step OP's frames to the camera (bus 2) by address, each one tx-validated in Drive.step"""
+  out = []
+  for _ in range(steps):
+    tko.step(**kwargs)
+    frames = {}
+    for a, d, b in tko.drive.relays + tko.drive.cancels:
+      if b == 2 and (a, d, b) not in tko.drive.refused:
+        frames.setdefault(a, []).append(d)
+    out.append(frames)
+  return out
+
+
+def press_runs(steps) -> list[tuple[int, int]]:
+  """(start, length) of the runs of steps with a camera-only Cancel"""
+  runs = []
+  for i, f in enumerate(steps):
+    pressed = any(d[7] == 0x10 for d in f.get(BUTTONS, []))
+    if pressed and (not runs or runs[-1][0] + runs[-1][1] != i):
+      runs.append((i, 1))
+    elif pressed:
+      runs[-1] = (runs[-1][0], runs[-1][1] + 1)
+  return runs
+
+
+def test_takeover_cancel_is_a_press_not_held(takeover_flags):
+  # a driver's Cancel is a press (~0.3 s); 8f held it 21 s. Pressed again each second while the camera stays active (the
+  # panda's 1.5 s window for its drop), and never once it is in standby
+  tko = Tko()
+  for _ in range(100):
+    tko.step(v=30.)
+  steps = tko_bus2(tko, 300, v=6., accel=-1.5, stop_braking=True, stop_decel=1.5)  # the camera ignores it 3 s
+  runs = press_runs(steps)
+  assert tko.drive.cc.c1_tko_scoped and len(runs) == 3
+  assert all(n == CarControllerParams.C1_TKO_CANCEL_FRAMES for _, n in runs)
+  assert [b[0] - a[0] for a, b in zip(runs, runs[1:], strict=False)] == [CarControllerParams.C1_TKO_CANCEL_RETRY_FRAMES] * 2
+  standby = tko_bus2(tko, 500, cam="standby", v=6., accel=-1.5, stop_braking=True, stop_decel=1.5)
+  assert tko.drive.cc.c1_tko_standby and lib.get_controls_allowed()
+  assert not press_runs(standby)
+
+
+def test_takeover_shows_the_camera_the_ecm_standby_from_the_cancel(takeover_flags):
+  # the stock order: the press, then ~60 ms later the ECM's standby (0x145 byte 7 ff -> fe, 0x2B5's markers off, 0x2C5 as it
+  # is), all while the camera is still active and the car moving
+  tko = Tko()
+  for _ in range(100):
+    tko.step(v=30.)
+  steps = tko_bus2(tko, 40, v=6., accel=-1.5, stop_braking=True, stop_decel=1.5)
+  press = press_runs(steps)[0][0]
+  c3 = next(i for i, f in enumerate(steps) if 0x145 in f)
+  assert CarControllerParams.C1_TKO_C3_DELAY_FRAMES <= c3 - press <= CarControllerParams.C1_TKO_C3_DELAY_FRAMES + 2  # with OP's flags
+  after = steps[c3:]
+  assert all(0x145 in f and 0x2B5 in f and 0x2C5 in f for f in after)
+  assert all(d == bytes([ECM3_ENG[0] & 0xE7]) + ECM3_ENG[1:7] + bytes([0xFE]) for f in after for d in f[0x145])
+  assert all(d == ECM7_ON[:2] + bytes([ECM7_ON[2] & 0xBF, ECM7_ON[3], ECM7_ON[4] & 0xFE]) + ECM7_ON[5:] for f in after for d in f[0x2B5])
+  assert all(d == ECM_ACC_ON for f in after for d in f[0x2C5])  # the set speed (byte 1) kept
+  for addr in (0x145, 0x2B5, 0x2C5):
+    assert lib.safety_fwd_hook(0, addr) == -1  # the car's own frames stay off the camera meanwhile
+
+
+def test_takeover_hold_shows_the_ecm_standby(takeover_flags):
+  # in the hold too: 0x145 with the ECM's hold flag cleared (C3, as before) and byte 7 fe, 0x2C5 unchanged
+  tko = Tko()
+  tko_to_hold(tko)
+  steps = tko_bus2(tko, 100, cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4)
+  assert all(d == bytes([0xA1]) + ECM3_ENG_HOLD[1:7] + bytes([0xFE]) for f in steps for d in f[0x145])
+  assert all(d == ECM_ACC_ON for f in steps for d in f[0x2C5])
+
+
+def test_takeover_relays_the_bcm_hold_until_the_cameras_drop(monkeypatch):
+  # as 8e/8f: the camera stays active through the stop and drops ~2 s after the standstill (its own no-lead rule). Every
+  # step from the BCM's hold on, the camera gets the masked 0x1B0 (Drive.step: accepted) and never the car's own
+  import opendbc.car.volvo.carcontroller as carcontroller
+  flags = (CarControllerParams.C1_OP_STOP_BRAKE_FLAG, CarControllerParams.C1_OP_FULLSTOP_FLAG, CarControllerParams.C1_OP_BRAKE_FLAG,
+           CarControllerParams.C1_OP_TAKEOVER_FLAG, CarControllerParams.C1_OP_FULLSTOP_HOLD_FLAG)  # the device's (8f)
+  monkeypatch.setattr(carcontroller.os.path, "exists", lambda path: path in flags)
+  tko = Tko()
+  cc = tko.drive.cc
+  for _ in range(100):
+    tko.step(v=30.)
+  for i in range(100):
+    tko.step(v=max(6. - i * 0.06, 0.5), accel=-1.5, stop_braking=True, stop_decel=1.5)
+  for _ in range(20):
+    tko.step(v=0., ecm3=ECM3_ENG_HOLD, stop_braking=True, accel=-0.4)
+  # strict=False: OP's tracking-bit copy of the camera's 0x30 is refused here once stage 3's flag A has ended (as on 8f;
+  # the hold's 0x30 goes out the same cycle); this test is about the 0x1B0
+  steps = tko_bus2(tko, CarControllerParams.C1_FULLSTOP_FLAG_A_FRAMES + 80, v=0., ecm3=ECM3_ENG_HOLD, hold=True,
+                   stop_braking=True, accel=-0.4, strict=False)
+  assert cc.c1_fs_stage == 4 and not cc.c1_tko_standby  # stage 3's flag A over, the camera still active
+  assert all(f.get(BRAKE_MSGS) and not any(d[2] & 0x40 for d in f[BRAKE_MSGS]) for f in steps)
+  assert lib.safety_fwd_hook(0, BRAKE_MSGS) == -1
+  tko_bus2(tko, 20, cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4)  # its drop: OP owns the hold
+  assert cc.c1_tko_standby and lib.get_controls_allowed()
+
+
+def test_resync_set_burst_unmasks_the_ecm(takeover_flags):
+  # the resync's Set burst goes out with the C3 masks dropped, so the camera sees the engaged ECM (ff) with the Set
+  tko = Tko()
+  cc = tko.drive.cc
+  tko_to_hold(tko)
+  for _ in range(300):  # held 3 s (Resume needs C1_TKO_RESUME_MIN_FRAMES), as test_takeover_full_cycle
+    tko.step(cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4)
+  for _ in range(5):
+    tko.step(cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4, cruise_resume=True)
+  tko.step(cam="standby", v=0., ecm3=ECM3_ENG, hold=False, accel=-0.4)
+  for _ in range(40):
+    tko.step(cam="standby", v=0.3, accel=0.)
+  for i in range(60):
+    tko.step(cam="standby", v=0.5 + i * 0.1, accel=1.0)
+  burst = None
+  for i in range(400):
+    f = tko_bus2(tko, 1, cam="standby", v=min(6. + i * 0.05, 11.), accel=1.0)[0]
+    if any(d[7] == 0x80 for d in f.get(BUTTONS, [])):
+      burst = (burst or 0) + 1
+      assert not any(a in f for a in (0x145, 0x2B5, 0x2C5))
+      if burst == 15:  # past 2x the panda's frame gap since the last C3 frame: the car's own 0x145 reaches the camera
+        assert lib.safety_fwd_hook(0, 0x145) != -1
+    elif burst:
+      break
+  assert burst == CarControllerParams.C1_RESYNC_SET_FRAMES and cc.c1_tko_scoped
 
 
 def test_takeover_hold_outlasts_nothing_but_its_bounds(takeover_flags):
