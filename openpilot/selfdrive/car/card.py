@@ -86,7 +86,6 @@ from openpilot.starpilot.controllers.mode_actions import TOGGLE_AOL_KIND, ModeAc
 from openpilot.starpilot.schema_cache import get_cache, prewarm_cache_contracts, put_cache
 
 REPLAY = "REPLAY" in os.environ
-PARAMS_THREAD_CORES = {0, 1, 2}  # little cores; pandad is on core 3, card's 100 Hz loop on core 4
 
 EventName = log.OnroadEvent.EventName
 DISTANCE_GESTURE_KEYS = {Press.SHORT: ('DistanceButtonControl', 0),
@@ -1973,13 +1972,8 @@ class Car(VehicleKeepalive):
         self.switchback_settings_owner = worker.view
 
   def params_thread(self, evt):
-    # The 100 Hz loop owns core 4 (config_realtime_process); this thread inherited its core and its RT priority. Move it to
-    # the little cores (not pandad's core 3) at normal priority: pid 0 is this thread only on Linux. Handoff 0.42
-    try:
-      os.sched_setaffinity(0, PARAMS_THREAD_CORES)
-      os.sched_setscheduler(0, os.SCHED_OTHER, os.sched_param(0))
-    except (AttributeError, OSError):
-      pass  # not Linux, or the cores don't exist (a Mac test run)
+    # Stays on card's core 4 at its RT priority: this thread shares card's GIL, so on a slower or preemptible core it
+    # stalls the 100 Hz loop past AOL's 30 ms carState lease (commIssue, routes 97/98). Handoff 0.43
     next_cruise_read = 0.0
     while not evt.is_set():
       settings_worker = getattr(self, 'conditional_settings_worker', None)
