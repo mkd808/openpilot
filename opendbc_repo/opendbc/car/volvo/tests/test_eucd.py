@@ -311,3 +311,26 @@ def test_radar_publishes_an_esr_track():
   assert point.dRel == pytest.approx(40., abs=0.1)
   assert point.yRel == pytest.approx(0., abs=0.1)
   assert point.vRel == pytest.approx(-2., abs=0.01)
+
+
+def test_radar_decodes_only_the_track_signals_it_reads():
+  # handoff 0.42: decoding all 12 signals of the 64 tracks was a quarter of card's time on the device. The 4 update() reads,
+  # nothing else, and the same point as a parser that decodes everything
+  from opendbc.can.parser import CANParser
+  from opendbc.car.volvo.eucd_params import CANBUS
+  from opendbc.car.volvo.radar_interface import DELPHI_ESR_TRACK_NAMES, TRACK_SIGNALS, RadarInterface
+  ri = RadarInterface(params())
+  assert all(set(ri.rcp.vl[name]) == set(TRACK_SIGNALS) for name in DELPHI_ESR_TRACK_NAMES)
+  full = CANParser(DBC[CAR.VOLVO_V60][Bus.radar], [(name, 20) for name in DELPHI_ESR_TRACK_NAMES], CANBUS.body)
+  packer = CANPacker(DBC[CAR.VOLVO_V60][Bus.radar])
+  track = {"CAN_TX_TRACK_STATUS": 3, "CAN_TX_TRACK_RANGE": 23.4, "CAN_TX_TRACK_ANGLE": -4.2, "CAN_TX_TRACK_RANGE_RATE": -1.37,
+           "CAN_TX_TRACK_WIDTH": 2.5, "CAN_TX_TRACK_ROLLING_COUNT": 1, "CAN_TX_TRACK_LAT_RATE": 0.5}
+  ret = None
+  for sweep in range(4):
+    frames = [CanData(*packer.make_can_msg(name, CANBUS.body, track if name == "Target7" else {})) for name in DELPHI_ESR_TRACK_NAMES]
+    ret = ri.update([(1_000_000_000 + sweep * 50_000_000, frames)])
+    full.update([(1_000_000_000 + sweep * 50_000_000, frames)])
+  assert ret is not None and len(ret.points) == 1 and not ret.errors.canError
+  for sig in TRACK_SIGNALS:
+    assert ri.rcp.vl["Target7"][sig] == full.vl["Target7"][sig]
+  assert ri.rcp.can_valid == full.can_valid

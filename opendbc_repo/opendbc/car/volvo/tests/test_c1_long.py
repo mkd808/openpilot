@@ -154,7 +154,7 @@ class Drive:
            lka=False, lead=False, gas=False, brake_msg=None, fsm0=None, a_ego=0., lead_braking=None, stop_braking=False,
            stop_decel=0., plan_ahead=0., plan_accel=None, stopped_lead_decel=0., signal_ahead=0., brake_hold=False,
            resume=False, brake=False, cam_active=True, button=None, ecm=False, feed_speed=False, ecm3=ECM3_HOLD, fsm3=None, fsm5=None,
-           brake_light=False, cruise_resume=False, stock_buttons=False, strict=True, brake_pressure=0):
+           brake_light=False, cruise_resume=False, stock_buttons=False, strict=True, brake_pressure=0, long_state=None):
     if feed_speed:
       for _ in range(3):
         lib.safety_rx_hook(packet(CANPacker(DBC).make_can_msg('VehicleSpeed1', 0, {'VehicleSpeed': (0. if standstill else v_ego) * 3.6})))
@@ -197,6 +197,8 @@ class Drive:
     cc = structs.CarControl.new_message(longActive=long_active, enabled=enabled)
     cc.cruiseControl.resume = cruise_resume
     cc.actuators.accel = accel
+    if long_state is not None:
+      cc.actuators.longControlState = long_state
     cc.hudControl.leadVisible = lead
     cc.hudControl.leadBraking = lead if lead_braking is None else lead_braking
     cc.hudControl.stopBraking = stop_braking
@@ -2640,6 +2642,67 @@ def test_takeover_relay_masks_the_hold_through_the_launch(takeover_flags):
     tko.step(cam="standby", v=0., ecm3=ECM3_ENG, hold=True, accel=0.)  # the ECM a1, the BCM still holding (the launch's start)
     relays = [d for a, d, b in tko.drive.relays if a == BRAKE_MSGS and b == 2]
     assert relays and not any(d[2] & 0x40 for d in relays)
+
+
+# Handoff 0.41 C, route 95 at 107.63 / 157.73: both launches logged "launch end (a stop) after 0.93 s at 1.1-1.2 km/h": the
+# planner kept stopBraking and its stopping state (-2.00) for ~1.5 s after the Resume, for the stop line the car stood at
+STOPPING = structs.CarControl.Actuators.LongControlState.stopping
+PID = structs.CarControl.Actuators.LongControlState.pid
+
+
+def tko_95_launching(tko):
+  """route 93's templates, the Resume, the BCM lets go: returns once the launch's request ramps, the car still at 0."""
+  tko_93_launch(tko)
+  for _ in range(10):
+    tko.step(cam="standby", v=0., ecm3=ECM3_ENG, hold=False, accel=-2.0, stop_braking=True, long_state=STOPPING)
+  assert tko.drive.cc.c1_tko_launch_frame is not None
+
+
+def test_takeover_launch_survives_the_planners_stale_stop(takeover_flags, monkeypatch):
+  # the stale stop (stopBraking + stopping, -2.00) through 1.3 m/s (4.7 km/h): the launch keeps ramping to +12, ends at 5 km/h
+  logs = logs_of(monkeypatch)
+  tko = tko_93()
+  cc = tko.drive.cc
+  tko_95_launching(tko)
+  reqs = []
+  for i in range(140):  # route 95: 0 -> 5 km/h in ~1.8 s
+    out = tko.step(cam="standby", v=min(0.1 + i * 0.01, 1.3), accel=-2.0, stop_braking=True, long_state=STOPPING)
+    reqs.append((out[FSM2][7] & 0x7F) - 64)
+    assert cc.c1_tko_launch_frame is not None, logs
+    assert out[FSM4][6] & 0x3 == LongMode.DRIVE and not out[FSM2][0] & 0x08
+  assert min(reqs) > 0 and max(reqs) == CarControllerParams.C1_PA_REQ_MAX
+  assert not any("launch end" in m for m in logs), logs
+  tko.step(cam="standby", v=1.5, accel=0.6, long_state=PID)  # 5.4 km/h, the planner in pid
+  assert cc.c1_tko_launch_frame is None
+  assert any("volvo_c1_tko launch end (speed)" in m for m in logs), logs
+  assert lib.get_controls_allowed()
+
+
+@pytest.mark.parametrize("kwargs, why", [
+  (dict(lead=True, lead_braking=True, accel=-2.0, stop_braking=True, long_state=STOPPING), "volvo_c1_tko launch end (a lead)"),  # a lead OP brakes for
+  (dict(lead=True, lead_braking=True, accel=0.5, long_state=PID), "volvo_c1_tko launch end (a lead)"),  # radar's closing lead (volvo_stop_braking)
+  (dict(stop_braking=True, accel=0., long_state=PID), "volvo_c1_tko launch end (a stop)"),  # the planner left stopping and still sees a stop: fresh
+  (dict(stop_braking=True, accel=-2.0, long_state=STOPPING, long_active=False), "volvo_c1_tko end ("),  # Cancel / OP off: the takeover ends
+  (dict(stop_braking=True, accel=-2.0, long_state=STOPPING, brake=True), "volvo_c1_tko end ("),  # the driver's brake: the takeover ends
+])
+def test_takeover_launch_still_ends_at_once(takeover_flags, monkeypatch, kwargs, why):
+  logs = logs_of(monkeypatch)
+  tko = tko_93()
+  cc = tko.drive.cc
+  tko_95_launching(tko)
+  tko.step(cam="standby", v=0.5, **kwargs)  # 1.8 km/h, as route 95's "a stop" at 1.1-1.2
+  assert cc.c1_tko_launch_frame is None
+  assert any(why in m for m in logs), logs
+
+
+def test_takeover_launch_lead_not_at_a_standstill(takeover_flags, monkeypatch):
+  # as the old "a stop": nothing ends the launch for a lead before the car moves (0.3 m/s), so no new standstill end
+  logs = logs_of(monkeypatch)
+  tko = tko_93()
+  cc = tko.drive.cc
+  tko_95_launching(tko)
+  tko.step(cam="standby", v=0.1, lead=True, lead_braking=True, accel=-2.0, stop_braking=True, long_state=STOPPING)
+  assert cc.c1_tko_launch_frame is not None and not any("launch end" in m for m in logs), logs
 
 
 def test_takeover_driver_resume_the_ecm_keeps_its_hold(takeover_flags, monkeypatch):

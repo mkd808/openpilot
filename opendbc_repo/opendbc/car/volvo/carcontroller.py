@@ -1781,11 +1781,16 @@ class CarController(CarControllerBase):
       self.c1_tko_rehold_cue = True
       self._c1_fs_go(3, CS, "re-held")
       return None
-    braking = (CC.actuators.longControlState not in (LongCtrlState.stopping, LongCtrlState.starting) and
-               CS.out.vEgo > CCP.C1_PA_SPOOF_BRAKE_V and CC.actuators.accel < CCP.C1_PA_SPOOF_BRAKE_ACCEL)
+    planner_left_stop = CC.actuators.longControlState not in (LongCtrlState.stopping, LongCtrlState.starting)
+    braking = planner_left_stop and CS.out.vEgo > CCP.C1_PA_SPOOF_BRAKE_V and CC.actuators.accel < CCP.C1_PA_SPOOF_BRAKE_ACCEL
+    # route 95 (107.63 / 157.73): stopBraking stays on for ~1.5 s after the Resume with the planner still stopping (-2.00, the
+    # stop line the car is standing at), so "a stop" ended both launches at 1.1-1.2 km/h. Only a stop the planner has left its
+    # stopping state for ends the launch; a lead it brakes for (or radar's closing lead) ends it at once, as the driver does
     why = ("speed" if CS.out.vEgo >= CCP.C1_TKO_LAUNCH_END_SPEED else "time" if since > CCP.C1_TKO_LAUNCH_MAX_FRAMES else
-           "the planner brakes" if braking else "a stop" if CC.hudControl.stopBraking and CS.out.vEgo > CCP.C1_PA_SPOOF_BRAKE_V else
-           "disengaged" if not CC.longActive or CS.out.gasPressed or CS.out.brakePressed else None)
+           "disengaged" if not CC.longActive or CS.out.gasPressed or CS.out.brakePressed else
+           "a lead" if CC.hudControl.leadVisible and CC.hudControl.leadBraking and CS.out.vEgo > CCP.C1_PA_SPOOF_BRAKE_V else
+           "the planner brakes" if braking else
+           "a stop" if CC.hudControl.stopBraking and planner_left_stop and CS.out.vEgo > CCP.C1_PA_SPOOF_BRAKE_V else None)
     if why is not None:
       carlog.warning(f"volvo_c1_tko launch end ({why}) after {since * DT_CTRL:.2f} s at {CS.out.vEgo * 3.6:.1f} km/h, " +
                      f"request {self.c1_tko_launch_req:+d}")
