@@ -179,3 +179,21 @@ def test_alert_files_age_by_their_own_limit(tmp_path):
   assert press_gas.active(104.5) and not press_gas.active(100. + PRESS_GAS_MAX_AGE_S + 0.1)
   op_stop = TapBrakeAlert(str(path), OP_STOP_MAX_AGE_S)
   assert op_stop.active(300.) and not op_stop.active(100. + OP_STOP_MAX_AGE_S + 1.)  # a hold lasts up to 195 s
+
+
+def test_cam_cancel_alert_follows_the_car_sides_file(tmp_path):
+  # handoff 0.46: the camera's own ACC cancel while rolling; the car side ends it at C1_CAM_CANCEL_MAX_FRAMES (4 s), a file
+  # older than CAM_CANCEL_MAX_AGE_S is a crashed card's
+  from opendbc.car import DT_CTRL
+  from opendbc.car.volvo.values import CarControllerParams
+  from openpilot.selfdrive.selfdrived.volvo_brake_gap import (CAM_CANCEL_EVENT_TYPE, CAM_CANCEL_MAX_AGE_S, PRESS_GAS_EVENT_TYPE,
+                                                              TAP_BRAKE_EVENT_TYPE, TapBrakeAlert)
+  assert CAM_CANCEL_EVENT_TYPE == 'volvoCamCancel' and CAM_CANCEL_EVENT_TYPE not in (TAP_BRAKE_EVENT_TYPE, PRESS_GAS_EVENT_TYPE)
+  assert CarControllerParams.C1_CAM_CANCEL_MAX_FRAMES * DT_CTRL < CAM_CANCEL_MAX_AGE_S
+  assert CarControllerParams.C1_CAM_CANCEL_ALERT_FILE.startswith("/dev/shm/")
+  path = tmp_path / "volvo_c1_cam_cancel"
+  alert = TapBrakeAlert(str(path), CAM_CANCEL_MAX_AGE_S)
+  assert not alert.active(100.)
+  path.write_text("100.000")
+  assert alert.active(100.) and alert.active(100. + CAM_CANCEL_MAX_AGE_S - 0.1)
+  assert not alert.active(100. + CAM_CANCEL_MAX_AGE_S + 0.1)

@@ -3618,3 +3618,128 @@ def test_fsm0_template_variant_expires_after_200_s():
   live = [{"Byte_4_b6_0": 0x00}, {"Byte_4_b6_0": 0x5c}]  # the 0x00 variant gone: both live variants get the 0x5c one
   assert cc._c1_fsm0_hold_src(SimpleNamespace(c1_fsm0_frames=live)) == [cc.c1_tpl_fsm0s[True]] * 2
   assert CarControllerParams.C1_TPL_MAX_FRAMES * DT_CTRL == 200.
+
+
+# Handoff 0.46 (route 99 L2, 544.02 s): the ECM enters its hold (b9) ~3.1 s after every standstill. L2's launch came 0.34 s
+# into it, and the ECM answered with 12 b9/a1 re-holds in 0.76 s and dropped ACC at 2.9 km/h; L1/L3/L4 came 2.2-9.7 s into b9.
+def tko_hold_ecm_released(tko, steps=150):
+  """OP's hold (stage 4) with the BCM holding and the ECM engaged but not (yet) in its own hold: a1/ff."""
+  for _ in range(steps):
+    tko.step(cam="standby", v=0., ecm3=ECM3_ENG, hold=True, accel=-0.4)
+  assert tko.drive.cc.c1_fs_stage == 4 and not tko.drive.cc.c1_ecm_hold
+
+
+def test_takeover_op_resume_waits_for_the_ecms_hold(takeover_flags):
+  # Resume Assist's (or the green light's) request from the ECM's first b9 frame: OP's Resume only once b9 has lasted 1.0 s
+  tko = Tko()
+  cc = tko.drive.cc
+  tko_to_hold(tko)
+  tko_hold_ecm_released(tko)
+  first = None
+  for i in range(120):
+    tko.step(cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4, cruise_resume=True)
+    if first is None and any(b == 0 and d[7] & 0x20 for _, d, b in tko.drive.cancels):
+      first = i
+  assert first is not None and first >= CarControllerParams.C1_TKO_ECM_HOLD_MIN_FRAMES - 1, first
+  assert first <= CarControllerParams.C1_TKO_ECM_HOLD_MIN_FRAMES + 2, first
+  assert cc.c1_tko_go_frame is not None and not cc.c1_tko_go_driver and lib.get_controls_allowed()
+
+
+def test_takeover_op_resume_needs_the_ecm_hold_again_after_a_flicker(takeover_flags):
+  # a b9 that drops out restarts the count: 0.9 s of b9, one a1 frame, then OP waits another full second
+  tko = Tko()
+  tko_to_hold(tko)
+  tko_hold_ecm_released(tko)
+  for _ in range(90):
+    tko.step(cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4)
+  tko.step(cam="standby", v=0., ecm3=ECM3_ENG, hold=True, accel=-0.4)
+  sent = []
+  for _ in range(CarControllerParams.C1_TKO_ECM_HOLD_MIN_FRAMES - 5):
+    tko.step(cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4, cruise_resume=True)
+    sent += [d for _, d, b in tko.drive.cancels if b == 0 and d[7] & 0x20]
+  assert not sent and tko.drive.cc.c1_tko_go_frame is None
+
+
+@pytest.mark.parametrize("b9_frames, early", [(34, True), (CarControllerParams.C1_TKO_ECM_HOLD_MIN_FRAMES + 10, False)])
+def test_takeover_driver_resume_launches_and_logs_an_early_press(takeover_flags, monkeypatch, b9_frames, early):
+  # the driver's press reaches the ECM on the car's bus whatever OP does (L2: b9 -> a1 +0.1 s), so OP still launches on it;
+  # a press inside the ECM's first second of b9 is logged as early for the next drive's tally
+  logs = logs_of(monkeypatch)
+  tko = Tko()
+  cc = tko.drive.cc
+  tko_to_hold(tko)
+  tko_hold_ecm_released(tko)
+  for _ in range(b9_frames):
+    tko.step(cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4)
+  tko.step(cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4, resume=True)
+  assert cc.c1_tko_go_frame is not None and cc.c1_tko_go_driver
+  line = [m for m in logs if "volvo_c1_tko resume driver after" in m]
+  assert len(line) == 1 and ("early: the ECM in b9 only 0.3" in line[0]) == early, line
+  for _ in range(7):
+    tko.step(cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4)
+  tko.step(cam="standby", v=0., ecm3=ECM3_ENG, hold=False, accel=-0.4)
+  assert cc.c1_fs_stage == 0 and cc.c1_tko_launch_frame is not None
+  out = tko.step(cam="standby", v=0.3, accel=0.)
+  assert out[FSM4][6] & 0x3 == LongMode.DRIVE and lib.get_controls_allowed()
+
+
+# Handoff 0.46: the camera's own ACC cancel while rolling (routes 98 at 335.575, 99 at 408.187: its target lost creeping after
+# a Resume, ECM fe, a quiet disengage) raises "TAKE CONTROL". Routes 70-99: 24 drops with 0x10 at 1.9-25.8 km/h, all real; 0x08
+# with the camera staying active (17, routes 74-86) is not a cancel.
+FSM0_ACTIVE_98 = bytes.fromhex("b1902f005c00438e")
+FSM0_CANCEL_98 = bytes.fromhex("b1902f107c00438a")  # route 98 at 335.575: byte 3 0x10, byte 7 8e -> 8a, 3.9 km/h
+FSM0_CANCEL_08 = bytes.fromhex("b1902f080000438a")  # the 0x08 code with the drop
+FSM0_ACTIVE_08 = bytes.fromhex("b1902f080000438f")  # 0x08 with the camera still active (route 81 at 282.24)
+
+
+def cam_cancel_drive(monkeypatch, cancel=FSM0_CANCEL_98, v=1.1, after=30, **kwargs):
+  """Stock ACC active at v m/s (openpilot not engaged), then the camera's frame `cancel`, then `after` steps of it."""
+  files = press_gas_files(monkeypatch)
+  logs = logs_of(monkeypatch)
+  drive = Drive()
+  for _ in range(20):
+    drive.step(0., long_active=False, enabled=False, v_ego=v, fsm0=FSM0_ACTIVE_98)
+  active = bool(cancel[7] & 0x04)
+  for _ in range(after + 1):
+    drive.step(0., long_active=False, enabled=False, v_ego=v, fsm0=cancel, cam_active=active, **kwargs)
+  on = [p == CarControllerParams.C1_CAM_CANCEL_ALERT_FILE and o for p, o in files]
+  return drive, files, logs, any(on)
+
+
+@pytest.mark.parametrize("cancel", [FSM0_CANCEL_98, FSM0_CANCEL_08])
+def test_camera_cancel_while_rolling_raises_take_control(monkeypatch, cancel):
+  drive, files, logs, on = cam_cancel_drive(monkeypatch, cancel)
+  assert on and drive.cc.c1_cc_frame is not None
+  assert any("volvo_c1_cam_cancel start: the camera dropped ACC (0x30 byte 3 " in m and "at 4.0 km/h" in m for m in logs), logs
+
+
+@pytest.mark.parametrize("kwargs", [dict(cancel=FSM0_ACTIVE_08), dict(v=0.2), dict(gas=True), dict(brake=True)])
+def test_no_camera_cancel_alert(monkeypatch, kwargs):
+  # 0x08 with the camera still active; nearly stopped (route 99's seatbelt at 0 km/h: the car's own logic, untouched); the
+  # driver already on the gas or the brake
+  drive, files, logs, on = cam_cancel_drive(monkeypatch, **kwargs)
+  assert not on and drive.cc.c1_cc_frame is None and not any("cam_cancel start" in m for m in logs)
+
+
+@pytest.mark.parametrize("end, why", [(dict(brake=True), "the brake"), (dict(gas=True), "the gas"), (dict(v_ego=0.1), "stopped")])
+def test_camera_cancel_alert_ends(monkeypatch, end, why):
+  drive, files, logs, on = cam_cancel_drive(monkeypatch, after=5)
+  assert on
+  kwargs = dict(dict(v_ego=1.1), **end)
+  drive.step(0., long_active=False, enabled=False, fsm0=FSM0_CANCEL_98, cam_active=False, **kwargs)
+  assert drive.cc.c1_cc_frame is None and files[-1] == (CarControllerParams.C1_CAM_CANCEL_ALERT_FILE, False)
+  assert any(f"volvo_c1_cam_cancel end ({why})" in m for m in logs), logs
+
+
+def test_camera_cancel_alert_times_out(monkeypatch):
+  drive, files, logs, on = cam_cancel_drive(monkeypatch, after=CarControllerParams.C1_CAM_CANCEL_MAX_FRAMES + 2)
+  assert on and drive.cc.c1_cc_frame is None and any("volvo_c1_cam_cancel end (timeout)" in m for m in logs)
+
+
+def test_no_camera_cancel_alert_in_the_takeover(takeover_flags, monkeypatch):
+  # OP's own camera-only Cancel puts the camera in standby on the stop approach (the bench's standby 0x30 carries 0x10 at
+  # 6 km/h): that is the takeover, not a cancel to warn about
+  files = press_gas_files(monkeypatch)
+  tko = Tko()
+  tko_to_hold(tko)
+  assert FSM0_STANDBY[3] & 0x10 and not any(p == CarControllerParams.C1_CAM_CANCEL_ALERT_FILE and o for p, o in files)

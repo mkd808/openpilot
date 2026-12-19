@@ -91,6 +91,10 @@ PRESS_GAS_MAX_AGE_S = 5.0  # the car side ends it at 4 s
 # CLOCK_MONOTONIC (system-wide). Older than TAP_BRAKE_MAX_AGE_S it is a crashed card's file.
 TAP_BRAKE_EVENT_TYPE = 'volvoTapBrake'
 TAP_BRAKE_MAX_AGE_S = 3.0
+# The camera's own ACC cancel while the car rolls (the car side's C1_CAM_CANCEL_ALERT_FILE, handoff 0.46): routes 98/99 creeping
+# at ~4 km/h toward a stationary target showed only a quiet disengage. A take-control alert; the car side ends it at 4 s.
+CAM_CANCEL_EVENT_TYPE = 'volvoCamCancel'
+CAM_CANCEL_MAX_AGE_S = 5.0
 
 
 class TapBrakeAlert:

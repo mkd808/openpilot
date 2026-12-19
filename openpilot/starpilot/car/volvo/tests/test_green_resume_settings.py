@@ -5,7 +5,8 @@ import pytest
 
 from opendbc.car.volvo.values import CarControllerParams
 from openpilot.selfdrive.controls.lib.volvo_resume_shadow import RESUME_ASSIST_FLAG
-from openpilot.starpilot.car.volvo import green_resume_settings as gr, op_pullaway_settings as pa, vehicle_settings
+from openpilot.starpilot.car.volvo import green_resume_settings as gr, op_pullaway_settings as pa, takeover_settings as tk, \
+  vehicle_settings
 from openpilot.starpilot.car.volvo.tests.test_op_pullaway_settings import Owner, v40_params
 from openpilot.starpilot.ui.vehicle_bool import VEHICLE_BOOL_KEYS, confirmation_question
 
@@ -24,11 +25,12 @@ class Request:
 @pytest.fixture
 def files(monkeypatch, tmp_path):
   monkeypatch.setattr(pa, 'read_selection', lambda params: SimpleNamespace(readable=True, valid=True, raw=b'v40'))
-  pullaway, flag = tmp_path / 'volvo_c1_pullaway', tmp_path / 'volvo_c1_green_resume'
+  pullaway, flag, takeover = tmp_path / 'volvo_c1_pullaway', tmp_path / 'volvo_c1_green_resume', tmp_path / 'volvo_c1_takeover'
   monkeypatch.setattr(pa.enabled, '__defaults__', (str(pullaway),))
+  monkeypatch.setattr(tk.enabled, '__defaults__', (str(takeover),))
   monkeypatch.setattr(gr.enabled, '__defaults__', (str(flag),))
   monkeypatch.setattr(gr.apply, '__defaults__', (str(flag),))
-  return SimpleNamespace(pullaway=pullaway, flag=flag)
+  return SimpleNamespace(pullaway=pullaway, flag=flag, takeover=takeover)
 
 
 def turn(o, value, expected=None):
@@ -69,3 +71,25 @@ def test_on_only_while_parked_off_any_time(files):
 
 def test_no_row_without_alpha_long():
   assert gr.capability(Owner(v40_params(alpha=False))) is None
+
+
+def test_a_sub_toggle_of_hands_off_stop_and_go_too(files):
+  # handoff 0.46: at 114 (the takeover) the green light's Resume goes through OP's own hold and launch, so the row is
+  # available with either mode on, and with neither it says so
+  o = Owner(v40_params(alpha=True))
+  row = gr.row(o, True, gr.capability(o))
+  assert not row.available and 'Hands-off stop and go' in row.reason and 'Pull-away' in row.reason
+  assert not turn(o, 'On') and not files.flag.exists()
+  files.takeover.touch()
+  assert gr.row(o, True, gr.capability(o)).available
+  assert turn(o, 'On', b'0') and files.flag.exists()
+  assert not turn(Owner(v40_params(alpha=True), parked=False), 'Off', b'0')  # expected mismatch still refused
+  files.takeover.unlink()
+  assert gr.row(o, True, gr.capability(o)).available  # Off stays reachable
+  assert turn(o, 'Off', b'1') and not files.flag.exists()
+
+
+def test_both_modes_never_needed_together(files):
+  o = Owner(v40_params(alpha=True))
+  files.takeover.touch()
+  assert not pa.enabled() and turn(o, 'On')

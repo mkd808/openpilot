@@ -346,6 +346,10 @@ class CarControllerParams:
   # brake light off this long (OP's own standstill squeeze lights it, route 86; panda VOLVO_C1_BRAKE_LIGHT_HOLD_US 0.5 s)
   C1_TKO_RESUME_MIN_FRAMES = int(1.0 / DT_CTRL)
   C1_TKO_LIGHT_OFF_FRAMES = int(0.6 / DT_CTRL)
+  # ...and OP's own launch request (Resume Assist, the green light) only once the ECM has been in b9 this long: route 99 L2
+  # (544.02) launched 0.34 s into the ECM's b9 (it comes 3.1 s after every standstill), and the ECM answered with 12 b9/a1
+  # re-holds in 0.76 s and dropped ACC at 2.9 km/h; L1/L3/L4 came 2.2-9.7 s into b9 and launched cleanly. Handoff 0.46
+  C1_TKO_ECM_HOLD_MIN_FRAMES = int(1.0 / DT_CTRL)
   # The launch after the Resume (as the pull-away's DRIVE, v40_pullaway_spec.md): the request ramps C1_PA_PREP_REQ ->
   # C1_PA_REQ_MAX at one count per C1_PA_REQ_STEP_FRAMES (openpilot's own long sits in stopping/starting at a standstill),
   # then OP's long takes over at this speed or after this long; a planner braking a moving car ends it at once
@@ -426,6 +430,16 @@ class CarControllerParams:
   C1_PRESS_GAS_MAX_FRAMES = int(4.0 / DT_CTRL)
   C1_PRESS_GAS_MOVING = 0.3  # m/s
   C1_PRESS_GAS_ALERT_FILE = "/dev/shm/volvo_c1_press_gas"
+  # The camera's own ACC cancel while the car rolls (handoff 0.46): its 0x30 ACCStatusActive drops with a cancel code in byte 3
+  # (0x10, or 0x08) above this speed. Routes 70-99: 24 such drops at 1.9-25.8 km/h, every one a real ACC drop (ECM fe), most
+  # the no-target creep after a Resume (98 at 335.6, 99 at 408.2) that showed only as a quiet disengage. 0x08 without the
+  # drop (17 times, the camera staying 8e/8f) is not a cancel. "TAKE CONTROL" until the brake, the gas, a standstill or the
+  # max; never in OP's takeover (its own camera-only Cancel, b3 00) or with the driver already on the gas
+  C1_CAM_CANCEL_MIN_SPEED = 1. * CV.KPH_TO_MS
+  C1_CAM_CANCEL_CODES = 0x18  # 0x30 byte 3 bits 4 and 3 (the DBC's Byte_3_b7_2 holds bits 7-2: 0x06)
+  C1_CAM_CANCEL_STOP_SPEED = 0.3  # m/s: stopped, the alert has nothing left to do
+  C1_CAM_CANCEL_MAX_FRAMES = int(4.0 / DT_CTRL)
+  C1_CAM_CANCEL_ALERT_FILE = "/dev/shm/volvo_c1_cam_cancel"
   # hold diagnostics (carcontroller _c1_hold_diag, logging only): a rise of the BCM's hold pressure (0x1B0 BrakePress0) this
   # far above its settled level, C1_HOLD_DIAG_SETTLE_FRAMES into the hold (route 92: holds flat at 0x70-0x8f, the pedal's
   # ramp +30-50 per 20 ms)

@@ -34,6 +34,7 @@ from openpilot.selfdrive.selfdrived.bookmarks import BookmarkCounter
 from openpilot.selfdrive.selfdrived.volvo_brake_gap import (BrakeGapWarning, StopHandoffAlert, HOLD_BRAKE_ALERT_S,
                                                             HOLD_BRAKE_EVENT_TYPE, TAP_BRAKE_EVENT_TYPE, TapBrakeAlert,
                                                             OP_STOP_MAX_AGE_S, PRESS_GAS_EVENT_TYPE, PRESS_GAS_MAX_AGE_S,
+                                                            CAM_CANCEL_EVENT_TYPE, CAM_CANCEL_MAX_AGE_S,
                                                             driver_going, hands_free_hold, hold_brake_alert)
 from openpilot.starpilot.bookmark_state import BookmarkCheckpoint
 from openpilot.starpilot.longitudinal.enhanced_stop_alert import HoldAlertState, EVENT_TYPE as FORCE_STOP_HOLD
@@ -136,6 +137,7 @@ class SelfdriveD:
     self.volvo_press_gas = TapBrakeAlert(VolvoCCP.C1_PRESS_GAS_ALERT_FILE, PRESS_GAS_MAX_AGE_S) if volvo_v40_long else None
     self.volvo_c3_flag = ResumeAssistFlag(VolvoCCP.C1_OP_C3_FLAG)
     self.volvo_tap_brake = TapBrakeAlert(VolvoCCP.C1_TAP_BRAKE_ALERT_FILE) if volvo_v40_long else None
+    self.volvo_cam_cancel = TapBrakeAlert(VolvoCCP.C1_CAM_CANCEL_ALERT_FILE, CAM_CANCEL_MAX_AGE_S) if volvo_v40_long else None
     self.ordinary_axis_ack_required = axis_policy_for(self.CP).ordinary_axis_ack_required
     self.aol_cruise_main_required = axis_policy_for(self.CP).cruise_main_required
     self.axis_transport_required = self.aol_replay or self.ordinary_axis_ack_required
@@ -1498,6 +1500,16 @@ class SelfdriveD:
       alerts.append(alert)
     else:
       clear_event_types.add(TAP_BRAKE_EVENT_TYPE)
+    cam_cancel = getattr(self, 'volvo_cam_cancel', None)
+    if cam_cancel is not None and cam_cancel.active(time.monotonic()):
+      # V40: the camera dropped ACC by itself while the car rolls (routes 98/99: its target lost creeping after a Resume)
+      alert = Alert("TAKE CONTROL", "ACC cancelled by the camera: brake", log.SelfdriveState.AlertStatus.critical,
+                    log.SelfdriveState.AlertSize.full, AlertPriority.HIGH, car.CarControl.HUDControl.VisualAlert.brakePressed,
+                    log.SelfdriveState.AudibleAlert.warningImmediate, 0.)
+      alert.alert_type, alert.event_type = "volvoCamCancel/warning", CAM_CANCEL_EVENT_TYPE
+      alerts.append(alert)
+    else:
+      clear_event_types.add(CAM_CANCEL_EVENT_TYPE)
     press_gas = getattr(self, 'volvo_press_gas', None)
     if (press_gas is not None and press_gas.active(time.monotonic()) and
         not driver_going(CS.vEgo, CS.gasPressed)):

@@ -53,8 +53,9 @@ QUESTIONS = {
     "would pull away 2 s later and what would stop it. Nothing is sent to the car.",
     "Turn off the stop-sign 2 s auto-resume shadow? It stops logging."),
   green_resume_settings.KEY: (
-    "Turn on Volvo V40 green-light Resume (alpha)? In a stock ACC hold with no car ahead StarPilot presses Resume when it " +
-    "sees the light turn green, and the pull-away moves the car. Never at stop signs. Keep watching and be ready to brake.",
+    "Turn on Volvo V40 green-light Resume (alpha)? Stopped with no car ahead StarPilot presses Resume when it sees the " +
+    "light turn green, and the car pulls away (hands-off stop and go or the pull-away). Never at stop signs. Keep watching " +
+    "and be ready to brake.",
     "Turn off green-light Resume? You press Resume yourself at green lights again."),
   op_stops_settings.KEY: (
     "Turn on Volvo V40 'OP stops and holds'? At a stop with no car ahead OP stops and holds the car with City " +
