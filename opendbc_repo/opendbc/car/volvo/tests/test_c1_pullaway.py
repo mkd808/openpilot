@@ -34,8 +34,7 @@ CEM_BUTTONS = [bytes.fromhex("f9b1906f00008000"), bytes.fromhex("f8b1906f0000800
 CREEP = 0.3  # m/s^2 idle creep in D, up to CREEP_KPH
 CREEP_KPH = 6.
 # the retired test toggles' flag files (CarControllerParams.C1_RETIRED_FLAGS)
-RETIRED = ("C1_OP_TAKEOVER_FLAG", "C1_OP_CMD_STOP_FLAG", "C1_OP_PULLAWAY_STAGE_FLAG", "C1_OP_PULLAWAY_P2_FLAG",
-           "C1_OP_PULLAWAY_P3_FLAG")
+RETIRED = ("C1_OP_TAKEOVER_FLAG", "C1_OP_PULLAWAY_STAGE_FLAG", "C1_OP_PULLAWAY_P2_FLAG", "C1_OP_PULLAWAY_P3_FLAG")
 BREAKAWAY_REQ = 6  # route 7a: at +5 in drive mode with no brake pressure the car stayed still for 0.8-1.2 s, moving from +6/+7
 
 
@@ -81,7 +80,7 @@ class Bench:
     monkeypatch.setattr(CCP, "C1_RETIRED_FLAGS", tuple(retired.values()))
     for name in ("C1_OP_BRAKE_FLAG", "C1_OP_STOP_BRAKE_FLAG", "C1_OP_DEEPEN_FLAG", "C1_OP_FULLSTOP_FLAG",
                  "C1_OP_C3_FLAG", "C1_OP_FULLSTOP_HOLD_FLAG", "C1_OP_NO_CLAMP_FLAG",
-                 "C1_OP_EARLY_CANCEL_FLAG", "C1_BRAKE_TEST_FLAG"):
+                 "C1_OP_EARLY_CANCEL_FLAG", "C1_BRAKE_TEST_FLAG", "C1_OP_CMD_STOP_FLAG"):
       monkeypatch.setattr(CCP, name, str(tmp_path / name))  # none of the other tests' flag files
     cp = CarInterface.get_non_essential_params(CAR.VOLVO_V40)
     cp = CarInterface._get_params(cp, CAR.VOLVO_V40, {0: {}, 1: {}, 2: {}}, [], True, False, False)

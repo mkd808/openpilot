@@ -515,8 +515,7 @@ class CarController(CarControllerBase):
       self.c1_c3_armed = os.path.exists(CCP.C1_OP_C3_FLAG)
       self.c1_tko_armed = self.c1_tko_capable and os.path.exists(CCP.C1_OP_TAKEOVER_FLAG)  # param 114 at car start
       self.c1_fs_hold_armed = os.path.exists(CCP.C1_OP_FULLSTOP_HOLD_FLAG)
-      # retired too, but only its switch: its file goes at every car start (C1_RETIRED_FLAGS); the tests still use it to
-      # reach OP's stop and hold
+      # the vehicle page's "Commanded stop - LKA double-tap" (op_cmd_stop_settings), at either param (114 or 178)
       self.c1_cmd_stop_enabled = os.path.exists(CCP.C1_OP_CMD_STOP_FLAG)
       self.c1_no_clamp = os.path.exists(CCP.C1_OP_NO_CLAMP_FLAG)
       # never the hold without the early Cancel: one switch sets both (op_stops_settings), and a stale file can't split them
@@ -613,7 +612,10 @@ class CarController(CarControllerBase):
       why = "gas" if CS.out.gasPressed else "brake" if CS.out.brakePressed else "lead" if lead else "inactive"
       carlog.warning(f"volvo_c1_cmdstop off ({why}) at {v_kph:.1f} km/h")
       self.c1_cmd_stop = False
-    if double_tap and self.c1_cmd_stop_enabled:
+    if double_tap and not self.c1_cmd_stop_enabled:
+      # never silent (route 91: ten double-taps in range, no stop and no log line while the switch was retired)
+      carlog.warning(f"volvo_c1_cmdstop double-tap ignored at {v_kph:.1f} km/h: the vehicle page's commanded stop is Off")
+    elif double_tap:
       if self.c1_cmd_stop:
         self.c1_cmd_stop = False
         carlog.warning(f"volvo_c1_cmdstop cancelled (double-tap) at {v_kph:.1f} km/h")
@@ -622,8 +624,11 @@ class CarController(CarControllerBase):
         self.c1_cmd_stop = True
         carlog.warning(f"volvo_c1_cmdstop armed (double-tap) at {v_kph:.1f} km/h: brake to a stop and hold")
       else:
-        carlog.warning(f"volvo_c1_cmdstop double-tap ignored at {v_kph:.1f} km/h (need long active, "
-                       f"{CCP.C1_CMD_STOP_MIN_KPH:.0f}-{CCP.C1_CMD_STOP_MAX_KPH:.0f} km/h, feet off, no lead)")
+        why = ", ".join(w for w, bad in (("long not active", not CC.longActive), ("gas", CS.out.gasPressed),
+                                          ("brake", CS.out.brakePressed), ("lead", CC.hudControl.leadVisible),
+                                          (f"outside {CCP.C1_CMD_STOP_MIN_KPH:.0f}-{CCP.C1_CMD_STOP_MAX_KPH:.0f} km/h",
+                                           not CCP.C1_CMD_STOP_MIN_KPH <= v_kph <= CCP.C1_CMD_STOP_MAX_KPH)) if bad)
+        carlog.warning(f"volvo_c1_cmdstop double-tap ignored at {v_kph:.1f} km/h: {why}")
 
   def _c1_c3_mode(self) -> bool:
     """C3 (the camera shown the ECM's ACC off) for every hold that lets the camera go to standby, not only the C3 flag and

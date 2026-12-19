@@ -430,10 +430,10 @@ class CarControllerParams:
   # (the full-stop stages + C3 double logic), independent of the planner's stop detection. It exists to test the latch
   # deterministically: the 3 drives on 2026-12-10 never reached standstill (planner dropped the stop / driver intervened),
   # so the hold never armed. Driver-commanded, so no phantom braking; gas, brake, a lead or another double-tap ends it.
-  # RETIRED: no toggle, deleted at every car start (the tests still use it to reach OP's stop and hold)
+  # Back on the vehicle page (op_cmd_stop_settings, handoff 0.36): retired in 27eec3b1b2, so route 91's double-taps did nothing
   C1_OP_CMD_STOP_FLAG = "/data/volvo_c1_cmd_stop"
   # the flag files of the retired test toggles, deleted at every car start (interface.py) so none lingers without a switch
-  C1_RETIRED_FLAGS = (C1_OP_CMD_STOP_FLAG, C1_OP_PULLAWAY_STAGE_FLAG, C1_OP_PULLAWAY_P2_FLAG, C1_OP_PULLAWAY_P3_FLAG)
+  C1_RETIRED_FLAGS = (C1_OP_PULLAWAY_STAGE_FLAG, C1_OP_PULLAWAY_P2_FLAG, C1_OP_PULLAWAY_P3_FLAG)
   C1_OP_NO_CLAMP_FLAG = "/data/volvo_c1_no_clamp"  # A/B test: disable only the creep clamp (does the firm end-braking make the camera fault?)
   C1_CMD_STOP_DECEL = -1.3  # m/s^2: the commanded decel on the approach (below C1_FULLSTOP_PLAN_SPEED the stop-point logic takes over)
   C1_CMD_STOP_MIN_KPH = 30.

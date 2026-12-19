@@ -6,6 +6,7 @@ from openpilot.starpilot.car.volvo import (
   green_resume_settings,
   nvme_storage_settings,
   op_braking_settings,
+  op_cmd_stop_settings,
   op_pullaway_settings,
   op_stop_braking_settings,
   op_stops_settings,
@@ -24,6 +25,7 @@ MODULES = (
   op_braking_settings,
   op_stop_braking_settings,
   op_stops_settings,
+  op_cmd_stop_settings,
   nvme_storage_settings,
 )
 BY_KEY = {module.KEY: module for module in MODULES}
@@ -65,6 +67,11 @@ QUESTIONS = {
     "Approaching OP's stop below 25 km/h the camera's automatic emergency braking is OFF until ACC re-engages above about " +
     "33 km/h (City Safety stays on). Takes effect next drive. Always be ready to brake.",
     "Turn off hands-off stop and go? OP's stops hand back to you again and the camera's AEB stays on. Takes effect next drive."),
+  op_cmd_stop_settings.KEY: (
+    "Turn on Volvo V40 commanded stop? Double-tap the dash LKA button at 30-45 km/h with no car ahead and feet off, and OP " +
+    "brakes to a stop and holds the car, without a stop sign or a red light. Gas, brake or a car ahead ends it. Test only " +
+    "on a quiet street or lot, and always be ready to brake.",
+    "Turn off commanded stop? A double-tap of the LKA button does nothing again (it is logged as ignored)."),
   nvme_storage_settings.KEY: (
     "Record drives to the NVMe drive after the next reboot? If openpilot then reports loggerd not running " +
     "or won't engage right after going onroad, turn this off again.",

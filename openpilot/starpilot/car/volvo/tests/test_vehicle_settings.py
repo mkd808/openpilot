@@ -61,7 +61,7 @@ def vehicle_rows(owner, current):
 def test_registry_keys_and_questions():
   assert vehicle_settings.KEYS == {
     'VolvoC1ResumeAssist', 'VolvoC1PullAway', 'VolvoC1StopSign2sShadow', 'VolvoC1GreenResume', 'VolvoC1OpBraking', 'VolvoC1OpStopBraking',
-    'VolvoC1OpStops', 'VolvoNvmeStorage', 'VolvoC1Takeover'}
+    'VolvoC1OpStops', 'VolvoNvmeStorage', 'VolvoC1Takeover', 'VolvoC1CmdStop'}
   assert vehicle_settings.KEYS <= VEHICLE_BOOL_KEYS
   for key in vehicle_settings.KEYS:
     on = confirmation_question(SimpleNamespace(key=key, value='On'))

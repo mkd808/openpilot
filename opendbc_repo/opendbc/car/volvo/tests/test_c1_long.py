@@ -1831,6 +1831,67 @@ def test_cmd_stop_needs_two_edges_and_the_flag(cmd_stop_flag, monkeypatch):
   assert not other.cc.c1_cmd_stop
 
 
+# handoff 0.36: route 91's double-tap as the car sends it (CEM0 LKA_State 0 -> 1 -> 0 within 0.2-0.3 s), at the device's
+# flags with either car-start param, commands OP's solo stop with the planner asking nothing
+DEVICE_FLAGS = (CarControllerParams.C1_OP_EARLY_CANCEL_FLAG, CarControllerParams.C1_OP_FULLSTOP_HOLD_FLAG,
+                CarControllerParams.C1_OP_BRAKE_FLAG, CarControllerParams.C1_OP_DEEPEN_FLAG, CarControllerParams.C1_OP_FULLSTOP_FLAG,
+                CarControllerParams.C1_OP_STOP_BRAKE_FLAG)
+
+
+def drive_at(param):
+  drive = Drive(param=param)
+  cp = long_params()
+  cp.safetyConfigs[0].safetyParam = param
+  drive.cc = CarController(DBCS[CAR.VOLVO_V40], cp)
+  return drive
+
+
+def route91_double_tap(drive, v_ego):
+  for lka, frames in ((False, 5), (True, 25), (False, 5)):
+    for _ in range(frames):
+      drive.step(0., lka=lka, ecm=True, fsm0=FSM0_ACTIVE, v_ego=v_ego)
+
+
+@pytest.mark.parametrize("param, takeover", [(178, False), (50 | 64, True)])
+def test_cmd_stop_double_tap_commands_a_solo_stop_at_114_and_178(monkeypatch, param, takeover):
+  import opendbc.car.volvo.carcontroller as carcontroller
+  CCP = CarControllerParams
+  flags = DEVICE_FLAGS + (CCP.C1_OP_CMD_STOP_FLAG,) + ((CCP.C1_OP_TAKEOVER_FLAG,) if takeover else (CCP.C1_OP_PULLAWAY_FLAG,))
+  monkeypatch.setattr(carcontroller.os.path, "exists", lambda path: path in flags)
+  logs = []
+  monkeypatch.setattr(carcontroller.carlog, "warning", lambda m, *a, **k: logs.append(m))
+  drive = drive_at(param)
+  assert drive.cc.c1_tko_capable == takeover
+  route91_double_tap(drive, v_ego=32.8 / 3.6)  # route 91 67.17 s: 32.8 km/h, long active, no lead, feet off
+  assert drive.cc.c1_cmd_stop and drive.cc.c1_cmd_stop_enabled
+  assert any("volvo_c1_cmdstop armed (double-tap) at 32.8 km/h" in m for m in logs), logs
+  for _ in range(100):  # the planner asks nothing (accel 0, no stop_braking)
+    cmd_step(drive, v_ego=8.)
+  assert drive.cc.c1_ob_stop and drive.cc.c1_fs_stage == 1 and drive.cc.c1_want <= CCP.C1_CMD_STOP_DECEL
+  assert drive.cc.c1_tko_armed == takeover
+
+
+def test_cmd_stop_double_tap_with_the_toggle_off_is_logged(monkeypatch):
+  import opendbc.car.volvo.carcontroller as carcontroller
+  monkeypatch.setattr(carcontroller.os.path, "exists", lambda path: path in DEVICE_FLAGS)  # route 91: no cmd-stop file
+  logs = []
+  monkeypatch.setattr(carcontroller.carlog, "warning", lambda m, *a, **k: logs.append(m))
+  drive = drive_at(50 | 64)
+  route91_double_tap(drive, v_ego=32.8 / 3.6)
+  assert not drive.cc.c1_cmd_stop
+  assert [m for m in logs if "cmdstop" in m] == ["volvo_c1_cmdstop double-tap ignored at 32.8 km/h: the vehicle page's commanded stop is Off"]
+
+
+def test_cmd_stop_double_tap_out_of_conditions_logs_why(cmd_stop_flag, monkeypatch):
+  import opendbc.car.volvo.carcontroller as carcontroller
+  logs = []
+  monkeypatch.setattr(carcontroller.carlog, "warning", lambda m, *a, **k: logs.append(m))
+  drive = Drive(param=50)
+  double_tap(drive, v_ego=20., lead=True)  # 72 km/h behind a car
+  assert not drive.cc.c1_cmd_stop
+  assert any("double-tap ignored at 72.0 km/h: lead, outside 30-45 km/h" in m for m in logs), logs
+
+
 def test_cmd_stop_brakes_to_a_standstill_and_holds_without_the_planner(cmd_stop_flag):
   drive = Drive(param=50)
   double_tap(drive, v_ego=10.)
