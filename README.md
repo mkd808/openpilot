@@ -24,7 +24,7 @@
 | **7. Standstill Launch & `33.0 km/h` Resync (`F3–F5`)** | ✅ **CLEARED** | Release hold, accelerate & re-arm `FSM AEB` | **Routes `95` & `99` verified:** Steering `Resume` unlocks `b9 → a1` in **`61 ms`**, fires `0.30–0.32 s` `0x160` `0x20` marker + `0x280` `DRIVE` mode (`37→93` traction, **`3/4` clean uphill `+1.1°..+2.2°` launches**, `1.39–1.75 s` to `5 km/h`), and **`c2_set` at `33.0 km/h` wakes `FSM` back into `8e/8f` ACC in `~0.14 s` (`2/2` first try)** while OP stays engaged |
 | **8. `100 Hz` Loop Health & Safety Cues (`121300dc83`)** | ✅ **CLEARED** | Zero `commIssue` stalls & loud camera-drop alert | Kept `params_thread` on `core 4` (`0` gaps `> 30 ms` in `Route 99`), `41%` faster 4-signal radar parser, `b9 ≥ 1.0 s` automated launch gate, and loud **`"TAKE CONTROL"`** alert on rolling `0x30 b3 0x10` camera cancels (`121300dc83`) |
 | **9. Green-Light Auto-Launch (`param 114`)** | 🎯 **READY TO TEST** | Hands-free launch on green at solo red lights | Toggle unlocked under `param 114` (`121300dc83`); ready for controlled front-of-queue red-light verification (`3` clean tries before heavy traffic) |
-| **10. Stop-Sign 2 s Shadow** | 🎯 **IN PROGRESS** (logs only) | Auto-`Resume` 2 s after a stop-sign hold | `3 / ~20` real stop signs logged, `0` false positives on gates; stays **logs-only** until wide-camera cross-traffic detection is added (`Route 81` `216.9 s` crossing ute) |
+| **10. Stop-Sign 2 s Shadow** | ⚪ **OPTIONAL** (logs only, parked) | Auto-`Resume` 2 s after a stop-sign hold | Not on the `100%` path. Stopping at stop signs is OP's own stop + takeover hold (`Route 99` L2/L3, driver `Resume`); the shadow only ever asked whether OP could **drive off** alone and is inert at `114` (arms on the `178` pull-away's `prep`: `0` log lines in `Route 99`). `3` real stop signs logged, `0` false positives; any stop-sign auto-go still needs wide-camera cross-traffic detection (`Route 81` `216.9 s` crossing ute). `StopSignGuard` keeps green-light `Resume` off near stop signs |
 
 ### Always-On Safety Invariants
 
@@ -42,7 +42,7 @@
 | **Commanded stop (double-tap LKA)** | **ON** | **ON** | Double-tapping LKA (`≤ 1.5 s`) at `≥ 30.0 km/h` with no lead commands a solo stop to `0.0 km/h`. |
 | **Resume Assist** | **ON** | **ON** | Auto-resumes behind departing lead cars (`8.7 s` hold → auto-launch verified in `Route 8e`). |
 | **Green-light Resume (alpha)** | **ON** *(test next)* | **OFF** / **ON** | Unlocked for both `114` and `178` (`121300dc83`); launches automatically after `b9 ≥ 1.0 s` when `planner_would_go` detects green (`faceDetected ∧ ¬isDistracted`). |
-| **Stop-sign 2 s auto-resume (logs only)** | **ON** | **ON** | Shadow telemetry only (`volvo_stop_sign_2s`); sends no actuation. |
+| **Stop-sign 2 s auto-resume (logs only)** | *Optional* (inert) | *Optional* | Shadow telemetry only (`volvo_stop_sign_2s`); sends no actuation and logs nothing at `114`. Not needed for any remaining step; slated for removal in the toggle cleanup. |
 | **OP Braking / Stops / Holds** | **ON** | **ON** | Smooth radar braking, `stopDecel ≥ 1.30` (`9 m` onset margin), and standstill hold stack. |
 
 ### Final Steps (`98% → 100%`)
@@ -52,7 +52,8 @@
 - [x] **Uphill `Resume` Launch & `33.0 km/h` Resync (`F3–F5`):** `61 ms` `b9 → a1`, `DRIVE` mode `0x280`, `3/4` clean uphill `+2°` launches, `~0.14 s` camera resync to `8e/8f` at `33.0 km/h` (`2/2`), and `50 ms` re-`Set` with zero `f9` lockout (`Routes 95`, `99`).
 - [x] **Zero `commIssue` Stalls & Rolling Camera-Cancel Alert (`121300dc83`):** `0` `carState` gaps `> 30 ms` in `Route 99` (`553be4db18`), `b9 ≥ 1.0 s` automated launch gate, loud `"TAKE CONTROL"` alert on `0x30 b3 0x10`, and `"Green-light Resume (alpha)"` unlocked under `param 114`.
 - [ ] **Green-Light Auto-Launch Live Verification (`114`):** Enable `"Green-light Resume (alpha)"` while parked, verify `3` clean front-of-queue red-light stops → `b9 ≥ 1.0 s` holds → automated `0x10` `Resume` launches → `33.0 km/h` camera resyncs, plus `1` extended takeover hold to the `185 s` hand-back bound (`F7`).
-- [ ] **Final Toggle Cleanup & Stop-Sign Shadow (`~20` signs):** Retire temporary alpha/test toggles (`§0.45 E`) once green-light auto-launch passes, keep `volvo_stop_sign_2s` logs-only until wide-camera cross-traffic detection is implemented, and preserve `c12v40712` (`bf044be5cf`) as the `param 178` fallback.
+- [ ] **Final Toggle Cleanup:** Retire temporary alpha/test toggles (`§0.45 E`, incl. the optional `volvo_stop_sign_2s` shadow) once green-light auto-launch passes, and preserve `c12v40712` (`bf044be5cf`) as the `param 178` fallback.
+- *Optional, not required for `100%`:* stop-sign auto-go (`volvo_stop_sign_2s`, `~20` signs) — only with wide-camera cross-traffic detection; until then the driver presses `Resume` at stop signs.
 
 ---
 
