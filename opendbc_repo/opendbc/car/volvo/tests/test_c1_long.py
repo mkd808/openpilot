@@ -2067,13 +2067,16 @@ class Tko:
   """A drive at 100 Hz with the panda's clock advancing: the camera's 0x160 at 50 Hz (every 5th its masked copy), 0x30
   (byte 4 alternating 0x00/0x5c 60/40 as the camera's, route 8f), the ECM's 0x145, the brake light and the car's buttons every
   step; with fsm5 the camera's 0x355 at 10 Hz (0xCB active, 0xCF standby, byte 5 alternating)."""
-  def __init__(self, fsm5=False, active_fsm0=None):
+  def __init__(self, fsm5=False, active_fsm0=None, fsm4_active=None, fsm4_standby=None, fsm2_active=None):
     self.drive = Drive(param=C1_TKO_PARAM)
     self.t = 1_000_000
     self.n = 0
     self.sent = []
     self.fsm5 = fsm5
     self.active_fsm0 = active_fsm0 or FSM0_ACTIVE  # the camera's active 0x30 (route 8f: 0x8e, its last frame 0x9e)
+    self.fsm4_active = fsm4_active or FSM4_ACTIVE  # the camera's 0x280 (route 93: brake mode in the stop approach)
+    self.fsm4_standby = fsm4_standby or self.fsm4_active
+    self.fsm2_active = fsm2_active or FSM2_DRIVE  # the camera's active 0x160 (FSM2_DRIVE has byte 0 bit 5, route 93's doesn't)
 
   def step(self, cam="active", v=20., ecm3=ECM3_ENG, hold=False, fsm2=None, **kwargs):
     self.t += 10_000
@@ -2082,13 +2085,16 @@ class Tko:
     # the driver's pedal reaches the panda too (0x55 AccPedal, 0.1 %), not only CarState
     lib.safety_rx_hook(packet(CANPacker(DBC).make_can_msg('PedalandBrake', 0, {'AccPedal': 300 if kwargs.get("gas") else 0})))
     self.n += 1
-    base = fsm2 or (FSM2_DRIVE if cam == "active" else FSM2_STANDBY)
+    base = fsm2 or (self.fsm2_active if cam == "active" else FSM2_STANDBY)
     request = masked(base) if self.n % 5 == 0 else base
     fsm0 = self.active_fsm0 if cam == "active" else FSM0_STANDBY
     fsm0 = fsm0[:4] + bytes([fsm0[4] | (0x5c if self.n % 5 in (1, 3) else 0)]) + fsm0[5:]
     if self.fsm5 and self.n % 10 == 0:
       kwargs.setdefault("fsm5", (FSM5_ACTIVE_65 if cam == "active" else FSM5_STANDBY_65)[(self.n // 10) % 2])
-    out = self.drive.step(kwargs.pop("accel", 0.3), request=request, mode=FSM4_ACTIVE, fsm0=fsm0, cam_active=cam == "active",
+    if kwargs.get("resume"):
+      lib.safety_rx_hook(packet((BUTTONS, BUTTONS_STOCK[:7] + b"\x20", 0)))  # the driver's press reaches the panda too
+    mode = self.fsm4_active if cam == "active" else self.fsm4_standby
+    out = self.drive.step(kwargs.pop("accel", 0.3), request=request, mode=mode, fsm0=fsm0, cam_active=cam == "active",
                           button=BUTTONS_STOCK, stock_buttons=True, ecm=True, ecm3=ecm3, feed_speed=True,
                           v_ego=v, standstill=v < 0.05, brake_hold=hold,
                           brake_msg=BRAKE_MSG_HOLD if hold else BRAKE_MSG_FREE, **kwargs)
@@ -2525,6 +2531,115 @@ def test_takeover_driver_resume_launches(takeover_flags, monkeypatch, stop_braki
     tko.step(cam="standby", v=min(6. + i * 0.05, 11.), accel=1.0)
     sets += [d for s in tko.sent[-1:] for _, d, b in s if b == 2 and d[7] == 0x80]
   assert sets and lib.get_controls_allowed()  # then the resync Set to the camera above 33 km/h
+
+
+# Handoff 0.39, route 93 at 133.94: the driver's Resume in OP's takeover hold started the launch (ECM b9 -> a1, +5 -> +12), but
+# the 0x280 went out as the captured template, the camera's last engine braking before standby: brake mode, traction 0. The ECM
+# re-held 0.44 s later, the car never moved, OP kept +12 into the BCM's hold, the relay stopped and the standby camera saw the
+# car's BrakeHold for 3.24 s with the ECM's ACC off: the next Set hit the f9 lockout
+FSM4_BRAKE_93 = bytes.fromhex("400000000025dc00")  # the camera's 0x280 at 124.62 (stop approach): brake mode, SpeedTarget 37
+FSM4_STANDBY_93 = bytes.fromhex("4000000000fcdc00")  # its standby 0x280 from 125.09
+FSM2_ACTIVE_93 = bytes.fromhex("9000dd5229d001cc")  # its active 0x160 at 124.78: byte 0 0x90 (0xb0 only at a Resume, 39 of 7858)
+
+
+def tko_93():
+  return Tko(fsm4_active=FSM4_BRAKE_93, fsm4_standby=FSM4_STANDBY_93, fsm2_active=FSM2_ACTIVE_93)
+
+
+def tko_93_launch(tko):
+  """route 93: hold 3 s, the driver's Resume, the ECM leaves b9 ~70 ms later; returns at the launch's first frame."""
+  cc = tko.drive.cc
+  tko_to_hold(tko)
+  assert cc.c1_tpl_280 is not None and int(cc.c1_tpl_280["ACC_Mode"]) == LongMode.BRAKE
+  for _ in range(300):
+    tko.step(cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4)
+  tko.step(cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4, resume=True)
+  assert cc.c1_tko_go_frame is not None
+  for _ in range(7):
+    tko.step(cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4)
+  return tko.step(cam="standby", v=0., ecm3=ECM3_ENG, hold=True, accel=-0.4)  # b9 -> a1, the BCM still holding
+
+
+def test_takeover_launch_drives_on_a_brake_mode_template(takeover_flags):
+  # the launch's 0x280 in drive mode with traction on the brake-mode template (route 79's pull-away: de, traction to 0x59),
+  # the template's other bytes kept (SpeedTarget 37), the Resume marker for ~0.3 s; volvo_c1.h accepts every frame
+  CCP = CarControllerParams
+  tko = tko_93()
+  cc = tko.drive.cc
+  out = tko_93_launch(tko)
+  assert cc.c1_fs_stage == 0 and cc.c1_tko_launch_frame is not None
+  frames = [out]
+  for _ in range(60):
+    frames.append(tko.step(cam="standby", v=0.3, accel=0.))
+  for o in frames:
+    assert o[FSM4][6] & 0x3 == LongMode.DRIVE and o[FSM4][:6] == FSM4_BRAKE_93[:6] and o[FSM4][6] & 0xFC == 0xDC
+    assert not o[FSM2][2] & 0x20 and not o[FSM2][5] & 0x20 and not o[FSM2][0] & 0x08
+  tractions = [o[FSM4][7] for o in frames]
+  assert tractions[0] == c1_traction(CCP.C1_PA_PREP_REQ * 0.08, LongMode.DRIVE) and max(tractions) == c1_traction(0.96, LongMode.DRIVE) == 0x59
+  marked = [bool(o[FSM2][0] & 0x20) for o in frames]
+  assert all(marked[:CCP.C1_TKO_MARKER_FRAMES - 1]) and not any(marked[CCP.C1_TKO_MARKER_FRAMES + 1:])
+  assert lib.get_controls_allowed()
+
+
+def test_takeover_marker_refused_without_a_recent_resume(takeover_flags):
+  # volvo_c1.h: the marker only within VOLVO_C1_TKO_MARKER_US (2.0 s) of the car-side Resume, never on the hold's frames
+  tko = tko_93()
+  out = tko_93_launch(tko)
+  for _ in range(5):
+    out = tko.step(cam="standby", v=0.3, accel=0.)
+  assert out[FSM2][0] & 0x20
+  hold_frame = bytes([out[FSM2][0] | 0x08]) + out[FSM2][1:5] + bytes([out[FSM2][5] | 0x20, out[FSM2][6], (out[FSM2][7] & 0x80) | 63])
+  assert not lib.safety_tx_hook(packet((FSM2, hold_frame, 0)))  # stopping bit + flag B + -1: no marker allowed
+  for _ in range(200):  # 2.1 s after the press
+    out = tko.step(cam="standby", v=0.3, accel=0.)
+  assert not out[FSM2][0] & 0x20
+  assert lib.safety_tx_hook(packet((FSM2, out[FSM2], 0)))
+  assert not lib.safety_tx_hook(packet((FSM2, bytes([out[FSM2][0] | 0x20]) + out[FSM2][1:], 0)))
+
+
+def test_takeover_launch_rehold_goes_back_to_the_hold(takeover_flags, monkeypatch):
+  # the ECM back in b9 during the launch at 0 km/h: OP's hold frames at once (no +12 into the hold), the BCM's hold masked from
+  # the camera on every frame (the 0x1B0 relay never stops, never carries the hold bit), the "press gas" cue once it holds
+  logs = logs_of(monkeypatch)
+  files = press_gas_files(monkeypatch)
+  CCP = CarControllerParams
+  tko = tko_93()
+  cc = tko.drive.cc
+  tko_93_launch(tko)
+  relays = []
+  for _ in range(40):  # the BCM lets go, the car doesn't move (route 93: 134.08 -> 134.42)
+    tko.step(cam="standby", v=0., ecm3=ECM3_ENG, hold=False, accel=0.)
+    relays.append([d for a, d, b in tko.drive.relays if a == BRAKE_MSGS and b == 2])
+  out = tko.step(cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=False, accel=0.)  # 134.46: the ECM's b9
+  assert any("volvo_c1_tko launch failed: the ECM re-held" in m for m in logs), logs
+  assert cc.c1_tko_launch_frame is None and cc.c1_fs_stage == 3
+  assert out[FSM2][0] & 0x08 and out[FSM2][5] & 0x20 and (out[FSM2][7] & 0x7F) - 64 <= 0  # the hold's frame, not +12
+  assert out[FSM4][6] & 0x3 == LongMode.BRAKE and out[FSM4][7] == 0
+  assert not any(p == CCP.C1_PRESS_GAS_ALERT_FILE and on for p, on in files)  # not before the BCM holds
+  for _ in range(CCP.C1_FULLSTOP_FLAG_A_FRAMES + 40):  # 134.51: the BCM holds again
+    out = tko.step(cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=0.)
+    relays.append([d for a, d, b in tko.drive.relays if a == BRAKE_MSGS and b == 2])
+    assert out[FSM2][0] & 0x08 and (out[FSM2][7] & 0x7F) - 64 <= 0
+  assert cc.c1_fs_stage == 4 and cc.c1_tko_scoped and lib.get_controls_allowed()
+  assert (CCP.C1_PRESS_GAS_ALERT_FILE, True) in files
+  assert any("volvo_c1_press_gas start: the takeover's launch failed" in m for m in logs), logs
+  assert all(r for r in relays)  # every frame: OP's relay, so the panda never forwards the car's own 0x1B0 to the camera
+  assert not any(d[2] & 0x40 for r in relays for d in r)  # never the hold bit
+  # the driver can Resume again from this hold
+  for _ in range(150):
+    tko.step(cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4)
+  tko.step(cam="standby", v=0., ecm3=ECM3_ENG_HOLD, hold=True, accel=-0.4, resume=True)
+  assert cc.c1_tko_go_frame is not None
+
+
+def test_takeover_relay_masks_the_hold_through_the_launch(takeover_flags):
+  # route 93 134.505-137.746: the BCM's hold on (e0) with OP not braking. OP's relay keeps hiding it from the standby camera
+  tko = tko_93()
+  tko_93_launch(tko)
+  for _ in range(20):
+    tko.step(cam="standby", v=0., ecm3=ECM3_ENG, hold=True, accel=0.)  # the ECM a1, the BCM still holding (the launch's start)
+    relays = [d for a, d, b in tko.drive.relays if a == BRAKE_MSGS and b == 2]
+    assert relays and not any(d[2] & 0x40 for d in relays)
 
 
 def test_takeover_driver_resume_the_ecm_keeps_its_hold(takeover_flags, monkeypatch):

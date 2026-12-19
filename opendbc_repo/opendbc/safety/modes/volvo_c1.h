@@ -274,6 +274,14 @@ static uint32_t volvo_c1_tko_ts = 0U;
 #define VOLVO_C1_TKO_MAX_KPH 45.0f  // no resync by here: the takeover ends (car side gives up at C1_TKO_MAX_SPEED)
 #define VOLVO_C1_RESYNC_KPH 29.0f   // eucd_p3: a Set to the camera re-engages its ACC only above this (it needs ~30 km/h)
 static bool volvo_c1_tko_cancel_sent = false;  // OP's camera-only Cancel under the takeover
+// The Resume marker (0x160 byte 0 bit 5): an active camera sets it for ~0.3 s from a Resume in its hold (route 92 #5: b0 98 -> b8
+// 40 ms after the press, before the ECM's b9 -> a1), and the pull-away carried it on the camera's live frame (route 79). In the
+// takeover the camera is in standby and its templates never have it, so the launch's frames went out without it (route 93). OP
+// may set it (never clear it) only while the takeover runs, within VOLVO_C1_TKO_MARKER_US of a Resume on the car side (the
+// driver's press, or OP's own accepted Resume), with a positive request, no hydraulic flags and no stopping bit (handoff 0.39)
+#define VOLVO_C1_TKO_MARKER_US 2000000U
+static bool volvo_c1_tko_resume_seen = false;
+static uint32_t volvo_c1_tko_resume_ts = 0U;
 static uint32_t volvo_c1_tko_cancel_ts = 0U;
 static bool volvo_c1_ecm_exit_fast = false;  // the ECM-led exit opened by the takeover's end: up to VOLVO_C1_TKO_MAX_KPH
 // Brake test: the stock ACC camera faults ~1.5 s after OP's own braking starts (routes 00000013/18/19), most likely on
@@ -430,15 +438,27 @@ static bool volvo_c1_tko_measured_live(const CANPacket_t *msg) {
   return ok;
 }
 
+// the launch's Resume marker (VOLVO_C1_TKO_MARKER_US): set on a positive request without flags or stopping bit, within the window
+static bool volvo_c1_tko_marker_ok(const CANPacket_t *msg) {
+  const int request = (int)(msg->data[7] & 0x7FU) - 64;
+  const bool recent = volvo_c1_tko_resume_seen &&
+                      (safety_get_ts_elapsed(microsecond_timer_get(), volvo_c1_tko_resume_ts) <= VOLVO_C1_TKO_MARKER_US);
+  return volvo_c1_tko_active && recent && (request > 0) && ((msg->data[0] & 0x08U) == 0U) && ((msg->data[2] & 0x20U) == 0U) &&
+         ((msg->data[5] & 0x20U) == 0U);
+}
+
 static bool volvo_c1_tko_request_ok(const CANPacket_t *msg) {
   const VolvoC1CamFrames *frames = ((msg->data[0] & 0x80U) != 0U) ? &volvo_c1_tko_tpl_req : &volvo_c1_tko_tpl_req_masked;
+  const bool marker = ((msg->data[0] & 0x20U) != 0U) && volvo_c1_tko_marker_ok(msg);
   bool ok = false;
   for (uint8_t i = 0U; i < VOLVO_C1_CAM_FRAMES; i++) {
     if (volvo_c1_tko_tpl_fresh(frames, i)) {
       const uint8_t *tpl = frames->data[i];
       bool same = (msg->data[7] & 0x80U) == (tpl[7] & 0x80U);
+      // byte 0: the stopping bit OP's (the caller's fullstop rule), and the Resume marker OP's only where the template lacks it
+      const uint8_t keep0 = (marker && ((tpl[0] & 0x20U) == 0U)) ? 0xD7U : 0xF7U;
       for (uint8_t byte = 0U; byte < 7U; byte++) {
-        const uint8_t keep = (byte == 0U) ? 0xF7U : (((byte == 2U) || (byte == 5U)) ? 0xDFU : (byte == 3U) ? 0xF8U :
+        const uint8_t keep = (byte == 0U) ? keep0 : (((byte == 2U) || (byte == 5U)) ? 0xDFU : (byte == 3U) ? 0xF8U :
                              (byte == 4U) ? 0x00U : 0xFFU);
         same = same && ((msg->data[byte] & keep) == (tpl[byte] & keep));
       }
@@ -1340,6 +1360,10 @@ static void volvo_c1_optional_rx(const CANPacket_t *msg) {
         volvo_c1_buttons_stock[i] = msg->data[i];
       }
       volvo_c1_buttons_stock_valid = true;
+      if (volvo_c1_tko_active && (msg->data[7] == 0x20U)) {
+        volvo_c1_tko_resume_seen = true;  // the driver's Resume in the takeover (VOLVO_C1_TKO_MARKER_US)
+        volvo_c1_tko_resume_ts = microsecond_timer_get();
+      }
     }
 
     if (volvo_c1_aol_enabled && (msg->addr == VOLVO_C1_TCM_0)) {
@@ -1513,6 +1537,10 @@ static bool volvo_c1_tx_hook(const CANPacket_t *msg) {
       volvo_c1_resume_sent = true;
       volvo_c1_resume_ts = microsecond_timer_get();
       volvo_c1_relay_button = msg->data[7];
+    }
+    if (resume_ok && volvo_c1_tko_active) {
+      volvo_c1_tko_resume_seen = true;  // OP's own Resume in the takeover (VOLVO_C1_TKO_MARKER_US)
+      volvo_c1_tko_resume_ts = microsecond_timer_get();
     }
   }
 
@@ -1722,6 +1750,7 @@ static safety_config volvo_c1_init(uint16_t param) {
   volvo_c1_c2_stopped = false;
   volvo_c1_tko_active = false;
   volvo_c1_tko_cancel_sent = false;
+  volvo_c1_tko_resume_seen = false;
   volvo_c1_ecm_exit_fast = false;
   volvo_c1_cam_frames_clear(&volvo_c1_tko_tpl_req);
   volvo_c1_cam_frames_clear(&volvo_c1_tko_tpl_req_masked);

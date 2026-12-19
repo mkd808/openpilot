@@ -352,6 +352,10 @@ class CarControllerParams:
   C1_TKO_LAUNCH_END_SPEED = 5 * CV.KPH_TO_MS
   C1_TKO_LAUNCH_MAX_FRAMES = int(6. / DT_CTRL)
   C1_TKO_RELEASE_MAX_FRAMES = int(1.5 / DT_CTRL)  # the Resume sent, the ECM still in its hold: no launch (stays held)
+  # The launch's Resume marker (0x160 byte 0 bit 5, handoff 0.39): the active camera's ~0.3 s from a Resume (route 92 #5), only
+  # while volvo_c1.h's VOLVO_C1_TKO_MARKER_US (2.0 s from the press) still allows it
+  C1_TKO_MARKER_FRAMES = int(0.3 / DT_CTRL)
+  C1_TKO_MARKER_PRESS_FRAMES = int(1.8 / DT_CTRL)
   # Where the full stop ends: below C1_FULLSTOP_PLAN_SPEED the planner's braking alone (the model's stop point, with
   # StarPilot's Stop Distance Adjustment), not the stop decel and C1_OP_STOP_BRAKE_FLOOR, which stopped the car 4-5 m short
   # (routes 00000040-42). The brake flags stay on (at least C1_FULLSTOP_MIN_WANT): the brake module ignored their return
