@@ -275,6 +275,18 @@ class CarControllerParams:
   # while this file is fresh. A missing file never makes a Resume Assist request a green one (it just isn't sent in PREP)
   C1_GREEN_RESUME_FILE = "/dev/shm/volvo_c1_green_resume"
   C1_GREEN_RESUME_MAX_AGE_S = 0.5
+  # Auto Brake Hold (handoff 0.48, OFF by default): stopped in D with ACC on in standby and the foot on the brake, OP presses Set
+  # for the driver so the stock hold (ECM b9/ff, BrakeHold) latches, as the driver's own Set at 0 km/h with the brake on does
+  # (routes 5d-99: 219 of 229 engaged). Leaving it is stock: the gas (the brake module lets go in ~30 ms) or a brake tap (the
+  # ECM drops ACC 0.55 s after the light). One Set per stop, re-armed only above C1_AUTO_HOLD_REARM_SPEED, so leaving the hold
+  # with the brake (or Cancel) never latches it again at the same stop. volvo_c1.h (VOLVO_C1_AUTO_SET_MAX_FRAMES) enforces the
+  # same; brake test permission only (114 or 178). Never with OP's own stop, hold, takeover or pull-away window
+  C1_AUTO_HOLD_FLAG = "/data/volvo_c1_auto_hold"
+  C1_AUTO_HOLD_STILL_FRAMES = int(0.4 / DT_CTRL)  # 0.0 km/h with the brake light on this long before the Set
+  C1_AUTO_HOLD_SET_FRAMES = int(0.2 / DT_CTRL)  # the press (the panda allows 0.3 s per stop)
+  C1_AUTO_HOLD_CONFIRM_FRAMES = int(1.0 / DT_CTRL)  # the ECM engaged within this of the press, or it's logged as refused
+  C1_AUTO_HOLD_REARM_SPEED = 1.5 / 3.6  # m/s, volvo_c1.h's VOLVO_C1_AUTO_SET_REARM_KPH
+  C1_AUTO_HOLD_FLAG_CHECK_FRAMES = 100
   # volvo_c1.h's VOLVO_C1_PA_PREP_RESUME_US (200 ms): it refuses OP's Resume until PREP has been open this long, counted from
   # the first accepted PREP 0x160. The car side counts from its own first PREP 0x160 and waits this plus a margin for loop
   # jitter, so no 0x10 frame of the burst is refused

@@ -108,6 +108,17 @@ static void volvo_c1_update_brake_pressed(void) {
 #define VOLVO_C1_RESUME_MAX_FRAMES 40U  // 0.4 s at 100 Hz, the car side sends 0.3 s
 static unsigned int volvo_c1_resume_budget = 0U;
 
+// Auto Brake Hold (brake test permission, the car side's /data/volvo_c1_auto_hold): the driver stops in D with ACC on in
+// standby and keeps the foot on the brake; OP presses Set for them, as the driver's own Set at 0 km/h with the brake on latches
+// the stock hold (routes 5d-99: 219 of 229 such presses engaged into b9/ff, 10 ignored, never f9). Only Set (0x10 byte 7 =
+// 0x80) with the stock frame's bytes, at a standstill, the brake light on, in D, the ECM in plain standby, nothing of OP's own
+// stop, hold, takeover or pull-away running, no pedal but the brake. One press per stop: VOLVO_C1_AUTO_SET_MAX_FRAMES, spent
+// for good once the ECM engages or holds at the stop, restored only above VOLVO_C1_AUTO_SET_REARM_KPH, so a driver who leaves
+// the hold with the brake (ECM fe 0.55 s after the light) or Cancel isn't put back into it at the same stop.
+#define VOLVO_C1_AUTO_SET_MAX_FRAMES 30U  // 0.3 s at 100 Hz, the car side sends 0.2 s
+#define VOLVO_C1_AUTO_SET_REARM_KPH 1.5f
+static unsigned int volvo_c1_auto_set_budget = 0U;
+
 // Brake light (0x0F5 byte 3 bit 7; bit 6 is its inverse, 50 Hz on routes 6d/71). In ACC's standstill hold the pressure bits
 // count as ACC's (volvo_c1_update_brake_pressed), so brake_pressed can't see a foot on the pedal there; the brake light can
 // (routes 6d/70: off through the stock hold with the feet off). It counts as on for VOLVO_C1_BRAKE_LIGHT_HOLD_US after a
@@ -118,6 +129,7 @@ static bool volvo_c1_brake_light_seen = false;  // any 0x0F5 frame
 static uint32_t volvo_c1_brake_light_rx_ts = 0U;
 static bool volvo_c1_brake_light_on = false;  // a frame with the light on (or implausible)
 static uint32_t volvo_c1_brake_light_ts = 0U;
+static bool volvo_c1_brake_light_now = false;  // the last frame: light on and plausible (bit 6 its inverse), Auto Brake Hold
 
 static bool volvo_c1_brake_light_recent(void) {
   const uint32_t now = microsecond_timer_get();
@@ -354,6 +366,7 @@ static uint32_t volvo_c1_c3_live_ts = 0U;
 #define VOLVO_C1_ECM3_MAX_AGE_US 100000U  // 0x145 is 50 Hz
 static bool volvo_c1_ecm_engaged_raw = false;
 static bool volvo_c1_ecm_hold_raw = false;  // 0x145 byte 0 bit 4, the ECM's standstill hold
+static bool volvo_c1_ecm_standby_raw = false;  // 0x145 byte 7 bits 1-0 = 0b10: main on, not engaged (fe/fa; not fd off, f9)
 static uint32_t volvo_c1_ecm3_ts = 0U;
 static bool volvo_c1_ecm_exit = false;
 static uint32_t volvo_c1_ecm_exit_ts = 0U;
@@ -1216,6 +1229,9 @@ static void volvo_c1_rx_hook(const CANPacket_t *msg) {
       vehicle_moving = speed > 0.1f;
       UPDATE_VEHICLE_SPEED(speed);
       volvo_c1_resume_rearm();
+      if (speed > (VOLVO_C1_AUTO_SET_REARM_KPH / 3.6f)) {
+        volvo_c1_auto_set_budget = VOLVO_C1_AUTO_SET_MAX_FRAMES;
+      }
     }
 
     if (msg->addr == VOLVO_C1_PEDAL_AND_BRAKE) {
@@ -1247,6 +1263,7 @@ static void volvo_c1_rx_hook(const CANPacket_t *msg) {
       const bool light = GET_BIT(msg, 31U);
       volvo_c1_brake_light_seen = true;
       volvo_c1_brake_light_rx_ts = microsecond_timer_get();
+      volvo_c1_brake_light_now = light && !GET_BIT(msg, 30U);
       if (light || (light == GET_BIT(msg, 30U))) {
         volvo_c1_brake_light_on = true;
         volvo_c1_brake_light_ts = volvo_c1_brake_light_rx_ts;
@@ -1351,7 +1368,11 @@ static void volvo_c1_optional_rx(const CANPacket_t *msg) {
         volvo_c1_cam_frames_store(&volvo_c1_ecm3_frames, msg);
         volvo_c1_ecm_engaged_raw = (msg->data[7] & 0x03U) == 0x03U;  // the ECM's ACC state (see VOLVO_C1_ECM_EXIT_US)
         volvo_c1_ecm_hold_raw = (msg->data[0] & 0x10U) != 0U;
+        volvo_c1_ecm_standby_raw = (msg->data[7] & 0x03U) == 0x02U;
         volvo_c1_ecm3_ts = microsecond_timer_get();
+        if ((volvo_c1_ecm_engaged_raw || volvo_c1_ecm_hold_raw) && !vehicle_moving) {
+          volvo_c1_auto_set_budget = 0U;  // ACC engaged at this stop (Auto Brake Hold's Set or the driver's): spent until it moves
+        }
         volvo_c1_ecm_exit_update();
       }
     }
@@ -1366,7 +1387,7 @@ static void volvo_c1_optional_rx(const CANPacket_t *msg) {
       }
     }
 
-    if (volvo_c1_aol_enabled && (msg->addr == VOLVO_C1_TCM_0)) {
+    if ((volvo_c1_aol_enabled || volvo_c1_brake_test) && (msg->addr == VOLVO_C1_TCM_0)) {
       volvo_c1_aol_gear_seen = GET_LEN(msg) == 8U;
       if (volvo_c1_aol_gear_seen) {
         volvo_c1_aol_gear_ts = microsecond_timer_get();
@@ -1377,6 +1398,25 @@ static void volvo_c1_optional_rx(const CANPacket_t *msg) {
   }
   volvo_c1_pa_update();
 }
+// Auto Brake Hold's Set (see VOLVO_C1_AUTO_SET_MAX_FRAMES); spends one frame of the stop's budget when it allows one
+static bool volvo_c1_auto_set_allowed(void) {
+  const uint32_t now = microsecond_timer_get();
+  const bool light_on = volvo_c1_brake_light_seen && volvo_c1_brake_light_now &&
+                        (safety_get_ts_elapsed(now, volvo_c1_brake_light_rx_ts) <= VOLVO_C1_BRAKE_LIGHT_MAX_AGE_US);
+  const bool drive = volvo_c1_aol_gear_seen && volvo_c1_aol_drive &&
+                     (safety_get_ts_elapsed(now, volvo_c1_aol_gear_ts) <= VOLVO_C1_AOL_GEAR_MAX_AGE_US);
+  const bool ecm_standby = volvo_c1_recent(volvo_c1_ecm_standby_raw, volvo_c1_ecm3_ts, VOLVO_C1_ECM3_MAX_AGE_US) &&
+                           !volvo_c1_ecm_hold() && !volvo_c1_ecm_engaged();
+  const bool op_owns = volvo_c1_acc_active || volvo_c1_tko_active || volvo_c1_tko_arming() || volvo_c1_c2_hold ||
+                       volvo_c1_c3_in_stop() || volvo_c1_c3_tail() || volvo_c1_ecm_exit_on() || volvo_c1_pa_open();
+  const bool ok = volvo_c1_brake_test && light_on && drive && ecm_standby && !op_owns && !vehicle_moving &&
+                  (vehicle_speed.max == 0) && !gas_pressed && !volvo_c1_cam_alert_active() && (volvo_c1_auto_set_budget > 0U);
+  if (ok) {
+    volvo_c1_auto_set_budget--;
+  }
+  return ok;
+}
+
 // C1 retains its measured-angle EPS envelope; the shared angle API no longer supplies it.
 static bool volvo_c1_angle_cmd_checks(int desired_angle, bool steer_control_enabled, const AngleSteeringLimits limits) {
   bool violation = false;
@@ -1529,11 +1569,16 @@ static bool volvo_c1_tx_hook(const CANPacket_t *msg) {
     if (tx && (msg->data[7] == 0x20U)) {
       resume_ok = (zero_shape || volvo_c1_buttons_match_stock(msg)) && volvo_c1_resume_allowed();
     }
+    // Auto Brake Hold: Set only with the stock frame's bytes, as the driver's press carries them
+    bool auto_set_ok = false;
+    if (tx && (msg->data[7] == 0x80U)) {
+      auto_set_ok = volvo_c1_buttons_match_stock(msg) && volvo_c1_auto_set_allowed();
+    }
     // Cancel may also carry the stock bytes, like a real press (route 0000002e: the car ignored the all-zero Cancel at
     // 10.5 km/h). Cancelling only ever hands ACC back to the driver.
     const bool stock_cancel = (msg->data[7] == 0x10U) && volvo_c1_buttons_match_stock(msg);
-    tx &= (zero_shape && cancel_or_none) || resume_ok || stock_cancel;
-    if (tx && (resume_ok || (msg->data[7] == 0x10U))) {
+    tx &= (zero_shape && cancel_or_none) || resume_ok || stock_cancel || auto_set_ok;
+    if (tx && (resume_ok || auto_set_ok || (msg->data[7] == 0x10U))) {
       volvo_c1_resume_sent = true;
       volvo_c1_resume_ts = microsecond_timer_get();
       volvo_c1_relay_button = msg->data[7];
@@ -1736,8 +1781,11 @@ static safety_config volvo_c1_init(uint16_t param) {
   volvo_c1_pedal_sent = false;
   volvo_c1_brake_light_seen = false;
   volvo_c1_brake_light_on = false;
+  volvo_c1_brake_light_now = false;
   volvo_c1_cam_clean_raw = false;
   volvo_c1_ecm_hold_raw = false;
+  volvo_c1_ecm_standby_raw = false;
+  volvo_c1_auto_set_budget = 0U;  // armed only once the car has moved (a car started at a standstill isn't a stop)
   volvo_c1_cam_frames_clear(&volvo_c1_cam_request);
   volvo_c1_cam_frames_clear(&volvo_c1_cam_mode);
   volvo_c1_cam_frames_clear(&volvo_c1_brake_frames);

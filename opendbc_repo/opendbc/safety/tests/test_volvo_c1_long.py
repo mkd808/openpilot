@@ -2144,3 +2144,184 @@ class TestVolvoC1TakeoverStandbyRx(TestVolvoC1Takeover):
     self._cancel()
     lib.safety_rx_hook(packet((0x270, fsm3, 2)))
     self.assertTrue(self._tx(0x270, fsm3[:6] + bytes([0]) + fsm3[7:]))
+
+
+FSM0_STANDBY_CLEAN = bytes.fromhex("b1906f002000638a")  # the camera's plain standby, main on, no cancel reason (routes 5d-99)
+SET_STOCK = BUTTONS_STOCK[:7] + bytes([0x80])
+ECM3_MAIN_OFF = ECM3_DROPPED[:7] + bytes([0xfd])
+ECM3_LOCKED_OUT = ECM3_DROPPED[:7] + bytes([0xf9])
+ECM3_SET_ENGAGED = ECM3_DROPPED[:7] + bytes([0xff])  # a1/ff: the Set landed, the hold not yet latched
+ECM3_SET_HOLD = bytes([0xb9]) + ECM3_DROPPED[1:7] + bytes([0xff])  # b9/ff: the stock hold
+
+
+class TestVolvoC1AutoHold(unittest.TestCase):
+  """Auto Brake Hold: OP's Set at a standstill with the driver's foot on the brake (brake light), in D, the ECM in plain standby
+  (a1/fe), so the stock hold latches as for the driver's own Set. One press per stop, re-armed only above 1.5 km/h."""
+  def setUp(self, param=C1_TAKEOVER):
+    lib.set_alternative_experience(0)
+    self.assertEqual(0, lib.set_safety_hooks(VOLVO, param))
+    lib.init_tests()
+    self.t = 1_000_000
+    self.light = light(True)
+    self.gear = 3
+    self.ecm = ECM3_DROPPED
+    self.fsm0 = FSM0_STANDBY_CLEAN
+    self.gas = 0
+    self._at(20)
+    self._at(0)  # the stop
+
+  def _feed(self, kph):
+    self.t += 20_000
+    lib.set_timer(self.t)
+    for _ in range(6):
+      lib.safety_rx_hook(packet(packer.make_can_msg('VehicleSpeed1', 0, {'VehicleSpeed': kph})))
+    lib.safety_rx_hook(packet(packer.make_can_msg('PedalandBrake', 0, {'AccPedal': self.gas})))
+    lib.safety_rx_hook(packet(packer.make_can_msg('TCM0', 0, {'GearShifter': self.gear})))
+    lib.safety_rx_hook(packet((0x10, BUTTONS_STOCK, 0)))
+    lib.safety_rx_hook(packet((WHEELSPEED, self.light, 0)))
+    lib.safety_rx_hook(packet((0x145, self.ecm, 0)))
+    lib.safety_rx_hook(packet((FSM0, self.fsm0, 2)))
+
+  def _at(self, kph, n=5):
+    for _ in range(n):
+      self._feed(kph)
+
+  def _set(self, dat=SET_STOCK, bus=0):
+    return bool(lib.safety_tx_hook(packet((0x10, dat, bus))))
+
+  def test_set_with_the_foot_on_the_brake(self):
+    self.assertTrue(self._set())
+    self.assertTrue(self._set(bus=2))  # the camera's copy of the press, as it sees the driver's
+
+  def test_one_press_per_stop(self):
+    sent = sum(self._set() for _ in range(40))
+    self.assertEqual(30, sent)
+    self._at(0, 50)
+    self.assertFalse(self._set())
+
+  def test_only_the_stock_shaped_set(self):
+    self.assertFalse(self._set(bytes(7) + bytes([0x80])))  # the all-zero shape
+    self.assertFalse(self._set(SET_STOCK[:2] + bytes([SET_STOCK[2] ^ 1]) + SET_STOCK[3:]))
+    self.assertFalse(self._set(bus=2))  # never to the camera on its own
+
+  def test_needs_the_brake_light(self):
+    for frame in (light(False), light(True, inverse=True), light(False, inverse=False)):  # off, implausible both ways
+      with self.subTest(frame=frame.hex()):
+        self.light = frame
+        self._at(0)
+        self.assertFalse(self._set())
+    self.light = light(True)
+    self._at(0)
+    self.assertTrue(self._set())
+
+  def test_a_stale_brake_light_isnt_on(self):
+    self._at(0)
+    self.t += 150_000
+    lib.set_timer(self.t)
+    self.assertFalse(self._set())
+    self._at(0, 1)
+    self.assertTrue(self._set())
+
+  def test_only_in_drive(self):
+    for gear in (0, 1, 2):
+      with self.subTest(gear=gear):
+        self.gear = gear
+        self._at(0)
+        self.assertFalse(self._set())
+    self.gear = 3
+    self._at(0)
+    self.assertTrue(self._set())
+
+  def test_only_from_the_ecms_plain_standby(self):
+    for ecm in (ECM3_MAIN_OFF, ECM3_LOCKED_OUT):
+      with self.subTest(ecm=ecm.hex()):
+        self.ecm = ecm
+        self._at(0)
+        self.assertFalse(self._set())
+    self.ecm = ECM3_DROPPED
+    self._at(0)
+    self.assertTrue(self._set())
+    self.ecm = ECM3_HOLD_DROPPED  # the ECM holding at the stop: spent
+    self._at(0)
+    self.ecm = ECM3_DROPPED
+    self._at(0)
+    self.assertFalse(self._set())
+
+  def test_never_with_the_camera_active(self):
+    self.fsm0 = FSM0_ACTIVE
+    self._at(0)
+    self.assertFalse(self._set())
+    self.fsm0 = FSM0_STANDBY_CLEAN
+    self._at(0)
+    self.assertTrue(self._set())
+
+  def test_never_in_the_collision_warning(self):
+    self.fsm0 = FSM0_WARNING
+    self._at(0)
+    self.fsm0 = FSM0_STANDBY_CLEAN
+    self._at(0, 1)
+    self.assertFalse(self._set())
+
+  def test_never_moving_or_on_the_gas(self):
+    self._at(1)
+    self.assertFalse(self._set())
+    self._at(0)
+    self.gas = 200
+    self._at(0)
+    self.assertFalse(self._set())
+    self.gas = 0
+    self._at(0)
+    self.assertTrue(self._set())
+
+  def test_not_before_the_car_has_moved(self):
+    self.assertEqual(0, lib.set_safety_hooks(VOLVO, C1_TAKEOVER))
+    self._at(0)
+    self.assertFalse(self._set())  # started at a standstill: not a stop yet
+
+  def test_the_brake_tap_out_of_the_hold_doesnt_relatch(self):
+    self.assertTrue(self._set())
+    self.ecm = ECM3_SET_HOLD  # the stock hold latched
+    self._at(0)
+    self.ecm = ECM3_DROPPED  # the driver's brake tap: ECM fe 0.55 s after the light
+    self._at(0, 50)
+    self.assertFalse(self._set())
+
+  def test_the_gas_out_of_the_hold_doesnt_relatch_at_the_same_stop(self):
+    self.assertTrue(self._set())
+    self.ecm = ECM3_SET_ENGAGED
+    self._at(0)
+    self.ecm = ECM3_DROPPED
+    self._at(1)  # rolled < 1.5 km/h and braked again
+    self._at(0)
+    self.assertFalse(self._set())
+
+  def test_the_drivers_own_set_spends_it(self):
+    self.ecm = ECM3_SET_HOLD
+    self._at(0)
+    self.ecm = ECM3_DROPPED
+    self._at(0)
+    self.assertFalse(self._set())
+
+  def test_rearms_above_1_5_kph(self):
+    for _ in range(30):
+      self._set()
+    self._at(1)
+    self._at(0)
+    self.assertFalse(self._set())
+    self._at(2)
+    self._at(0)
+    self.assertTrue(self._set())
+
+  def test_needs_the_brake_test_permission(self):
+    for param in (C1, C1_LONG):
+      with self.subTest(param=param):
+        self.setUp(param)
+        self.assertFalse(self._set())
+
+  def test_at_the_pullaway_param_too(self):
+    self.setUp(C1_PULLAWAY)
+    self.assertTrue(self._set())
+
+
+if __name__ == "__main__":
+  unittest.main()

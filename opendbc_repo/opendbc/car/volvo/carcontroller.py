@@ -205,6 +205,14 @@ class CarController(CarControllerBase):
     self.c1_pa_rolled_frame = 0
     self.c1_pa_prep_tx_frame = None  # OP's first PREP 0x160 of the window (volvo_c1.h's PREP clock starts on it)
     self.c1_green_armed = False  # C1_GREEN_RESUME_FLAG, read with the pull-away's flags
+    # Auto Brake Hold (C1_AUTO_HOLD_FLAG): one Set per stop with the foot on the brake, re-armed above C1_AUTO_HOLD_REARM_SPEED
+    self.c1_ah_on = False
+    self.c1_ah_check_frame = None
+    self.c1_ah_armed = False  # a car started at a standstill isn't a stop: armed once it has moved (as volvo_c1.h)
+    self.c1_ah_still_frame = None  # the frame the car stood still with the brake light on, in D, the ECM in standby
+    self.c1_ah_frames = 0  # Set frames left in the press
+    self.c1_ah_set_frame = None  # the press's first frame, until the ECM engages or C1_AUTO_HOLD_CONFIRM_FRAMES
+    self.c1_ah_ecm_standby = False  # 0x145 byte 7 bits 1-0 = 0b10 (fe/fa): main on, not engaged
 
   def update(self, CC, CS, now_nanos):
     if self.is_c1:
@@ -327,6 +335,9 @@ class CarController(CarControllerBase):
       self._c1_c3_tail(CS, can_sends)  # keep the camera's view masked a few seconds after the hold ends (routes 5e/5f)
       self._c1_resync(CC, CS, can_sends)  # re-engage the camera above 33 km/h after a scoped stop (eucd_p3)
 
+    if self.CP.openpilotLongitudinalControl:
+      self._c1_auto_hold(CC, CS, can_sends)  # after the stage machine and the pull-away: their state is this frame's
+
     if any(addr == 0x160 and bus == 0 and dat[0] & 0x08 for addr, dat, bus in can_sends):
       self.c1_pa_stopbit_frame = self.frame
 
@@ -402,6 +413,60 @@ class CarController(CarControllerBase):
       for frame in CS.c1_button_frames:
         can_sends.append(create_c1_resume(self.packer, frame, bus=2))
       self.c1_resume_frames -= 1
+
+  def _c1_auto_hold(self, CC, CS, can_sends):
+    """Auto Brake Hold (C1_AUTO_HOLD_FLAG): stopped in D, ACC on in standby, the foot on the brake for C1_AUTO_HOLD_STILL_FRAMES,
+    OP presses Set (the stock frame's bytes on the car side, the car's frames relayed pressed to the camera, as for Resume), so
+    the stock hold latches as for the driver's own Set. Leaving the hold is the car's own: the gas or a brake tap. One press per
+    stop, spent when the ECM engages or holds at the stop (also the driver's own Set), re-armed above C1_AUTO_HOLD_REARM_SPEED.
+    Never with OP's own stop, hold, takeover or pull-away window. volvo_c1.h volvo_c1_auto_set_allowed holds the same gate."""
+    CCP = CarControllerParams
+    if self.c1_ah_check_frame is None or self.frame - self.c1_ah_check_frame >= CCP.C1_AUTO_HOLD_FLAG_CHECK_FRAMES:
+      self.c1_ah_on = self.c1_bt_capable and os.path.exists(CCP.C1_AUTO_HOLD_FLAG)
+      self.c1_ah_check_frame = self.frame
+    ecm3 = getattr(CS, "c1_ecm3_frames", [])
+    if ecm3:
+      self.c1_ah_ecm_standby = (int(ecm3[-1]["Byte_7"]) & 0x3) == 0x2
+    elif self.c1_ecm3_frame is None or self.frame - self.c1_ecm3_frame > CCP.C1_ECM3_MAX_AGE_FRAMES:
+      self.c1_ah_ecm_standby = False
+    if CS.out.vEgoRaw > CCP.C1_AUTO_HOLD_REARM_SPEED:
+      self.c1_ah_armed = True
+    stopped = CS.out.vEgoRaw == 0. and CS.out.standstill
+
+    if self.c1_ah_set_frame is not None:
+      waited = (self.frame - self.c1_ah_set_frame) * DT_CTRL
+      if self.c1_ecm_engaged or self.c1_ecm_hold:
+        carlog.warning(f"volvo_c1_auto_hold engaged: ECM {'b9' if self.c1_ecm_hold else 'a1'}/ff {waited:.2f} s after the Set")
+        self.c1_ah_set_frame = None
+        self.c1_ah_frames = 0
+      elif self.frame - self.c1_ah_set_frame >= CCP.C1_AUTO_HOLD_CONFIRM_FRAMES:
+        carlog.warning(f"volvo_c1_auto_hold refused: the ECM stayed in standby {waited:.2f} s after the Set")
+        self.c1_ah_set_frame = None
+    if stopped and (self.c1_ecm_engaged or self.c1_ecm_hold):
+      self.c1_ah_armed = False  # ACC engaged at this stop (ours or the driver's Set): spent until the car moves
+
+    frames = getattr(CS, "c1_brake_light_frames", [])
+    light = bool(getattr(CS, "c1_brake_light", False)) and all(on and not inv for on, inv in frames)
+    ready = (self.c1_ah_on and CS.out.gearShifter == structs.CarState.GearShifter.drive and CS.out.cruiseState.available and
+             not CS.out.cruiseState.enabled and stopped and light and not CS.out.gasPressed and self.c1_ah_ecm_standby and
+             not self.c1_ecm_engaged and not self.c1_ecm_hold and not CC.cruiseControl.cancel and self.c1_fs_stage == 0 and
+             not self.c1_tko_scoped and not self.c1_tko_standby and self.c1_pa_state in ("idle", "done") and
+             self.c1_resume_frames == 0 and CS.c1_buttons_stock is not None)
+    if not ready:
+      self.c1_ah_still_frame = None
+      self.c1_ah_frames = 0  # a press in progress stops at once (light off, gas, moving, the ECM engaged)
+      return
+    if self.c1_ah_still_frame is None:
+      self.c1_ah_still_frame = self.frame
+    if self.c1_ah_armed and self.frame - self.c1_ah_still_frame >= CCP.C1_AUTO_HOLD_STILL_FRAMES:
+      self.c1_ah_armed = False
+      self.c1_ah_frames = CCP.C1_AUTO_HOLD_SET_FRAMES
+      self.c1_ah_set_frame = self.frame
+      carlog.warning(f"volvo_c1_auto_hold set after {(self.frame - self.c1_ah_still_frame) * DT_CTRL:.2f} s at 0 km/h on the brake")
+    if self.c1_ah_frames > 0:
+      can_sends.append(create_c1_set(self.packer, CS.c1_buttons_stock))
+      can_sends.extend(create_c1_set(self.packer, frame, bus=2) for frame in CS.c1_button_frames)
+      self.c1_ah_frames -= 1
 
   def _c1_tko_resume_ready(self, CC, CS, driver=False) -> bool:
     """OP's Resume in the takeover's hold (volvo_c1.h volvo_c1_tko_resume_ok + volvo_c1_resume_allowed): holding (stage 4)
