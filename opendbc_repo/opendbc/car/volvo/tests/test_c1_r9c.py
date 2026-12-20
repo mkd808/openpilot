@@ -4,7 +4,8 @@ import pytest
 
 from opendbc.car import DT_CTRL
 from opendbc.car.volvo.values import CarControllerParams
-from opendbc.car.volvo.tests.test_c1_long import ECM3_ENG, ECM3_ENG_HOLD, Tko, lib, logs_of, tko_to_hold
+from opendbc.car.volvo.carcontroller import CarController
+from opendbc.car.volvo.tests.test_c1_long import ECM3_ENG, ECM3_ENG_HOLD, FSM4, Tko, lib, logs_of, tko_to_hold
 
 CCP = CarControllerParams
 
@@ -103,3 +104,120 @@ def test_stop_latch_still_arms_while_rolling(takeover_flags, monkeypatch):
   assert cc.c1_ob_latch_frame is not None and cc.c1_ob_stop
   assert sum("stop latched at 21.2 km/h" in m for m in logs) == 1, [m for m in logs if "latch" in m]
   assert CCP.C1_OP_STOP_LATCH_MIN_SPEED * 3.6 <= 1.0 and CCP.C1_OP_STOP_LATCH_FRAMES * DT_CTRL == 6.
+
+
+# Handoff 0.52 F / 0.53: the SpeedTarget stop curve (C1_SPEED_TARGET_FLAG). OP's brake-mode 0x280 byte 5 was the speed less
+# 15 km/h, 0 from 15 km/h on (9c S3 / 9d S1: BrakePress0 kept rising while it was 0-3)
+
+KPH = 1 / 3.6
+st = CarController.c1_stop_speed_target
+
+
+def test_speed_target_stays_up_at_15kph_with_room():
+  # (a) 15 km/h, 8.7 m to the stop point (stopDecel 1.0): the plain target is 0, the curve ~10 km/h
+  v = 15 * KPH
+  assert max(v - CCP.C1_BRAKE_TARGET_DROP, 0.) == 0.
+  assert 9. < st(v, 1.0) < 12.
+
+
+def test_speed_target_reaches_zero_only_at_the_end():
+  # (b) a 1.0 m/s^2 stop from 25 km/h: the target falls with the distance left and is 0 only in the last ~1.2-2 m
+  a, v, d, dt, prev, zero_at = 1.0, 25 * KPH, (25 * KPH) ** 2 / 2.0, 0.01, None, None
+  while v > 0.05:
+    kph = st(v, v ** 2 / (2 * d))
+    assert prev is None or kph <= prev + 1e-6
+    if kph == 0. and zero_at is None:
+      zero_at = d
+    prev = kph
+    v, d = v - a * dt, d - v * dt
+  assert zero_at is not None and CCP.C1_ST_FINAL_M <= zero_at <= 1.7, zero_at
+
+
+def test_speed_target_never_below_the_plain_one():
+  # the panda's floor is speed - 17 (max of its samples): never under speed - 15
+  for v_kph in range(0, 60, 3):
+    for decel in (0., 0.3, 1.0, 2.0, 4.0):
+      assert st(v_kph * KPH, decel) >= max(v_kph - 15, 0) - 1e-6
+
+
+@pytest.fixture
+def st_flags(monkeypatch):
+  import opendbc.car.volvo.carcontroller as carcontroller
+  flags = (CCP.C1_OP_STOP_BRAKE_FLAG, CCP.C1_OP_FULLSTOP_FLAG, CCP.C1_OP_BRAKE_FLAG, CCP.C1_OP_TAKEOVER_FLAG,
+           CCP.C1_SPEED_TARGET_FLAG)
+  monkeypatch.setattr(carcontroller.os.path, "exists", lambda path: path in flags)
+
+
+def stop_approach(tko, decel_of_v, v0=25., v1=4., **kwargs):
+  """OP's solo stop from v0 to v1 km/h at ~1 m/s^2 with stopDecel = decel_of_v(v); returns [(v km/h, byte 5)] of OP's 0x280s
+  to the car while it brakes (every one already accepted by volvo_c1.h in Drive.step)."""
+  out = []
+  for _ in range(100):
+    tko.step(v=30.)
+  v = v0 * KPH
+  while v > v1 * KPH:
+    tko.step(v=v, accel=-1.0, stop_braking=True, stop_decel=decel_of_v(v), **kwargs)
+    out += [(v * 3.6, d[5]) for a, d, b in tko.drive.long_sends if a == FSM4 and b == 0 and (d[6] & 0x3) == 0]
+    v -= 0.01
+  return out
+
+
+def test_speed_target_closed_loop_accepted_and_up_at_15kph(st_flags):
+  # (a)+(c) on the panda, the camera active: every 0x280 accepted; > 0 at 15 km/h with 8.7 m left (the plain one: 0)
+  tko = Tko()
+  rows = stop_approach(tko, lambda v: 1.0)
+  assert rows and lib.get_controls_allowed()
+  at15 = [b5 for v, b5 in rows if 14.5 <= v <= 15.5]
+  assert at15 and min(at15) > 0 and all(b5 >= max(int(round(v - 15)), 0) for v, b5 in rows), at15
+
+
+def test_speed_target_in_the_takeover_accepted(st_flags):
+  # (c) the takeover (tko_to_hold's sequence: OP's stop with the camera active, its cancel, then its standby from 21.6 km/h
+  # down): every 0x280 on the takeover's template accepted by volvo_c1_tko_mode_ok, byte 5 above the plain target
+  tko = Tko()
+  cc = tko.drive.cc
+  for _ in range(100):
+    tko.step(v=30.)
+  for _ in range(40):
+    tko.step(v=6., accel=-1.5, stop_braking=True, stop_decel=1.5, a_ego=-1.2)
+  for _ in range(20):
+    tko.step(cam="standby", v=6., accel=-1.5, stop_braking=True, stop_decel=1.5, a_ego=-1.2)
+  assert cc.c1_tko_standby and cc.c1_tko_scoped
+  rows = []
+  for i in range(30):
+    v = 6. - i * 0.07
+    tko.step(cam="standby", v=v, accel=-1.0, stop_braking=True, stop_decel=1.5, a_ego=-1.2)
+    rows += [(v * 3.6, d[5]) for a, d, b in tko.drive.long_sends if a == FSM4 and b == 0 and (d[6] & 0x3) == 0]
+  assert rows and lib.get_controls_allowed()
+  assert any(b5 > max(int(round(v - 15)), 0) for v, b5 in rows), rows
+
+
+def test_speed_target_off_without_its_flag(takeover_flags):
+  tko = Tko()
+  rows = stop_approach(tko, lambda v: 1.0)
+  assert rows and all(b5 == max(int(round(v - 15)), 0) for v, b5 in rows), rows[:5]
+
+
+def test_speed_target_late_stop_falls_back_for_good(st_flags, monkeypatch):
+  # (d) stopDecel reaching C1_ST_LATE_DECEL: the plain target from that frame to the end of the stop, even if it eases again
+  logs = logs_of(monkeypatch)
+  tko = Tko()
+  rows = stop_approach(tko, lambda v: 2.0 if v > 18 * KPH else 0.8)
+  late = [(v, b5) for v, b5 in rows if v < 18]
+  assert late and all(b5 == max(int(round(v - 15)), 0) for v, b5 in late), late[:5]
+  assert sum("volvo_c1_speed_target late" in m for m in logs) == 1
+
+
+def test_speed_target_plain_with_a_lead(st_flags):
+  tko = Tko()
+  rows = stop_approach(tko, lambda v: 1.0, lead=True)
+  assert all(b5 == max(int(round(v - 15)), 0) for v, b5 in rows), rows[:5]
+
+
+def test_speed_target_over_braking_is_not_late(st_flags, monkeypatch):
+  # 9c S3 (8.1 m short): stopDecel 1.9-2.0 from 31 km/h while the car already did -1.1...-2.6. Not late: the curve stays
+  logs = logs_of(monkeypatch)
+  tko = Tko()
+  rows = stop_approach(tko, lambda v: 1.95, a_ego=-1.5)
+  assert not any("volvo_c1_speed_target late" in m for m in logs)
+  assert any(b5 > max(int(round(v - 15)), 0) for v, b5 in rows if v < 25), rows[-5:]

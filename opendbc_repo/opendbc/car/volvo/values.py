@@ -138,6 +138,21 @@ class CarControllerParams:
   C1_BRAKE_TEST_END_SPEED = 25 * CV.KPH_TO_MS
   # 0x280 byte 5, the speed OP's braking aims for, stays this far below the current speed (the panda's floor is 17 km/h)
   C1_BRAKE_TARGET_DROP = 15 * CV.KPH_TO_MS
+  # SpeedTarget stop curve (C1_SPEED_TARGET_FLAG, handoff 0.52 F / 0.53): in OP's own solo stop byte 5 follows the speed the
+  # stop's profile wants C1_ST_LOOKAHEAD_S ahead, reaching 0 only C1_ST_FINAL_M before its stop point, instead of
+  # C1_BRAKE_TARGET_DROP under the speed (0 from 15 km/h on; routes 9c S3 / 9d S1: the pressure kept building while it was 0-3).
+  # Never below C1_BRAKE_TARGET_DROP under the speed (2 km/h inside the panda's VOLVO_C1_BRAKE_TARGET_MAX_DROP_KPH, which uses
+  # the max of the recent speed samples), never above the camera's template, never rising within a stop. Hypothesis: untested
+  # whether the brake module follows byte 5. Back to the plain target for the rest of the stop once stopDecel reaches
+  # C1_ST_LATE_DECEL and the car decelerates C1_ST_LATE_GAP less than it (the stop running late: replayed on 9c S5, past
+  # the line, at 473.0 s, 1.61 vs -0.50; not on 9c S3, 8 m short, 1.90 vs -1.14, where stopDecel alone, inflated by its
+  # v * BRAKE_DELAY_S, read as late from 31 km/h). The hydraulic flags are never touched.
+  C1_SPEED_TARGET_FLAG = "/data/volvo_c1_speed_target"
+  C1_ST_LOOKAHEAD_S = 0.8
+  C1_ST_FINAL_M = 1.2
+  C1_ST_LATE_DECEL = 1.5  # m/s^2
+  C1_ST_LATE_GAP = 1.0  # m/s^2, stopDecel + aEgo
+  C1_ST_LOG_FRAMES = 25  # carlog every 0.25 s in the stop
   C1_BRAKE_TEST_MAX_S = 4.0
   C1_BRAKE_TEST_FLAG_CHECK_FRAMES = 100  # look for the flag file once a second
   # Test 2: while OP brakes (and this long after), OP relays the car's 0x1B0 to the camera with BrakeStatus and both
