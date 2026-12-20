@@ -513,6 +513,9 @@ class CarControllerParams:
   # over or the signal's return end it, and C1_OP_STOP_LATCH_FRAMES bounds it (0.8 m/s^2 stops from 30 km/h in ~4.2 s).
   C1_OP_STOP_LATCH_SPEED = 30 * CV.KPH_TO_MS
   C1_OP_STOP_LATCH_FRAMES = int(6. / DT_CTRL)
+  # ... and only while still rolling: at a standstill the signal dropping is the light turning green, not a dropout (route 9c
+  # at 487.47 latched at -0.0 km/h in OP's hold, handoff 0.51 D2). The hold itself never needed the latch
+  C1_OP_STOP_LATCH_MIN_SPEED = 0.5 * CV.KPH_TO_MS
   # Once braking, OP keeps on below C1_OP_BRAKE_MIN_SPEED / C1_OP_STOP_BRAKE_MIN_SPEED down to C1_LONG_HANDOFF_MIN_SPEED
   # (route 00000030 at 378.7 s: OP let go at 18.8 km/h behind a slowing car while the camera asked to accelerate; FCW,
   # the driver braked hard). Below C1_LONG_HANDOFF_SPEED the handoff hands a stop the camera won't make to the driver.

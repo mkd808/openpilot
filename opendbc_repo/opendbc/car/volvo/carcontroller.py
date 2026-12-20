@@ -388,7 +388,14 @@ class CarController(CarControllerBase):
         ecm_s = self._c1_ecm_hold_s()
         early = "" if self._c1_ecm_hold_settled() else f", early: the ECM in b9 only {ecm_s or 0.:.2f} s (route 99 L2)"
         carlog.warning(f"volvo_c1_tko resume driver after {(self.frame - self.c1_fs_frame) * DT_CTRL:.2f} s held{early}")
-      at_hold = at_hold and self._c1_tko_resume_ready(CC, CS)
+      # a burst already going keeps going while the ECM still holds (volvo_c1_tko_resume_ok): its first frame sets
+      # c1_tko_go_frame, which _c1_tko_resume_ready refuses, and route 9c at 487.717 sent 1 frame per bus, ignored (0.51 D1)
+      # (this frame's 0x145: the stored state updates later in the frame, and the panda refuses a press once the ECM let go)
+      ecm3 = getattr(CS, "c1_ecm3_frames", [])
+      engaged, held = (((int(ecm3[-1]["Byte_7"]) & 0x3) == 0x3, bool(int(ecm3[-1]["Byte_0"]) & 0x10)) if ecm3 else
+                       (self.c1_ecm_engaged, self.c1_ecm_hold))
+      burst = self.c1_resume_frames > 0 and engaged and held
+      at_hold = at_hold and (burst or self._c1_tko_resume_ready(CC, CS))
       request = bool(CC.cruiseControl.resume)
     if not at_hold:
       # A burst in progress stops when the hold ends. The next burst is allowed only once the rearm time has passed,
@@ -686,7 +693,7 @@ class CarController(CarControllerBase):
     if stop:
       self._c1_stop_latch_end(CS, "the stop is back")
     elif (was_stop and keep_on and self.c1_osb_armed and not self.c1_cmd_stop and not self._c1_lead_braking(CC) and
-          CS.out.vEgo < CCP.C1_OP_STOP_LATCH_SPEED):
+          CCP.C1_OP_STOP_LATCH_MIN_SPEED <= CS.out.vEgo < CCP.C1_OP_STOP_LATCH_SPEED and not CS.out.standstill):
       # the stop's signal dropped out while OP already brakes for it (route 83 at 515.3 s: the model's horizon jumped
       # 54 -> 73-85 m at 30 km/h, Enhanced Stop's model stop cleared, cem_stop -> cem_hold; stopBraking went at 21.4 km/h
       # ~4 m from the line and only the driver's brake stopped the car): carry on, as a stop, for C1_OP_STOP_LATCH_FRAMES
