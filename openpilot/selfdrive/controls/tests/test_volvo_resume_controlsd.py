@@ -43,7 +43,7 @@ def car_state(standstill, v_ego=0.):
   return msg.as_reader().carState
 
 
-def run_stop(monkeypatch, tmp_path, radar=True):
+def run_stop(monkeypatch, tmp_path, radar=True, leaving_track=7, flag_on=False):
   clock = SimpleNamespace(now=0.)
   monkeypatch.setattr(controlsd.time, 'monotonic', lambda: clock.now)
   logged = []
@@ -51,6 +51,10 @@ def run_stop(monkeypatch, tmp_path, radar=True):
 
   fake = SimpleNamespace(sm=FakeSubMaster(), volvo_resume_shadow=VolvoResumeShadow(),
                          volvo_resume_assist_flag=ResumeAssistFlag(str(tmp_path / 'off')))
+  if flag_on:
+    (tmp_path / 'on').touch()
+    fake.volvo_resume_assist_flag = ResumeAssistFlag(str(tmp_path / 'on'))
+  fake.resumes = 0
 
   # Held at a standstill behind a lead, the lead pulls away, then the car moves off
   steps = [(True, 4.0, 0.0)] * int(8.0 / DT)
@@ -58,10 +62,13 @@ def run_stop(monkeypatch, tmp_path, radar=True):
   steps += [(False, 12.0, 3.0)] * int(1.0 / DT)
   for i, (standstill, d_rel, v_lead) in enumerate(steps):
     clock.now = i * DT
-    fake.sm.data['radarState'] = radar_state(d_rel, v_lead, radar=radar)
+    fake.sm.data['radarState'] = radar_state(d_rel, v_lead, radar=radar, track=7 if v_lead == 0. else leaving_track)
     CC = car.CarControl()
     Controls.update_volvo_resume(fake, CC, car_state(standstill, 0. if standstill else 2.))
+    fake.resumes += CC.cruiseControl.resume
     assert fake.volvo_resume_shadow is not None, "update_volvo_resume hit an exception and disabled the shadow"
+  if flag_on:
+    return fake.resumes, [m for m in logged if m.startswith("volvo_resume_shadow ")]
   return [m for m in logged if m.startswith("volvo_resume_shadow ")]
 
 
@@ -75,3 +82,17 @@ def test_vision_only_lead_has_no_track(monkeypatch, tmp_path):
   events = run_stop(monkeypatch, tmp_path, radar=False)
   assert events
   assert all('"radar": false' in e and '"track": -1' in e for e in events)
+
+
+def test_controlsd_passes_the_track_so_its_own_lead_still_resumes(monkeypatch, tmp_path):
+  resumes, events = run_stop(monkeypatch, tmp_path, flag_on=True)
+  assert any('"would_resume"' in e for e in events)
+  assert resumes > 0
+
+
+def test_controlsd_never_resumes_for_another_track(monkeypatch, tmp_path):
+  # handoff 0.49 F1: the stopped lead is track 7, the car pulling away is track 8 (cross traffic)
+  resumes, events = run_stop(monkeypatch, tmp_path, leaving_track=8, flag_on=True)
+  assert any('"other_track_moved"' in e for e in events)
+  assert not any('"would_resume"' in e for e in events)
+  assert resumes == 0

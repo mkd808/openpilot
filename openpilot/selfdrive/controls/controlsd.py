@@ -1098,14 +1098,17 @@ class Controls:
 
   def update_volvo_resume(self, CC, CS):
     # V40: OP's planner does not drive, so its shouldStop says nothing about stock ACC. Resume only on the radar-based
-    # request, and only with the flag file on. The car side and volvo_c1.h gate it again.
+    # request (the same ESR track that was stopped ahead, handoff 0.49 F1), and only with the flag file on. The car side
+    # and volvo_c1.h gate it again.
     try:
       lead = self.sm['radarState'].leadOne if self.sm.seen['radarState'] else None
       resume_pressed = any(be.type == car.CarState.ButtonEvent.Type.resumeCruise and be.pressed for be in CS.buttonEvents)
       for event in self.volvo_resume_shadow.update(time.monotonic(), bool(CS.standstill), bool(CS.cruiseState.enabled),
                                                    bool(lead is not None and lead.present), float(lead.dRel if lead else 0.),
                                                    float(lead.vLead if lead else 0.), resume_pressed,
-                                                   float(CS.vEgo), bool(CS.gasPressed)):
+                                                   float(CS.vEgo), bool(CS.gasPressed),
+                                                   int(lead.radarTrackId) if lead is not None and lead.present and lead.radar
+                                                   else -1):
         # Which sensor the lead came from: an ESR track (radar, with its id) or the camera alone
         event['radar'] = bool(lead is not None and lead.present and lead.radar)
         event['track'] = int(lead.radarTrackId) if lead is not None and lead.present and lead.radar else -1

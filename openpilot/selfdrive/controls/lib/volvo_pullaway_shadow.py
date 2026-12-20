@@ -202,7 +202,10 @@ class VolvoPullawayShadow:
 
 
 GREEN_SIGN_CLEAR_M = 80.0  # a stop sign seen within this distance driven blocks the green-light Resume (no time limit: a hold)
-GREEN_SIGN_MIN_CONF = 0.5  # lower than the stop-sign shadow's 0.7: here a doubtful sign should block
+# A sign this sure blocks (the stop-sign shadow's 0.7). Was 0.5: route 9b at 108.1 s scored a red signal head and tail
+# lights 0.62 at a signalised red and blocked the green Resume for the whole hold (handoff 0.49 F2). Still fail-closed
+# when the detector is invalid or quiet (no_stop_sign_vision).
+GREEN_SIGN_MIN_CONF = 0.7
 GREEN_VISION_MAX_AGE_S = 2.0  # the stop-sign detector's last valid message
 
 

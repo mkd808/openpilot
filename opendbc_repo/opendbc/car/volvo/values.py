@@ -287,6 +287,11 @@ class CarControllerParams:
   C1_AUTO_HOLD_CONFIRM_FRAMES = int(1.0 / DT_CTRL)  # the ECM engaged within this of the press, or it's logged as refused
   C1_AUTO_HOLD_REARM_SPEED = 1.5 / 3.6  # m/s, volvo_c1.h's VOLVO_C1_AUTO_SET_REARM_KPH
   C1_AUTO_HOLD_FLAG_CHECK_FRAMES = 100
+  # Its gas exit (handoff 0.49 I): the gas releases the hold but the ECM keeps ACC (routes 9a/9b, then the 28 km/h pull), so
+  # for a hold OP's Set latched OP presses Cancel on the gas's rising edge, below this speed, at most this long, stopping
+  # once the ECM drops ACC (OP's stock Cancel: 0.04-0.10 s on 9a/9b)
+  C1_AUTO_HOLD_CANCEL_MAX_SPEED = 10 / 3.6  # m/s
+  C1_AUTO_HOLD_CANCEL_FRAMES = int(0.2 / DT_CTRL)
   # volvo_c1.h's VOLVO_C1_PA_PREP_RESUME_US (200 ms): it refuses OP's Resume until PREP has been open this long, counted from
   # the first accepted PREP 0x160. The car side counts from its own first PREP 0x160 and waits this plus a margin for loop
   # jitter, so no 0x10 frame of the burst is refused
@@ -379,7 +384,7 @@ class CarControllerParams:
   C1_FULLSTOP_PLAN_SPEED = 20 * CV.KPH_TO_MS
   C1_FULLSTOP_MIN_WANT = -0.1
   # ... except below C1_FULLSTOP_COMMIT_SPEED, where hudControl.stopDecel is the committed stop (volvo_stop_braking.COMMIT_V:
-  # a distance that only shrinks, 6 m margin, no 0.8 floor) and the planner can't ease it: route 7b at 512/636 s the
+  # a distance that only shrinks, FULL_STOP_MARGIN_M, no 0.8 floor) and the planner can't ease it: route 7b at 512/636 s the
   # planner went positive at 5-7 km/h and OP let go 9-15 m before the line
   C1_FULLSTOP_COMMIT_SPEED = 15 * CV.KPH_TO_MS
   # Route 7c at 304.1 s (16.5 km/h, a stop sign): braking at -2.2 for a -0.24 want, the overshoot easing lifted OP's request

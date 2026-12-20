@@ -38,7 +38,7 @@ def test_locator_needs_a_good_moving_fix(tmp_path):
 
 def test_signal_stop_decel_and_the_firmer_of_map_and_model():
   # 50 km/h, light 120 m ahead: 13.9^2 / 2 (120 - 8 - 13.9) = 0.98
-  assert abs(signal_stop_decel(50 / 3.6, 120.) - 0.98) < 0.01
+  assert abs(signal_stop_decel(50 / 3.6, 120.) - 0.96) < 0.01  # SIGNAL_SETBACK_M 6 (was 8: 0.98)
   assert signal_stop_decel(50 / 3.6, 0.) == 0. and signal_stop_decel(50 / 3.6, 250.) == 0.
   d = StopDecel()
   # the model sees the stop late (horizon 40 m: needs ~5.4); the map's 120 m isn't firmer -> the model's

@@ -5,12 +5,16 @@ from openpilot.selfdrive.controls.lib.volvo_resume_shadow import (
 DT = 0.05
 
 
-def run(steps):
-  """steps: iterable of (standstill, acc, lead_ok, d_rel, v_lead, resume_pressed); returns all events with time."""
+TRACK = 7  # the ESR track stopped ahead (radarState.leadOne.radarTrackId)
+
+
+def run(steps, tracks=None):
+  """steps: iterable of (standstill, acc, lead_ok, d_rel, v_lead, resume_pressed); tracks: the lead's radar track per step
+  (default TRACK throughout); returns all events with time."""
   shadow = VolvoResumeShadow()
   out = []
   for i, s in enumerate(steps):
-    for ev in shadow.update(i * DT, *s):
+    for ev in shadow.update(i * DT, *s, track=TRACK if tracks is None else tracks[i]):
       out.append((round(i * DT, 2), ev))
   return out
 
@@ -95,7 +99,7 @@ def test_resume_requested_only_between_would_resume_and_hold_end():
   seen = []
   steps = held(BASELINE_S + 0.5) + leaving(STOCK_GRACE_S + 1.5) + moving(0.5)
   for i, s in enumerate(steps):
-    shadow.update(i * DT, *s)
+    shadow.update(i * DT, *s, track=TRACK)
     seen.append(shadow.resume_requested)
   assert not any(seen[:int((BASELINE_S + 0.5) / DT)])
   assert seen[int((BASELINE_S + 0.5 + STOCK_GRACE_S + 1.0) / DT)]
@@ -105,7 +109,7 @@ def test_resume_requested_only_between_would_resume_and_hold_end():
 def test_resume_not_requested_when_lead_stays():
   shadow = VolvoResumeShadow()
   for i, s in enumerate(held(10.0)):
-    shadow.update(i * DT, *s)
+    shadow.update(i * DT, *s, track=TRACK)
     assert not shadow.resume_requested
 
 
@@ -233,3 +237,44 @@ def test_controlsd_tags_shadow_events_with_the_radar_track():
   logged = info.call_args.args[0]
   assert '"radar": true' in logged and '"track": 7' in logged
   assert not CC.cruiseControl.resume
+
+
+# Handoff 0.49 F1 (routes 9a at 209.7 s, 9b at 112.2 s): at a red light the stopped lead (track 3535 / 2133) stayed, a car
+# crossing the intersection became leadOne as a new track moving away, and Resume Assist sent Resume while the light was red.
+def test_a_different_track_pulling_away_is_not_a_departure():
+  steps = held(8.0) + leaving(3.5) + held(30.0, d=9.0, v=0.0)
+  tracks = [3535] * int(8.0 / DT) + [3638] * int(3.5 / DT) + [3535] * int(30.0 / DT)
+  ev = run(steps, tracks)
+  assert "lead_moved" not in kinds(ev) and "would_resume" not in kinds(ev)
+  other = [e for _, e in ev if e["ev"] == "other_track_moved"]
+  assert len(other) == 1 and other[0]["track0"] == 3535
+
+
+def test_cross_traffic_never_requests_resume():
+  shadow = VolvoResumeShadow()
+  steps = held(8.0) + leaving(3.5) + held(5.0, d=9.0)
+  tracks = [2133] * int(8.0 / DT) + [2368] * int(3.5 / DT) + [2133] * int(5.0 / DT)
+  for i, (s, track) in enumerate(zip(steps, tracks, strict=True)):
+    shadow.update(i * DT, *s, track=track)
+    assert not shadow.resume_requested
+
+
+def test_vision_only_baseline_never_departs():
+  ev = run(held(8.0) + leaving(3.5) + held(1.0, d=9.0), tracks=[-1] * int(12.5 / DT))
+  assert kinds(ev)[0] == "baseline"
+  assert "lead_moved" not in kinds(ev) and "would_resume" not in kinds(ev)
+
+
+def test_lead_leaving_without_a_track_is_not_its_departure():
+  # the baseline's track, then the radar drops it (vision only, -1) while the lead leaves: no departure
+  steps = held(8.0) + leaving(3.5)
+  tracks = [TRACK] * int(8.0 / DT) + [-1] * int(3.5 / DT)
+  assert "would_resume" not in kinds(run(steps, tracks))
+
+
+def test_the_same_track_after_another_one_still_departs():
+  # cross traffic first (logged, ignored), then the stopped lead itself pulls away: Resume Assist as before
+  steps = held(8.0) + leaving(1.0) + held(2.0, d=4.0) + leaving(3.5) + held(0.2, d=9.0, v=1.5, pressed=True)
+  tracks = [TRACK] * int(8.0 / DT) + [99] * int(1.0 / DT) + [TRACK] * int(5.7 / DT)
+  ev = run(steps, tracks)
+  assert kinds(ev)[:4] == ["baseline", "other_track_moved", "lead_moved", "would_resume"]

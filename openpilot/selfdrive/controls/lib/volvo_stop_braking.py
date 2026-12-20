@@ -48,7 +48,9 @@ def from_sm(sm, now_ns: int) -> bool:
 STOP_LINE_MARGIN_M = 15.0
 # With OP full stop OP brakes to the standstill itself (no handoff at walking pace) and stopped 4-5 m short of the line
 # (routes 00000040-42, "very un-human-like"): a 5 m smaller margin
-FULL_STOP_MARGIN_M = 6.0  # was 10; routes 4a/4b stopped ~5 m short, move the approach closer to the line
+# Was 10, then 6 (routes 4a/4b ~5 m short). Routes 9a/9b (handoff 0.50): 5, with COMMIT_BRAKE_DELAY_S; the replay put 4's
+# first committed stop 0.6 m past the driver's at 9a's second light, 5's 0.4 m before it
+FULL_STOP_MARGIN_M = 5.0
 MIN_STOP_DISTANCE_M = 5.0
 BRAKE_DELAY_S = 1.0
 HOLD_NS = 1_000_000_000
@@ -62,15 +64,21 @@ def stop_decel(v_ego: float, horizon_m: float | None, margin_m: float = STOP_LIN
 
 # A mapped traffic light ahead (volvo_signals): the steady decel to stop SIGNAL_SETBACK_M before its map node, allowing
 # BRAKE_DELAY_S as for the model's horizon. Routes 37/3e: the driver stopped 4-5 m from the node; 8 m allows for lights
-# mapped further into the intersection. Only within SIGNAL_STOP_MAX_M.
-SIGNAL_SETBACK_M = 8.
+# mapped further into the intersection. Only within SIGNAL_STOP_MAX_M. Routes 9a/9b (handoff 0.49 D / 0.50): 8 m set the
+# stop (the firmer term) and the car stopped ~9 m before the node where the driver stops ~5 m before it (2.7 m at 9a's first
+# light, 8.2 m at 9b's): 6 m (the replay put 5 m's target 0.5 m past the driver's stop at 9a's second light, 6 m's 0.5 m
+# before it). Never firmer than SIGNAL_DECEL_MAX: near the node the 5 m floor asked 5.6 m/s^2 (9a at 114.6 s), which the
+# brake module (still building below 25 km/h) only turns into a shorter stop.
+SIGNAL_SETBACK_M = 6.
 SIGNAL_STOP_MAX_M = 200.
+SIGNAL_DECEL_MAX = 2.0  # m/s^2, = COMMIT_MAX
 
 
 def signal_stop_decel(v_ego: float, signal_m: float) -> float:
   if signal_m <= 0. or signal_m > SIGNAL_STOP_MAX_M or v_ego <= 0.:
     return 0.
-  return v_ego ** 2 / (2. * max(signal_m - SIGNAL_SETBACK_M - v_ego * BRAKE_DELAY_S, MIN_STOP_DISTANCE_M))
+  return min(v_ego ** 2 / (2. * max(signal_m - SIGNAL_SETBACK_M - v_ego * BRAKE_DELAY_S, MIN_STOP_DISTANCE_M)),
+             SIGNAL_DECEL_MAX)
 
 
 # Committing to a full stop (OP full stop only): below COMMIT_V the stop distance may only shrink, d = min(d - travelled,
@@ -84,6 +92,10 @@ COMMIT_FLOOR = 0.3  # m/s^2
 COMMIT_MAX = 2.0  # m/s^2
 COMMIT_MIN_M = 1.0
 COMMIT_MAX_GAP_NS = 500_000_000  # a longer gap between updates doesn't count as travel
+# The commit's own brake delay: below COMMIT_V the car is already braking and the pressure answers in 0.26-0.5 s (the
+# ease-in note below), not BRAKE_DELAY_S. With 1.0 s, routes 9a/9b: at 12 km/h a 10.7 m horizon left 1.3 m of room, the
+# commit capped at COMMIT_MAX and the car stopped 4.5 m before the line (handoff 0.49 D).
+COMMIT_BRAKE_DELAY_S = 0.3
 
 
 class StopDecel:
@@ -103,7 +115,7 @@ class StopDecel:
     margin = FULL_STOP_MARGIN_M if full_stop else STOP_LINE_MARGIN_M
     decel = max(stop_decel(v_ego, horizon_m, margin), signal_stop_decel(v_ego, signal_m))
     if full_stop and v_ego < COMMIT_V:
-      room = None if horizon_m is None else horizon_m - margin - max(v_ego, 0.) * BRAKE_DELAY_S
+      room = None if horizon_m is None else horizon_m - margin - max(v_ego, 0.) * COMMIT_BRAKE_DELAY_S
       if self.commit_m is None:
         if room is None and self.value > 0. and v_ego > 0.:
           room = v_ego ** 2 / (2. * self.value)  # no horizon at the moment: the distance the last decel stops in

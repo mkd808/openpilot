@@ -100,7 +100,7 @@ def test_commit_below_15_only_shrinks():
   v = 5. / 3.6
   first = _commit(sd, [30.], v)[0]
   d0 = sd.commit_m
-  assert abs(d0 - (30. - sb.FULL_STOP_MARGIN_M - v * sb.BRAKE_DELAY_S)) < 1e-6
+  assert abs(d0 - (30. - sb.FULL_STOP_MARGIN_M - v * sb.COMMIT_BRAKE_DELAY_S)) < 1e-6
   later = _commit(sd, [43.] * 100, v, t0=10_000_000)[-1]  # 1 s at 5 km/h, the horizon receding
   assert sd.commit_m < d0 - 1.3 and later >= first and later >= sb.COMMIT_FLOOR
 
@@ -109,7 +109,7 @@ def test_commit_follows_a_nearer_horizon():
   sd = sb.StopDecel()
   _commit(sd, [30.], 3.)
   _commit(sd, [15.], 3., t0=10_000_000)
-  assert sd.commit_m <= 15. - sb.FULL_STOP_MARGIN_M - 3. * sb.BRAKE_DELAY_S
+  assert sd.commit_m <= 15. - sb.FULL_STOP_MARGIN_M - 3. * sb.COMMIT_BRAKE_DELAY_S
 
 
 def test_commit_floor_and_cap():
@@ -137,3 +137,33 @@ def test_commit_without_a_horizon_starts_from_the_last_decel():
   v = 14. / 3.6
   sd.update(10_000_000, True, v, None, full_stop=True)
   assert sd.commit_m is not None and sd.commit_m > 0.
+
+
+# Handoff 0.49 G1 / 0.50 (routes 9a/9b): OP stopped 4.5 m before the line the driver stops at
+def test_stop_targets_after_routes_9a_9b():
+  assert sb.FULL_STOP_MARGIN_M == 5.0
+  assert sb.SIGNAL_SETBACK_M == 6.0
+  assert sb.COMMIT_BRAKE_DELAY_S == 0.3
+  assert sb.BRAKE_DELAY_S == 1.0  # the onset's delay (the brake module from cruising) is unchanged
+
+
+def test_signal_decel_is_capped():
+  # 9a at 114.6 s: 28.5 km/h, the mapped node 21.5 m ahead -> the 5 m floor asked 5.6 m/s^2
+  assert sb.signal_stop_decel(28.5 / 3.6, 21.5) == sb.SIGNAL_DECEL_MAX == 2.0
+  assert sb.signal_stop_decel(50 / 3.6, 120.) < 2.0  # far out: unchanged by the cap
+
+
+def test_commit_room_uses_the_short_delay():
+  # 9a S2 at 195.0 s: 12 km/h, horizon 10.7 m. The old 6 m + 1.0 s left 1.3 m (capped at 2.0); 5 m + 0.3 s leave 4.7 m
+  sd = sb.StopDecel()
+  v = 12. / 3.6
+  _commit(sd, [10.7], v)
+  assert sd.commit_m == pytest.approx(10.7 - 5.0 - v * 0.3)
+  assert sd.value < sb.COMMIT_MAX
+
+
+def test_signal_target_moves_2_m_nearer_the_node():
+  # the same approach (30 km/h, the node 40 m ahead) asks for a gentler stop that ends 2 m nearer the node (8 -> 6 m)
+  v = 30. / 3.6
+  d = sb.signal_stop_decel(v, 40.)
+  assert v ** 2 / (2 * d) == pytest.approx(40. - 6. - v * 1.0)

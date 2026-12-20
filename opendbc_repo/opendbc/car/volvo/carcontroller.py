@@ -213,6 +213,11 @@ class CarController(CarControllerBase):
     self.c1_ah_frames = 0  # Set frames left in the press
     self.c1_ah_set_frame = None  # the press's first frame, until the ECM engages or C1_AUTO_HOLD_CONFIRM_FRAMES
     self.c1_ah_ecm_standby = False  # 0x145 byte 7 bits 1-0 = 0b10 (fe/fa): main on, not engaged
+    # its gas exit (handoff 0.49 I): the hold this Set latched, until the gas/Resume/ACC off ends it; then the Cancel press
+    self.c1_ah_owned = False
+    self.c1_ah_gas = False  # last frame's gasPressed (the rising edge)
+    self.c1_ah_cancel_frames = 0
+    self.c1_ah_cancel_frame = None
 
   def update(self, CC, CS, now_nanos):
     if self.is_c1:
@@ -439,11 +444,13 @@ class CarController(CarControllerBase):
         carlog.warning(f"volvo_c1_auto_hold engaged: ECM {'b9' if self.c1_ecm_hold else 'a1'}/ff {waited:.2f} s after the Set")
         self.c1_ah_set_frame = None
         self.c1_ah_frames = 0
+        self.c1_ah_owned = True
       elif self.frame - self.c1_ah_set_frame >= CCP.C1_AUTO_HOLD_CONFIRM_FRAMES:
         carlog.warning(f"volvo_c1_auto_hold refused: the ECM stayed in standby {waited:.2f} s after the Set")
         self.c1_ah_set_frame = None
     if stopped and (self.c1_ecm_engaged or self.c1_ecm_hold):
       self.c1_ah_armed = False  # ACC engaged at this stop (ours or the driver's Set): spent until the car moves
+    self._c1_auto_hold_gas_exit(CS, can_sends)
 
     frames = getattr(CS, "c1_brake_light_frames", [])
     light = bool(getattr(CS, "c1_brake_light", False)) and all(on and not inv for on, inv in frames)
@@ -467,6 +474,44 @@ class CarController(CarControllerBase):
       can_sends.append(create_c1_set(self.packer, CS.c1_buttons_stock))
       can_sends.extend(create_c1_set(self.packer, frame, bus=2) for frame in CS.c1_button_frames)
       self.c1_ah_frames -= 1
+
+  def _c1_auto_hold_gas_exit(self, CS, can_sends):
+    """Auto Brake Hold's gas exit (handoff 0.49 I): the gas lets the brake module go (~30 ms), but the ECM keeps ACC engaged
+    (routes 9a/9b: a1/ff, then stock ACC pulls to its 28 km/h minimum set speed or a lead). For a hold OP's own Set latched,
+    on the gas's rising edge with the ECM still engaged below C1_AUTO_HOLD_CANCEL_MAX_SPEED, OP presses Cancel as the driver's
+    press is shaped (the stock bytes on the car side, the car's frames relayed pressed to the camera; volvo_c1.h's
+    stock_cancel / relay, no firmware change) for at most C1_AUTO_HOLD_CANCEL_FRAMES, and stops once the ECM drops ACC
+    (fe/fa). OP's own stock Cancel on routes 9a/9b: the ECM dropped ACC in 0.04-0.10 s, the next Set engaged. Not after
+    the driver's Resume (they chose ACC), not for the driver's own Set, never for OP's stop/hold/takeover."""
+    CCP = CarControllerParams
+    gas_edge = CS.out.gasPressed and not self.c1_ah_gas
+    self.c1_ah_gas = CS.out.gasPressed
+    if self.c1_ah_cancel_frames > 0:
+      since = (self.frame - self.c1_ah_cancel_frame) * DT_CTRL
+      if not self.c1_ecm_engaged:
+        carlog.warning(f"volvo_c1_auto_hold cancel end (the ECM dropped ACC) after {since:.2f} s at {CS.out.vEgo * 3.6:.1f} km/h")
+        self.c1_ah_cancel_frames = 0
+        return
+      self._c1_cancel(CS, can_sends)
+      self.c1_ah_cancel_frames -= 1
+      if self.c1_ah_cancel_frames == 0:
+        carlog.warning(f"volvo_c1_auto_hold cancel end (timeout: the ECM kept ACC) after {since + DT_CTRL:.2f} s")
+      return
+    if not self.c1_ah_owned:
+      return
+    if not (self.c1_ecm_engaged or self.c1_ecm_hold) or CS.out.vEgo > CCP.C1_AUTO_HOLD_CANCEL_MAX_SPEED:
+      self.c1_ah_owned = False  # ACC off (a brake tap, the driver's Cancel) or driven off: not ours any more
+    elif self._c1_resume_pressed(CS):
+      self.c1_ah_owned = False  # the driver's Resume: they want ACC, the gas after it is theirs
+      carlog.warning("volvo_c1_auto_hold resume by the driver: ACC stays on (no gas-exit Cancel)")
+    elif gas_edge and self.c1_ecm_engaged:
+      self.c1_ah_owned = False
+      self.c1_ah_cancel_frames = CCP.C1_AUTO_HOLD_CANCEL_FRAMES
+      self.c1_ah_cancel_frame = self.frame
+      carlog.warning(f"volvo_c1_auto_hold cancel (gas) at {CS.out.vEgo * 3.6:.1f} km/h: " +
+                     f"ECM {'b9' if self.c1_ecm_hold else 'a1'} engaged")
+      self._c1_cancel(CS, can_sends)
+      self.c1_ah_cancel_frames -= 1
 
   def _c1_tko_resume_ready(self, CC, CS, driver=False) -> bool:
     """OP's Resume in the takeover's hold (volvo_c1.h volvo_c1_tko_resume_ok + volvo_c1_resume_allowed): holding (stage 4)

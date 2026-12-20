@@ -6,7 +6,8 @@ from types import SimpleNamespace
 import pytest
 
 from opendbc.car.volvo.values import CarControllerParams as CCP
-from openpilot.selfdrive.controls.lib.volvo_pullaway_shadow import (GREEN_SIGN_CLEAR_M, GREEN_VISION_MAX_AGE_S, PLANNER_ARM_S,
+from openpilot.selfdrive.controls.lib.volvo_pullaway_shadow import (GREEN_SIGN_CLEAR_M, GREEN_SIGN_MIN_CONF,
+                                                                   GREEN_VISION_MAX_AGE_S, PLANNER_ARM_S,
                                                                    PLANNER_GO_S, GreenResumeFile, StopSignGuard,
                                                                    VolvoPullawayShadow)
 
@@ -107,7 +108,7 @@ def test_stop_sign_guard_fails_closed():
 def test_stop_sign_guard_blocks_until_driven_past():
   g = StopSignGuard()
   t = 0.
-  g.update(t, 10., 'valid', [0.55])  # a doubtful sign still counts
+  g.update(t, 10., 'valid', [0.75])  # a sign at or above GREEN_SIGN_MIN_CONF counts
   for _ in range(int(GREEN_SIGN_CLEAR_M / 10. / 0.05) - 2):  # 10 m/s: the sign is still within GREEN_SIGN_CLEAR_M
     t += 0.05
     g.update(t, 10., 'valid', [])
@@ -120,6 +121,23 @@ def test_stop_sign_guard_blocks_until_driven_past():
     t += 0.05
     g.update(t, 10., 'valid', [])
   assert g.blocks(t) is None
+
+
+@pytest.mark.parametrize("conf", [0.62, 0.69])
+def test_red_light_false_sign_does_not_block(conf):
+  # route 9b at 108.1 s: 0.62 on a red signal head + tail lights at a signalised red (handoff 0.49 F2)
+  g = StopSignGuard()
+  g.update(0., 0., 'valid', [conf])
+  assert g.blocks(0.) is None
+
+
+def test_a_sure_sign_still_blocks_and_vision_still_fails_closed():
+  g = StopSignGuard()
+  g.update(0., 0., 'valid', [GREEN_SIGN_MIN_CONF])
+  assert GREEN_SIGN_MIN_CONF == 0.7 and g.blocks(0.) == "stop_sign"
+  g = StopSignGuard()
+  g.update(0., 0., 'invalid', [0.62])
+  assert g.blocks(0.) == "no_stop_sign_vision"
 
 
 def test_green_resume_file_is_its_own_and_atomic(tmp_path):

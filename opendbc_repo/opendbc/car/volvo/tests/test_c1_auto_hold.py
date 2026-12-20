@@ -56,6 +56,10 @@ class Bench:
     self.drop_at = None  # the ECM's fe after a brake tap in its hold
     self.prev_brake = False
     self.sets = []  # (n, bus) OP's accepted Set frames
+    self.cancels = []  # (n, bus) OP's accepted Cancel frames
+    self.cancel_drop_at = None  # the ECM's fe after an accepted Cancel (routes 9a/9b: 0.04-0.10 s)
+    self.ecm_ignores_cancel = False
+    self.button_b7 = 0  # the driver's press on the CEM's CCButtons (0x20 Resume)
     self.refused = []
 
   def _frames(self) -> list:
@@ -67,7 +71,8 @@ class Bench:
             (0x150, packer.make_can_msg("VehicleSpeed1", 0, {"VehicleSpeed": self.kph})[1], 0),
             (TCM0, packer.make_can_msg("TCM0", 0, {"GearShifter": GEARS[self.gear]})[1], 0)]
     if n % 8 == 0:
-      f.append((BUTTONS, CEM_BUTTONS[(n // 8) % 2], 0))
+      btn = CEM_BUTTONS[(n // 8) % 2]
+      f.append((BUTTONS, btn[:7] + bytes([self.button_b7]) if self.button_b7 else btn, 0))
     return f
 
   def step(self):
@@ -85,6 +90,10 @@ class Bench:
         continue
       if not lib.safety_tx_hook(packet((addr, dat, bus))):
         self.refused.append((self.n, bus, dat.hex()))
+      elif dat[7] == 0x10:
+        self.cancels.append((self.n, bus))
+        if bus == 0 and self.ecm[7] & 3 == 3 and self.cancel_drop_at is None and not self.ecm_ignores_cancel:
+          self.cancel_drop_at = self.n + 5  # OP's stock Cancel: the ECM dropped ACC 0.04-0.10 s later (9a/9b)
       elif dat[7] == 0x80:
         self.sets.append((self.n, bus))
         if bus == 0 and self.brake and self.ecm[7] & 3 == 2 and self.engage_at is None:
@@ -100,6 +109,8 @@ class Bench:
     engaged = self.ecm[7] & 3 == 3
     if self.brake and not self.prev_brake and engaged and self.drop_at is None:
       self.drop_at = self.n + 55  # a brake tap: the ECM drops ACC 0.55 s after the light (routes 64-69)
+    if self.cancel_drop_at is not None and self.n >= self.cancel_drop_at:
+      self.ecm, self.fsm0, self.hold, self.cancel_drop_at = ECM_STANDBY, CAM_STANDBY, False, None
     if self.drop_at is not None and self.n >= self.drop_at:
       self.ecm, self.fsm0, self.hold, self.drop_at = ECM_STANDBY, CAM_STANDBY, False, None
     if self.gas and self.hold:
@@ -119,6 +130,16 @@ class Bench:
 
   def car_sets(self) -> list:
     return [n for n, bus in self.sets if bus == 0]
+
+  def car_cancels(self) -> list:
+    return [n for n, bus in self.cancels if bus == 0]
+
+  def held_feet_off(self):
+    self.stop()
+    assert self.hold and self.ecm[0] == 0xB9
+    self.brake = False
+    self.run(1.0)
+    assert self.hold
 
 
 @pytest.fixture
@@ -230,6 +251,7 @@ def test_a_brake_tap_releases_and_doesnt_relatch_at_the_same_stop(bench):
   assert not b.hold and b.ecm[7] == 0xFE
   b.run(3.0)  # foot still on the brake at 0 km/h in D, ECM standby: everything but the re-arm is met
   assert len(b.sets) == n and not b.hold
+  assert not b.cancels  # the brake tap is the car's own exit: OP sends nothing
   assert not b.refused
 
 
@@ -265,3 +287,67 @@ def test_the_press_stops_when_the_foot_comes_off(bench):
   last = b.car_sets()[-1]
   assert last <= b.n - 45
   assert not b.refused
+
+
+# Handoff 0.49 I: the gas exit. Routes 9a/9b: the gas let the brake module go but the ECM kept ACC (a1/ff) and stock ACC then
+# pulled to its 28 km/h minimum set speed until the driver pressed Cancel. For a hold OP's Set latched, OP now presses Cancel.
+def test_gas_exit_cancels_acc_like_a_modern_hold(bench):
+  b = bench()
+  b.held_feet_off()
+  b.gas = 30.
+  b.run(0.3)
+  cancels = b.car_cancels()
+  assert cancels, "no Cancel on the gas"
+  assert any(bus == 2 for _, bus in b.cancels)  # the camera's copy of the press
+  assert not b.hold and b.ecm[7] == 0xFE  # the brake module let go AND ACC is off
+  assert cancels[-1] <= cancels[0] + 6  # stopped once the ECM dropped ACC (5 frames after the first)
+  assert not b.refused, b.refused[:5]
+  b.run(2.0)
+  assert len(b.car_cancels()) == len(cancels)  # once
+
+
+def test_gas_exit_cancel_is_bounded(bench):
+  b = bench()
+  b.held_feet_off()
+  b.ecm_ignores_cancel = True
+  b.gas = 30.
+  b.run(1.0)
+  assert len(b.car_cancels()) == CCP.C1_AUTO_HOLD_CANCEL_FRAMES == 20
+  assert b.ecm[7] == 0xFF and not b.refused
+
+
+def test_drivers_resume_keeps_acc(bench):
+  b = bench()
+  b.held_feet_off()
+  b.button_b7 = 0x20  # the driver's Resume (they want ACC)
+  b.run(0.1)
+  b.button_b7 = 0
+  b.run(0.1)
+  b.gas = 30.
+  b.run(0.5)
+  assert not b.cancels and b.ecm[7] == 0xFF
+
+
+def test_no_gas_cancel_for_the_drivers_own_hold(bench):
+  b = bench(toggle=False)  # no Auto Brake Hold: the driver's own Set at 0 km/h (routes 9a/9b)
+  b.brake, b.kph = True, 0.
+  b.run(0.5)
+  b.ecm, b.fsm0, b.hold = bytes([0xB9]) + ECM_STANDBY[1:7] + bytes([0xFF]), CAM_ACTIVE, True  # the driver's Set
+  b.run(0.5)
+  b.brake = False
+  b.run(0.5)
+  b.gas = 30.
+  b.run(0.5)
+  assert not b.cancels and b.ecm[7] == 0xFF  # stock as before
+
+
+def test_gas_with_acc_already_off_sends_nothing(bench):
+  b = bench()
+  b.held_feet_off()
+  b.brake = True  # the brake tap first: ECM fe 0.55 s later
+  b.run(1.0)
+  assert b.ecm[7] == 0xFE
+  b.brake = False
+  b.gas = 30.
+  b.run(0.5)
+  assert not b.cancels

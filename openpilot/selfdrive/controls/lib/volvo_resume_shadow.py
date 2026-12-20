@@ -7,8 +7,10 @@ what a Resume sender would have done, so the timing can be checked against real 
 frame is sent.
 
 Events (dicts, the caller logs them):
-  baseline      lead gap taken once the car has been held for BASELINE_S
-  lead_moved    lead pulled away from the baseline gap and is moving
+  baseline      lead gap taken once the car has been held for BASELINE_S, with its radar track
+  lead_moved    the baseline's own radar track pulled away from the baseline gap and is moving
+  other_track_moved  a lead pulling away that is NOT the baseline's radar track (cross traffic at a red light, routes 9a
+                at 209.7 / 9b at 112.2, handoff 0.49 F1): logged once per stop, never a departure
   would_resume  lead has been gone for STOCK_GRACE_S and the car is still held: a sender would fire here
   stop_end      the hold ended, with how it ended: acc_auto_resume, driver_resume, no_lead_departure, acc_off,
                 launch_failed (the car came off the hold but never got going, or stopped again), driver_gas (the
@@ -25,6 +27,10 @@ LEAD_GAP_GROW_M = 0.4     # lead gap growth over the baseline that counts as pul
 LEAD_MIN_SPEED = 1.0      # m/s, lead speed that counts as pulling away (a creep of ~0.6 m/s is not a departure)
 LEAD_MOVED_CONFIRM_S = 0.2
 STOCK_GRACE_S = 0.4       # time stock ACC gets to resume by itself before a sender would act
+# Only the radar track that was stopped ahead at the baseline can leave: a vision-only lead (no track) or another track never
+# counts. Routes 9a/9b: a car crossing the intersection became leadOne as a new track (3535 -> 3638, 2133 -> 2368) and its
+# speed read as the lead pulling away, so Resume Assist sent Resume at a red light (the ECM ignored it, handoff 0.49 F1).
+NO_TRACK = -1
 MIN_LOGGED_STOP_S = 1.0   # shorter stops are not logged
 LAUNCH_MIN_SPEED = 0.55   # m/s (2 km/h), speed that counts as really moving off
 LAUNCH_CONFIRM_S = 1.0    # the speed must hold this long
@@ -57,6 +63,8 @@ class ResumeAssistFlag:
 class _Stop:
   t0: float
   d0: float | None = None
+  track0: int = NO_TRACK
+  other_logged: bool = False
   candidate_t: float | None = None
   moved_t: float | None = None
   would_fired: bool = False
@@ -88,7 +96,8 @@ class VolvoResumeShadow:
     self.stop = None
 
   def update(self, t: float, standstill: bool, acc_enabled: bool, lead_ok: bool, d_rel: float, v_lead: float,
-             resume_pressed: bool, v_ego: float | None = None, gas_pressed: bool = False) -> list[dict]:
+             resume_pressed: bool, v_ego: float | None = None, gas_pressed: bool = False,
+             track: int = NO_TRACK) -> list[dict]:
     events: list[dict] = []
     holding = standstill and acc_enabled
 
@@ -129,9 +138,16 @@ class VolvoResumeShadow:
       if stop.d0 is None:
         if dur >= BASELINE_S and lead_ok and abs(v_lead) < BASELINE_LEAD_SPEED:
           stop.d0 = d_rel
+          stop.track0 = track
           events.append({"ev": "baseline", "stop_s": round(dur, 2), "d0": round(d_rel, 2)})
       else:
-        pulling_away = lead_ok and (d_rel - stop.d0) > LEAD_GAP_GROW_M and v_lead > LEAD_MIN_SPEED
+        leaving = lead_ok and (d_rel - stop.d0) > LEAD_GAP_GROW_M and v_lead > LEAD_MIN_SPEED
+        same_track = stop.track0 != NO_TRACK and track == stop.track0
+        if leaving and not same_track and not stop.other_logged:
+          stop.other_logged = True
+          events.append({"ev": "other_track_moved", "stop_s": round(dur, 2), "track0": stop.track0,
+                         "gap": round(d_rel - stop.d0, 2), "v_lead": round(v_lead, 2)})
+        pulling_away = leaving and same_track
         if pulling_away:
           if stop.candidate_t is None:
             stop.candidate_t = t
