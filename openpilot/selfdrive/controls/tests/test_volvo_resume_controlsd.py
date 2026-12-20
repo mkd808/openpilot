@@ -86,13 +86,13 @@ def test_vision_only_lead_has_no_track(monkeypatch, tmp_path):
 
 def test_controlsd_passes_the_track_so_its_own_lead_still_resumes(monkeypatch, tmp_path):
   resumes, events = run_stop(monkeypatch, tmp_path, flag_on=True)
-  assert any('"would_resume"' in e for e in events)
+  assert any('"ev": "would_resume"' in e for e in events)
   assert resumes > 0
 
 
 def test_controlsd_never_resumes_for_another_track(monkeypatch, tmp_path):
   # handoff 0.49 F1: the stopped lead is track 7, the car pulling away is track 8 (cross traffic)
   resumes, events = run_stop(monkeypatch, tmp_path, leaving_track=8, flag_on=True)
-  assert any('"other_track_moved"' in e for e in events)
-  assert not any('"would_resume"' in e for e in events)
+  assert any('"ev": "other_track_moved"' in e for e in events)
+  assert not any('"ev": "would_resume"' in e for e in events)  # stop_end carries "would_resume": false
   assert resumes == 0
