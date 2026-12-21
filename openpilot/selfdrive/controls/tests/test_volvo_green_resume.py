@@ -207,6 +207,7 @@ def glue(monkeypatch, tmp_path, flag_on, lead=False, sign_conf=None, lead_req=Fa
     fake.volvo_pullaway_shadow.update(clock.now, True, False, lead, 30., False, False, True, False, True, planner_stop=planner)
     CC = car.CarControl()
     CC.cruiseControl.resume = lead_req
+    Controls.update_volvo_stop_sign_guard(fake, CS)  # controlsd feeds the guard first, every cycle (handoff 0.62)
     Controls.update_volvo_green_resume(fake, CC, CS)
     out.append(CC.cruiseControl.resume)
   return out, tmp_path / 'green_file'

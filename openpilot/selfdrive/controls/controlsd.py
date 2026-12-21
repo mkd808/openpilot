@@ -1031,6 +1031,18 @@ class Controls:
       cloudlog.exception("volvo_pullaway_shadow failed, disabled")
       self.volvo_pullaway_shadow = None
 
+  def update_volvo_stop_sign_guard(self, CS):
+    """Every cycle, before Resume Assist and the green light read it (fail-closed: no valid stop-sign vision = blocks)."""
+    try:
+      now = time.monotonic()
+      if self.sm.updated['slcVisionObservation']:
+        signs = self.sm['slcVisionObservation'].vision.stopSigns
+        self.volvo_green_sign_guard.update(now, float(CS.vEgo), str(signs.status), [d.confidence for d in signs.detections])
+      else:
+        self.volvo_green_sign_guard.update(now, float(CS.vEgo))
+    except Exception:
+      cloudlog.exception("volvo_stop_sign_guard failed")  # never updated again = always blocks (fail-closed)
+
   def update_volvo_green_resume(self, CC, CS):
     # Alpha Longitudinal core (handoff 0.61): Resume Assist and the stop-sign 2 s shadow never turn it on. A request that is the
     # green light's alone is marked in C1_GREEN_RESUME_FILE first; without the mark nothing is requested
@@ -1039,11 +1051,6 @@ class Controls:
       if self.volvo_green_resume_flag is None or not self.volvo_green_resume_flag.enabled(now):
         return
       guard = self.volvo_green_sign_guard
-      if self.sm.updated['slcVisionObservation']:
-        signs = self.sm['slcVisionObservation'].vision.stopSigns
-        guard.update(now, float(CS.vEgo), str(signs.status), [d.confidence for d in signs.detections])
-      else:
-        guard.update(now, float(CS.vEgo))
       lead = self.sm['radarState'].leadOne if self.sm.seen['radarState'] else None
       go, events = self.volvo_pullaway_shadow.green_resume(now, bool(lead is not None and lead.present), bool(CS.brakePressed),
                                                            bool(CS.gasPressed),
@@ -1154,6 +1161,8 @@ class Controls:
       CC.cruiseControl.resume = self.LoC.extension.qualify_resume(
         CC.cruiseControl.resume, preferences=self.vehicle_startup_preferences, inputs=self.longitudinal_inputs
       )
+    if getattr(self, 'volvo_v40', False):
+      self.update_volvo_stop_sign_guard(CS)  # Resume Assist's and the green light's path gate, fed every cycle
     if getattr(self, 'volvo_resume_shadow', None) is not None:
       self.update_volvo_resume(CC, CS)
     if getattr(self, 'volvo_stop_shadow', None) is not None:

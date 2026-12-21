@@ -78,6 +78,7 @@ def run_stop(monkeypatch, tmp_path, radar=True, leaving_track=7, flag_on=False, 
     clock.now = i * DT
     fake.sm.data['radarState'] = radar_state(d_rel, v_lead, radar=radar, track=7 if v_lead == 0. else leaving_track)
     CC = car.CarControl()
+    fake.volvo_green_sign_guard.update(clock.now, 0., 'valid', [])  # the stop-sign detector running, no sign (E4 path gate)
     Controls.update_volvo_resume(fake, CC, car_state(standstill, 0. if standstill else 2.))
     fake.resumes += CC.cruiseControl.resume
     assert fake.volvo_resume_shadow is not None, "update_volvo_resume hit an exception and disabled the shadow"
@@ -126,3 +127,10 @@ def test_controlsd_never_resumes_for_another_track(monkeypatch, tmp_path):
   assert any('"ev": "other_track_moved"' in e for e in events)
   assert not any('"ev": "would_resume"' in e for e in events)  # stop_end carries "would_resume": false
   assert resumes == 0
+
+
+def test_e4_no_stop_sign_vision_blocks(monkeypatch, tmp_path):
+  # fail-closed: without a valid stop-sign detector the path can't be shown clear (route 86 had it 'unavailable' all drive)
+  monkeypatch.setattr(StopSignGuard, 'update', lambda self, *a, **k: None)
+  resumes, events = run_stop(monkeypatch, tmp_path, flag_on=True)
+  assert resumes == 0 and any('no_stop_sign_vision' in e for e in events)
