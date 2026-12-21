@@ -11,6 +11,7 @@ from openpilot.starpilot.car.volvo import (
   op_pullaway_settings,
   op_stop_braking_settings,
   op_stops_settings,
+  prefill_b5_settings,
   resume_assist_settings,
   stop_sign_2s_settings,
   takeover_settings,
@@ -28,6 +29,7 @@ MODULES = (
   op_stop_braking_settings,
   op_stops_settings,
   op_cmd_stop_settings,
+  prefill_b5_settings,
   nvme_storage_settings,
 )
 BY_KEY = {module.KEY: module for module in MODULES}
@@ -80,6 +82,10 @@ QUESTIONS = {
     "brakes to a stop and holds the car, without a stop sign or a red light. Gas, brake or a car ahead ends it. Test only " +
     "on a quiet street or lot, and always be ready to brake.",
     "Turn off commanded stop? A double-tap of the LKA button does nothing again (it is logged as ignored)."),
+  prefill_b5_settings.KEY: (
+    "Turn on the Volvo V40 byte-5 pre-fill test? In openpilot's own stops the brake request is primed the way the stock " +
+    "camera does it, so the brakes may bite sooner and harder than before. Closed lot only, and always be ready to brake.",
+    "Turn off the byte-5 pre-fill test? openpilot's stops go back to the usual brake request within a second."),
   nvme_storage_settings.KEY: (
     "Record drives to the NVMe drive after the next reboot? If openpilot then reports loggerd not running " +
     "or won't engage right after going onroad, turn this off again.",
