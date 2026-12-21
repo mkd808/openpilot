@@ -138,6 +138,21 @@ class CarControllerParams:
   C1_BRAKE_TEST_END_SPEED = 25 * CV.KPH_TO_MS
   # 0x280 byte 5, the speed OP's braking aims for, stays this far below the current speed (the panda's floor is 17 km/h)
   C1_BRAKE_TARGET_DROP = 15 * CV.KPH_TO_MS
+  # Byte 5 pre-fill (C1_PREFILL_B5_FLAG, handoff 0.59): the stock camera counts byte 5 down to 0-9 km/h over the ~1 s before
+  # its hydraulic flag (v40-logs 0d/19/08: 14->10->3->0, 17->10->3->1, 22->16->12->9) and gets BrakePress0 0.34-0.47 s after
+  # it; OP held the camera's cruising value and stepped to the speed - 15 only at its flag (19-31): 1.46-3.67 s. Hypothesis,
+  # confounded (the camera's low byte 5 is usually a slowing lead's speed): closed-lot A/B. In OP's own solo stop, from onset
+  # decel C1_PF_START_ONSET (or the flag, if that comes first) byte 5 counts down linearly from the speed - 15 to
+  # C1_PF_FLOOR_KPH over C1_PF_COUNTDOWN_S and stays there through the braking, in coast or brake mode with OP's request
+  # <= 0, up to C1_PF_MAX_SPEED (volvo_c1.h's VOLVO_C1_PREFILL_* bounds, a little outside these). The stop signal reaches
+  # 0.65 between 0.02 and 2.8 s before the flag (9 OP stops), so where it appears late (9d S1, 7d) byte 5 reaches the floor
+  # ~1 s after the flag. The hydraulic flags and the 0x160 request are never touched.
+  C1_PREFILL_B5_FLAG = "/data/volvo_c1_prefill_b5"
+  C1_PF_START_ONSET = 0.65  # m/s^2 of _c1_onset_decel; the flag's gate is C1_OP_STOP_ONSET_DECEL (1.3)
+  C1_PF_FLOOR_KPH = 2.
+  C1_PF_COUNTDOWN_S = 1.0
+  C1_PF_MAX_SPEED = 55 * CV.KPH_TO_MS
+  C1_PF_LAG_MAX_S = 6.0  # OP's flag -> BrakePress0 logged up to this long, every OP stop (carlog volvo_c1_prefill_b5 lag)
   C1_BRAKE_TEST_MAX_S = 4.0
   C1_BRAKE_TEST_FLAG_CHECK_FRAMES = 100  # look for the flag file once a second
   # Test 2: while OP brakes (and this long after), OP relays the car's 0x1B0 to the camera with BrakeStatus and both
