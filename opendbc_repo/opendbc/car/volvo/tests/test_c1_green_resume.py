@@ -173,8 +173,23 @@ def test_resume_assist_outside_the_window_unchanged(bench):
   # ... and outside it Resume Assist's burst goes as before, toggle on or off
   for toggle in (True, False):
     b = bench(flag=False, toggle=toggle)
+    # E4 (handoff 0.62): Resume Assist presses only with the camera locked on its target (0x30 8f + a 0x270 lead) all hold
+    b.fsm0 = b.fsm0[:7] + bytes([b.fsm0[7] | 0x01])
+    b.fsm3 = bytes.fromhex("00000a8c87000000")
+    v0, b.v = b.v, 2.0  # rolling up behind the car in front, the camera already locked on it
+    b.run(0.3)
+    b.v = v0
     b.run(1.0)
     b.resume_request = True
     b.run(0.5)
     assert len(b.resume_sent) >= CCP.C1_RESUME_HOLD_FRAMES // 2, toggle
     assert b.op_resume_states() == {"idle"}
+
+
+def test_resume_assist_held_back_without_the_camera_lock(bench):
+  # E4 (handoff 0.62): the same stock hold with the camera at 8e (no target, 9b/9d): no Resume Assist burst
+  b = bench(flag=False, toggle=False)
+  b.run(1.0)
+  b.resume_request = True
+  b.run(0.5)
+  assert not b.resume_sent

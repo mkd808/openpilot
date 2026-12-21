@@ -99,7 +99,7 @@ def test_no_volvo_rows_without_alpha_long_or_on_other_cars(flags, tmp_path):
 def test_v40_alpha_long_warning_only_for_the_v40():
   # what Alpha Longitudinal turns on for the V40 (C1_ALPHA_LONG_CORE + param 114) is spelled out before it is turned on
   w = vehicle_settings.ALPHA_LONG_WARNING
-  assert '25 km/h' in w and '33 km/h' in w and 'automatic emergency braking' in w and 'Resume Assist stays off' in w
+  assert '25 km/h' in w and '33 km/h' in w and 'automatic emergency braking' in w and 'Resume Assist presses Resume' in w
   on = confirmation_question(SimpleNamespace(key='AlphaLongitudinalEnabled', value='On', vehicle_fingerprint=str(CAR.VOLVO_V40)))
   assert on.endswith(w)
   off = confirmation_question(SimpleNamespace(key='AlphaLongitudinalEnabled', value='Off', vehicle_fingerprint=str(CAR.VOLVO_V40)))

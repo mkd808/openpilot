@@ -180,8 +180,9 @@ class Controls:
     self.volvo_stop_decel = volvo_stop_braking.StopDecel()
     self.volvo_signals = volvo_signals.SignalLocator()
     self.volvo_resume_shadow = VolvoResumeShadow() if volvo_v40 else None
-    self.volvo_resume_assist_flag = ResumeAssistFlag()
     from opendbc.car.volvo.values import CarControllerParams as VolvoCCP
+    self.volvo_resume_assist_flag = ResumeAssistFlag(VolvoCCP.C1_RESUME_ASSIST_FLAG,
+                                                     alpha_long=volvo_v40 and self.CP.openpilotLongitudinalControl)
     self.volvo_full_stop_flag = ResumeAssistFlag(VolvoCCP.C1_OP_FULLSTOP_FLAG, alpha_long=volvo_v40 and self.CP.openpilotLongitudinalControl)
     # Step 5 shadow (see volvo_stop_shadow.py): where the model would stop for a light or a sign, logged only
     self.volvo_stop_shadow = VolvoStopShadow() if volvo_v40 else None
@@ -1097,18 +1098,26 @@ class Controls:
       self.volvo_ss2s = None
 
   def update_volvo_resume(self, CC, CS):
-    # V40: OP's planner does not drive, so its shouldStop says nothing about stock ACC. Resume only on the radar-based
-    # request (the same ESR track that was stopped ahead, handoff 0.49 F1), and only with the flag file on. The car side
-    # and volvo_c1.h gate it again.
+    # V40 Resume Assist: the radar-based request (the same ESR track that was stopped ahead, handoff 0.49 F1) with the E4
+    # gates (handoff 0.62). The car side and volvo_c1.h gate it again.
     try:
       lead = self.sm['radarState'].leadOne if self.sm.seen['radarState'] else None
       resume_pressed = any(be.type == car.CarState.ButtonEvent.Type.resumeCruise and be.pressed for be in CS.buttonEvents)
-      for event in self.volvo_resume_shadow.update(time.monotonic(), bool(CS.standstill), bool(CS.cruiseState.enabled),
+      now = time.monotonic()
+      # E4 (handoff 0.62): a Resume only with the path clear (no planner or model stop = no red light / stop line ahead, no
+      # stop sign) and the driver attentive; the shadow also needs the same in-lane track < 15 m tracked into the stop
+      path_block = ("planner_stop" if self.sm['longitudinalPlan'].shouldStop else
+                    "model_stop" if self.sm['modelV2'].action.shouldStop else
+                    self.volvo_green_sign_guard.blocks(now))
+      for event in self.volvo_resume_shadow.update(now, bool(CS.standstill), bool(CS.cruiseState.enabled),
                                                    bool(lead is not None and lead.present), float(lead.dRel if lead else 0.),
                                                    float(lead.vLead if lead else 0.), resume_pressed,
                                                    float(CS.vEgo), bool(CS.gasPressed),
                                                    int(lead.radarTrackId) if lead is not None and lead.present and lead.radar
-                                                   else -1):
+                                                   else -1,
+                                                   y_rel=float(lead.yRel) if lead is not None and lead.present else None,
+                                                   attentive=driver_attentive(self.sm['driverMonitoringState']),
+                                                   path_block=path_block):
         # Which sensor the lead came from: an ESR track (radar, with its id) or the camera alone
         event['radar'] = bool(lead is not None and lead.present and lead.radar)
         event['track'] = int(lead.radarTrackId) if lead is not None and lead.present and lead.radar else -1
@@ -1119,6 +1128,8 @@ class Controls:
       self.volvo_resume_shadow = None
       CC.cruiseControl.resume = False
       return
+    # E4 Resume Assist (handoff 0.62): part of the Alpha Longitudinal core; the car side adds the camera's lock (0x30 8f +
+    # 0x270 lead all hold) and volvo_c1.h its own Resume gate
     CC.cruiseControl.resume = bool(RESUME_ASSIST_ENABLED and self.volvo_resume_shadow.resume_requested and
                                    self.volvo_resume_assist_flag.enabled(time.monotonic()))
 

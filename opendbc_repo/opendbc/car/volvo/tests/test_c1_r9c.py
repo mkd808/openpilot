@@ -27,7 +27,7 @@ def pressed(tko, bus):
   return sum(1 for _, d, b in tko.drive.cancels if b == bus and d[7] & 0x20)
 
 
-def test_takeover_op_resume_is_a_full_burst(takeover_flags):
+def test_takeover_op_resume_is_a_full_burst(takeover_flags, op_resume_is_green):
   # route 9c at 487.717: the green light's Resume in OP's takeover hold went out as 1 frame per bus (the burst's first frame
   # set c1_tko_go_frame, which _c1_tko_resume_ready then refused), and the ECM kept its hold. The driver's 10-frame press
   # and 9d's 30-frame stock-hold burst were both accepted
@@ -42,7 +42,7 @@ def test_takeover_op_resume_is_a_full_burst(takeover_flags):
   assert tko.drive.cc.c1_tko_go_frame is not None and lib.get_controls_allowed()
 
 
-def test_takeover_op_resume_burst_stops_when_the_ecm_lets_go(takeover_flags):
+def test_takeover_op_resume_burst_stops_when_the_ecm_lets_go(takeover_flags, op_resume_is_green):
   # the ECM taking the press (b9 -> a1, 9d: +0.20 s) ends the burst: the panda allows OP's Resume only in the ECM's hold
   tko = Tko()
   tko_settled_hold(tko)
@@ -54,7 +54,7 @@ def test_takeover_op_resume_burst_stops_when_the_ecm_lets_go(takeover_flags):
   assert 0 < car <= 11, car
 
 
-def test_takeover_op_resume_burst_stops_on_the_brake(takeover_flags):
+def test_takeover_op_resume_burst_stops_on_the_brake(takeover_flags, op_resume_is_green):
   tko = Tko()
   tko_settled_hold(tko)
   car = 0
@@ -65,7 +65,7 @@ def test_takeover_op_resume_burst_stops_on_the_brake(takeover_flags):
   assert 0 < car <= 10, car
 
 
-def test_takeover_op_resume_one_burst_per_press_window(takeover_flags):
+def test_takeover_op_resume_one_burst_per_press_window(takeover_flags, op_resume_is_green):
   # still one burst: the ECM keeping its hold (C1_TKO_RELEASE_MAX_FRAMES) doesn't start a second one inside the rearm time
   tko = Tko()
   tko_settled_hold(tko)

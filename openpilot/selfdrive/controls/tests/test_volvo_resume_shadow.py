@@ -261,7 +261,7 @@ def test_cross_traffic_never_requests_resume():
 
 def test_vision_only_baseline_never_departs():
   ev = run(held(8.0) + leaving(3.5) + held(1.0, d=9.0), tracks=[-1] * int(12.5 / DT))
-  assert kinds(ev)[0] == "baseline"
+  assert kinds(ev)[0] == "baseline_rejected" and ev[0][1]["why"] == "no_radar_track"  # E4 (handoff 0.62)
   assert "lead_moved" not in kinds(ev) and "would_resume" not in kinds(ev)
 
 

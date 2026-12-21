@@ -131,6 +131,10 @@ class CarController(CarControllerBase):
     self.c1_fsm5_frame = None  # the frame OP last sent one
     self.c1_ob_stop = False  # this frame OP may brake for a stop
     self.c1_ob_check_frame = None
+    self.c1_ra_cam_lock: bool | None = None  # E4: the camera locked on a target all this hold (None: not in a hold)
+    self.c1_ra_270_lead = False  # the camera's last 0x270 has a lead (not ffff)
+    self.c1_ra_cam_logged = False
+    self.c1_resume_ra = False  # the running Resume burst is Resume Assist's (not the green light's)
     self.c1_lag_frame = None  # OP's hydraulic flag rose this frame, BrakePress0 not seen yet (_c1_flag_lag)
     self.c1_lag_v = 0.
     self.c1_lag_flags = False  # OP's hydraulic flags last frame
@@ -377,9 +381,17 @@ class CarController(CarControllerBase):
     volvo_c1.h lets Resume through only at a held standstill with ACC active and caps the frames per hold."""
     at_hold = (CS.out.cruiseState.enabled and CS.out.standstill and CS.c1_brake_hold and
                not CS.out.gasPressed and not CS.out.brakePressed)
+    cam_locked = self._c1_ra_camera_ok(CS)
     # the green light's request alone (C1_GREEN_RESUME_FILE fresh) goes out only in PREP; Resume Assist's only outside the window
     green = bool(CC.cruiseControl.resume) and self._c1_green_request()
     request = CC.cruiseControl.resume and not green
+    if request and not cam_locked:
+      # E4 (handoff 0.62): Resume Assist only with the camera locked on its target for the whole hold (9b/9d: 8e at the press)
+      if not self.c1_ra_cam_logged:
+        self.c1_ra_cam_logged = True
+        carlog.warning("volvo_c1_resume_assist blocked: the camera lost its target in this hold (0x30 tracking " +
+                       f"{int(bool(getattr(CS, 'c1_cam_target', False)))}, 0x270 lead {int(self.c1_ra_270_lead)})")
+      request = False
     if self.c1_pa_state in ("prep", "release", "drive"):
       # in the pull-away the driver presses Resume (v40_pullaway_spec.md §3: OP's own burst only after P4), except the
       # green-light Resume (C1_GREEN_RESUME_FLAG) in PREP
@@ -403,7 +415,7 @@ class CarController(CarControllerBase):
                        (self.c1_ecm_engaged, self.c1_ecm_hold))
       burst = self.c1_resume_frames > 0 and engaged and held
       at_hold = at_hold and (burst or self._c1_tko_resume_ready(CC, CS))
-      request = bool(CC.cruiseControl.resume)
+      request = green or request  # Resume Assist's only with the camera lock (E4), which the takeover's standby camera never has
     if not at_hold:
       # A burst in progress stops when the hold ends. The next burst is allowed only once the rearm time has passed,
       # so a brief hold flicker right after a burst cannot start a second one.
@@ -417,6 +429,7 @@ class CarController(CarControllerBase):
       self.c1_resume_frames = CarControllerParams.C1_RESUME_HOLD_FRAMES
       self.c1_resume_done = True
       self.c1_resume_last_frame = self.frame
+      self.c1_resume_ra = not green  # Resume Assist's burst (E4): it stops the moment the camera's lock goes
       if self.c1_pa_state == "prep":
         carlog.warning(f"volvo_c1_green_resume burst in prep after {(self.frame - self.c1_pa_frame) * DT_CTRL:.2f} s")
       if self.c1_tko_scoped and self.c1_tko_standby:
@@ -424,6 +437,10 @@ class CarController(CarControllerBase):
         carlog.warning(f"volvo_c1_tko resume {'green' if green else 'resume assist'} after " +
                        f"{(self.frame - self.c1_fs_frame) * DT_CTRL:.2f} s held")
 
+    if self.c1_resume_frames > 0 and self.c1_resume_ra and not cam_locked:
+      carlog.warning("volvo_c1_resume_assist burst stopped after " +
+                     f"{CarControllerParams.C1_RESUME_HOLD_FRAMES - self.c1_resume_frames} frames: the camera lost its target")
+      self.c1_resume_frames = 0
     if self.c1_resume_frames > 0 and CS.c1_buttons_stock is not None:
       # The stock-shaped frame only: the plain one (bytes 0-6 zero) did nothing on routes 00000022/24. The car side
       # gets it first, then every car frame since the last update goes to the camera with the Resume bit set, so the
@@ -644,6 +661,20 @@ class CarController(CarControllerBase):
     """A core feature (CarControllerParams.C1_ALPHA_LONG_CORE): always on here, the C1 car side only runs it with OP long and
     the brake-test permission. Anything else: its dev flag file."""
     return path in CarControllerParams.C1_ALPHA_LONG_CORE or os.path.exists(path)
+
+  def _c1_ra_camera_ok(self, CS) -> bool:
+    """E4 (handoff 0.62), every frame: Resume Assist may press only if the camera has been locked on a target (0x30 byte 7 bit 0,
+    8f, AND a 0x270 lead, not ffff) on every frame since this standstill hold began, and still is. Any dropout ends it for the
+    hold: route 9b/9d's cross traffic left the camera at 8e (no target) when the radar's "lead" moved."""
+    for f in getattr(CS, "c1_fsm3_frames", []):
+      self.c1_ra_270_lead = int(f["ACC_LeadDecelRaw"]) != -1  # bytes 2-3 ffff (signed -1) = no lead
+    now = bool(getattr(CS, "c1_cam_target", False)) and self.c1_ra_270_lead
+    if not (CS.out.standstill and CS.out.cruiseState.enabled):
+      self.c1_ra_cam_lock = None  # not in a hold: the next one starts fresh
+      self.c1_ra_cam_logged = False
+      return False
+    self.c1_ra_cam_lock = now if self.c1_ra_cam_lock is None else (self.c1_ra_cam_lock and now)
+    return self.c1_ra_cam_lock
 
   def _c1_flag_lag(self, CS) -> None:
     """Every OP stop: OP's hydraulic flag -> the first BrakePress0 > 0, the brake module's bite lag (0.97-3.77 s on the V40,

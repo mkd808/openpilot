@@ -20,7 +20,9 @@ ALPHA_LONG_WARNING = (
   "On the Volvo V40, Alpha Longitudinal also turns on openpilot braking behind a lead and for stop signs and red lights, " +
   "openpilot's own stop and hold at the line, and hands-off stop and go (it drives off again after your Resume or at a " +
   "green light). For openpilot's own stop below 25 km/h with no car ahead, the camera's automatic emergency braking is " +
-  "OFF until ACC re-engages above about 33 km/h; City Safety stays on. Resume Assist stays off. Always be ready to brake.")
+  "OFF until ACC re-engages above about 33 km/h; City Safety stays on. Resume Assist presses Resume when the car queued " +
+  "right in front of you pulls away, only with the camera locked on it, nothing stopping ahead and you watching the road. " +
+  "Always be ready to brake.")
 
 # (On question, Off question)
 QUESTIONS = {

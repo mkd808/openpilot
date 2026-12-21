@@ -11,7 +11,10 @@ Events (dicts, the caller logs them):
   lead_moved    the baseline's own radar track pulled away from the baseline gap and is moving
   other_track_moved  a lead pulling away that is NOT the baseline's radar track (cross traffic at a red light, routes 9a
                 at 209.7 / 9b at 112.2, handoff 0.49 F1): logged once per stop, never a departure
-  would_resume  lead has been gone for STOCK_GRACE_S and the car is still held: a sender would fire here
+  baseline_rejected  (once per stop) the stopped lead can't be a departure baseline: E4 (handoff 0.62), with the reason
+  would_resume  the baseline's own track has been pulling away for STOCK_GRACE_S, is STILL in view and still leaving, the
+                driver is attentive and nothing holds the path (no planner/model stop, no stop sign): a sender fires here
+  resume_blocked  (once per stop) would_resume was due but a gate held it: lead_lost / driver / the path reason
   stop_end      the hold ended, with how it ended: acc_auto_resume, driver_resume, no_lead_departure, acc_off,
                 launch_failed (the car came off the hold but never got going, or stopped again), driver_gas (the
                 driver took over with the gas pedal while the car was leaving).
@@ -31,18 +34,23 @@ STOCK_GRACE_S = 0.4       # time stock ACC gets to resume by itself before a sen
 # counts. Routes 9a/9b: a car crossing the intersection became leadOne as a new track (3535 -> 3638, 2133 -> 2368) and its
 # speed read as the lead pulling away, so Resume Assist sent Resume at a red light (the ECM ignored it, handoff 0.49 F1).
 NO_TRACK = -1
+# E4 (handoff 0.51 E4 / 0.62): the baseline must be a real car queued right in front, tracked into the stop. Route 9d at
+# 244.64: a crossing car 23.3 m out read as a stopped lead (vLead ~0) and then "moved" on the same track, and the ECM took
+# the Resume at a red light. 9a/9b: a different track moved. The car side adds the camera's own lock (0x30 8f + 0x270 lead
+# for the whole hold, carcontroller._c1_ra_camera_ok).
+BASELINE_MAX_D = 15.0     # m: a car queued right in front, not one 23 m into the intersection (9d 23.3 m, 9b 16.7 m)
+BASELINE_MAX_Y = 1.0      # m: |yRel| in our lane
 MIN_LOGGED_STOP_S = 1.0   # shorter stops are not logged
 LAUNCH_MIN_SPEED = 0.55   # m/s (2 km/h), speed that counts as really moving off
 LAUNCH_CONFIRM_S = 1.0    # the speed must hold this long
 LAUNCH_WATCH_S = 3.0      # after the hold ends, how long to wait for a launch before calling it failed
 
 
-# The Resume send is on only while this file exists (touch it over SSH, remove it to turn it off). A Params key would
-# need the prebuilt params library rebuilt, so a file is used until that is done.
+# Resume Assist is part of the Alpha Longitudinal core since handoff 0.62 (CarControllerParams.C1_RESUME_ASSIST_FLAG), with the
+# E4 gates here and in the car controller. RESUME_ASSIST_ENABLED is the master switch: False turns every Resume off again
+# (it was False in 0.61 after 9d 244.64) while the shadow keeps logging.
 RESUME_ASSIST_FLAG = "/data/volvo_c1_resume_assist"
-# Resume Assist stays OFF whatever the flag file says (handoff 0.51/0.61: it fired on cross traffic at red lights, 9d 244.64)
-# until the E4 same-trackId gate is built and validated; the shadow still logs what it would have done
-RESUME_ASSIST_ENABLED = False
+RESUME_ASSIST_ENABLED = True
 FLAG_CHECK_S = 1.0
 
 
@@ -74,6 +82,9 @@ class _Stop:
   t0: float
   d0: float | None = None
   track0: int = NO_TRACK
+  track_start: int | None = None  # the radar track that was leadOne when the hold began (None: not seen yet)
+  rejected: bool = False
+  blocked_logged: bool = False
   other_logged: bool = False
   candidate_t: float | None = None
   moved_t: float | None = None
@@ -107,7 +118,10 @@ class VolvoResumeShadow:
 
   def update(self, t: float, standstill: bool, acc_enabled: bool, lead_ok: bool, d_rel: float, v_lead: float,
              resume_pressed: bool, v_ego: float | None = None, gas_pressed: bool = False,
-             track: int = NO_TRACK) -> list[dict]:
+             track: int = NO_TRACK, y_rel: float | None = None, attentive: bool = True,
+             path_block: str | None = None) -> list[dict]:
+    """path_block: why the path ahead is held (planner/model stop, a stop sign), None when clear. attentive: the driver's
+    face seen and not distracted. Both checked only when a Resume is due."""
     events: list[dict] = []
     holding = standstill and acc_enabled
 
@@ -145,11 +159,22 @@ class VolvoResumeShadow:
         if stop.moved_t is not None:
           stop.button_after_lead_s = round(t - stop.moved_t, 2)
 
+      if stop.track_start is None:
+        stop.track_start = track if lead_ok else NO_TRACK
       if stop.d0 is None:
-        if dur >= BASELINE_S and lead_ok and abs(v_lead) < BASELINE_LEAD_SPEED:
-          stop.d0 = d_rel
-          stop.track0 = track
-          events.append({"ev": "baseline", "stop_s": round(dur, 2), "d0": round(d_rel, 2)})
+        if dur >= BASELINE_S and lead_ok and abs(v_lead) < BASELINE_LEAD_SPEED and not stop.rejected:
+          why = ("no_radar_track" if track == NO_TRACK else
+                 "not_tracked_into_the_stop" if track != stop.track_start else
+                 "too_far" if d_rel >= BASELINE_MAX_D else
+                 "not_in_lane" if y_rel is not None and abs(y_rel) >= BASELINE_MAX_Y else None)
+          if why is None:
+            stop.d0 = d_rel
+            stop.track0 = track
+            events.append({"ev": "baseline", "stop_s": round(dur, 2), "d0": round(d_rel, 2)})
+          else:
+            stop.rejected = True  # one verdict per stop: a later car (crossing traffic) never becomes the baseline
+            events.append({"ev": "baseline_rejected", "stop_s": round(dur, 2), "why": why, "d0": round(d_rel, 2),
+                           "track": track, "track_start": stop.track_start})
       else:
         leaving = lead_ok and (d_rel - stop.d0) > LEAD_GAP_GROW_M and v_lead > LEAD_MIN_SPEED
         same_track = stop.track0 != NO_TRACK and track == stop.track0
@@ -169,8 +194,15 @@ class VolvoResumeShadow:
           stop.candidate_t = None
 
         if stop.moved_t is not None and not stop.would_fired and t - stop.moved_t >= STOCK_GRACE_S:
-          stop.would_fired = True
-          events.append({"ev": "would_resume", "stop_s": round(dur, 2), "since_lead_moved_s": round(t - stop.moved_t, 2)})
+          # the departing car must still be in view and leaving: a track that vanished is never a departure
+          blocked = [why for why, bad in (("lead_lost", not pulling_away), ("driver", not attentive),
+                                          (path_block or "", path_block is not None)) if bad]
+          if not blocked:
+            stop.would_fired = True
+            events.append({"ev": "would_resume", "stop_s": round(dur, 2), "since_lead_moved_s": round(t - stop.moved_t, 2)})
+          elif not stop.blocked_logged:
+            stop.blocked_logged = True
+            events.append({"ev": "resume_blocked", "stop_s": round(dur, 2), "blocked": blocked})
 
     if stop is not None and not holding:
       if not acc_enabled:

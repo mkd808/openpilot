@@ -495,8 +495,13 @@ class CarControllerParams:
   # and for stops, deepening the camera's braking, OP's full stop + hold (camera AEB on the approach), the early ECM Cancel,
   # the <= 25 km/h scoped takeover (param 114) with its 33 km/h resync, and the green-light Resume launch. Their old flag
   # files are ignored (left on the device only for a rollback). Every other C1 flag file is a dormant dev hook with no UI.
+  # Resume Assist with the E4 gates (handoff 0.62): a Resume in a traffic (stock) hold when the car queued right in front pulls
+  # away, the same radar track still in view, the driver attentive, no stop ahead, and the camera locked on a target (0x30 8f
+  # + a 0x270 lead) for the WHOLE hold (carcontroller._c1_ra_camera_ok)
+  C1_RESUME_ASSIST_FLAG = "/data/volvo_c1_resume_assist"
   C1_ALPHA_LONG_CORE = frozenset((C1_OP_BRAKE_FLAG, C1_OP_STOP_BRAKE_FLAG, C1_OP_DEEPEN_FLAG, C1_OP_FULLSTOP_FLAG,
-                                  C1_OP_FULLSTOP_HOLD_FLAG, C1_OP_EARLY_CANCEL_FLAG, C1_OP_TAKEOVER_FLAG, C1_GREEN_RESUME_FLAG))
+                                  C1_OP_FULLSTOP_HOLD_FLAG, C1_OP_EARLY_CANCEL_FLAG, C1_OP_TAKEOVER_FLAG, C1_GREEN_RESUME_FLAG,
+                                  C1_RESUME_ASSIST_FLAG))
   # the flag files of the retired test toggles, deleted at every car start (interface.py) so none lingers without a switch
   C1_RETIRED_FLAGS = (C1_OP_PULLAWAY_STAGE_FLAG, C1_OP_PULLAWAY_P2_FLAG, C1_OP_PULLAWAY_P3_FLAG)
   C1_OP_NO_CLAMP_FLAG = "/data/volvo_c1_no_clamp"  # A/B test: disable only the creep clamp (does the firm end-braking make the camera fault?)

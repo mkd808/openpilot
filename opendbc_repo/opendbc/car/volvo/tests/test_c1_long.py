@@ -805,7 +805,12 @@ CEM_BUTTONS = [bytes.fromhex("f9b1906f00008000"), bytes.fromhex("f8b1906f0000800
 HOLD = bytes.fromhex("0000e10000000000")  # 0x1B0: status 1, hold flag (byte 2 bit 6)
 
 
-def test_resume_reaches_the_car_and_the_camera():
+FSM3_LEAD = bytes.fromhex("00000a8c87000000")  # the camera's 0x270 with a lead (bytes 2-3 not ffff)
+
+
+def resume_burst(cam=lambda frame: (True, FSM3_LEAD), request_from=0):
+  """Resume Assist's request in a stock hold, 45 frames. cam(frame) -> (0x30 tracking bit, this frame's 0x270): E4's camera lock
+  (handoff 0.62). Returns {bus: [pressed frames sent]}, every one accepted by volvo_c1.h."""
   cc = CarController(DBCS[CAR.VOLVO_V40], CarInterface.get_params(CAR.VOLVO_V40, {i: {} for i in range(8)}, [], False, False, False))
   parser = CANParser(DBCS[CAR.VOLVO_V40][Bus.pt], [('CCButtons', 0)], 0)
   assert lib.set_safety_hooks(36, 2) == 0
@@ -815,6 +820,7 @@ def test_resume_reaches_the_car_and_the_camera():
   lib.safety_rx_hook(packet((BRAKE_MSGS, HOLD, 0)))
   lib.set_controls_allowed(True)
   control = structs.CarControl.new_message(enabled=True)
+  idle = structs.CarControl.new_message(enabled=True)
   control.cruiseControl.resume = True
   out = structs.CarState.new_message(standstill=True)
   out.cruiseState.enabled = True
@@ -828,21 +834,49 @@ def test_resume_reaches_the_car_and_the_camera():
       lib.safety_rx_hook(packet((BUTTONS, dat, 0)))
     parser.update([(frame * 10_000_000, [(BUTTONS, dat, 0) for dat in cem])])
     frames = [{k: int(v[i]) for k, v in parser.vl_all['CCButtons'].items()} for i in range(len(parser.vl_all['CCButtons']['byte0']))]
+    tracking, fsm3 = cam(frame)
     cs = SimpleNamespace(out=out.as_reader(), c1_brake_hold=True, c1_buttons_stock=frames[-1] if frames else cc_stock(parser),
-                         c1_button_frames=frames)
+                         c1_button_frames=frames, c1_cam_target=tracking,
+                         c1_fsm3_frames=[] if fsm3 is None else [parse("FSM3", FSM3_ID, 36, fsm3)])
     sends = []
-    cc._c1_resume_buttons(control.as_reader(), cs, sends)
+    cc._c1_resume_buttons((control if frame >= request_from else idle).as_reader(), cs, sends)
     cc.frame += 1
     for addr, dat, bus in sends:
       assert addr == BUTTONS and dat[7] == 0x20
       assert lib.safety_tx_hook(packet((addr, dat, bus))), (frame, bus, dat.hex())
       sent[bus].append(dat)
     fwd_blocked.append(lib.safety_fwd_hook(0, BUTTONS) == -1)
+  return sent, fwd_blocked
+
+
+def test_resume_reaches_the_car_and_the_camera():
+  sent, fwd_blocked = resume_burst()
   assert len(sent[0]) == CarControllerParams.C1_RESUME_HOLD_FRAMES  # one 0.3 s burst on the car side
   assert all(d[1:4] == bytes.fromhex("b1906f") for d in sent[0])  # the stock shape, never the plain frame
   assert {d[0] for d in sent[2]} == {0xF9, 0xF8} and len(sent[2]) == 4  # each car frame during the burst, relayed pressed
   assert all(fwd_blocked[:CarControllerParams.C1_RESUME_HOLD_FRAMES])  # meanwhile the car's unpressed frames stay off the camera bus
   assert not fwd_blocked[-1]  # and reach it again once the burst is over
+
+
+@pytest.mark.parametrize("cam,request_from", [
+  (lambda frame: (False, FSM3_LEAD), 0),  # 8e: the camera has no target (9b/9d at the press)
+  (lambda frame: (True, FSM3_CLEAN_60), 0),  # 0x270 ffff: no lead
+  (lambda frame: (frame != 3, FSM3_LEAD), 10),  # one dropout earlier in the hold: never this hold, though locked again
+  (lambda frame: (True, FSM3_LEAD if frame != 3 else FSM3_CLEAN_60), 10),  # one 0x270 ffff earlier in the hold
+], ids=["8e", "270_ffff", "8f_dropout_before", "270_dropout_before"])
+def test_resume_assist_needs_the_camera_locked_all_hold(cam, request_from):
+  # E4 (handoff 0.62): Resume Assist presses only with 0x30 8f AND a 0x270 lead on every frame of the hold
+  sent, _ = resume_burst(cam, request_from)
+  assert not sent[0] and not sent[2]
+
+
+@pytest.mark.parametrize("cam", [lambda frame: (frame < 5, FSM3_LEAD), lambda frame: (True, FSM3_LEAD if frame < 5 else FSM3_CLEAN_60)],
+                         ids=["8f_lost", "270_lost"])
+def test_resume_assist_burst_stops_when_the_camera_loses_its_target(cam, monkeypatch):
+  logs = logs_of(monkeypatch)
+  sent, _ = resume_burst(cam)
+  assert len(sent[0]) == 5  # frames 0-4 pressed, none after the lock went
+  assert any("volvo_c1_resume_assist burst stopped after 5 frames" in m for m in logs)
 
 
 def cc_stock(parser):
@@ -2127,7 +2161,7 @@ def tko_to_hold(tko):
   assert cc.c1_fs_stage == 4 and lib.get_controls_allowed()
 
 
-def test_takeover_full_cycle(takeover_flags):
+def test_takeover_full_cycle(takeover_flags, op_resume_is_green):
   # stop, hold (no early Cancel), Resume Assist's request -> launch, resync above 33 km/h, the camera back: every frame
   # accepted by volvo_c1.h at 114, the controls never dropped
   tko = Tko()
@@ -2354,7 +2388,7 @@ def test_takeover_relays_the_bcm_hold_until_the_cameras_drop(monkeypatch):
   assert cc.c1_tko_standby and lib.get_controls_allowed()
 
 
-def test_resync_set_burst_unmasks_the_ecm(takeover_flags):
+def test_resync_set_burst_unmasks_the_ecm(takeover_flags, op_resume_is_green):
   # the resync's Set burst goes out with the C3 masks dropped, so the camera sees the engaged ECM (ff) with the Set
   tko = Tko()
   cc = tko.drive.cc
@@ -2809,7 +2843,7 @@ def test_gas_ends_the_takeover_and_the_exit_runs(takeover_flags):
   assert not cc.c1_tko_scoped and cc.c1_ecm_exit_frame is not None
 
 
-def test_gas_while_driving_off_runs_the_exit(takeover_flags):
+def test_gas_while_driving_off_runs_the_exit(takeover_flags, op_resume_is_green):
   # the driver's gas after the launch (the camera still in standby, the ECM engaged): the ECM-led exit at speed, accepted
   tko = Tko()
   cc = tko.drive.cc
@@ -3630,7 +3664,7 @@ def tko_hold_ecm_released(tko, steps=150):
   assert tko.drive.cc.c1_fs_stage == 4 and not tko.drive.cc.c1_ecm_hold
 
 
-def test_takeover_op_resume_waits_for_the_ecms_hold(takeover_flags):
+def test_takeover_op_resume_waits_for_the_ecms_hold(takeover_flags, op_resume_is_green):
   # Resume Assist's (or the green light's) request from the ECM's first b9 frame: OP's Resume only once b9 has lasted 1.0 s
   tko = Tko()
   cc = tko.drive.cc

@@ -9,15 +9,29 @@ import openpilot.cereal.messaging as messaging
 from opendbc.car.structs import car
 from openpilot.selfdrive.controls import controlsd
 from openpilot.selfdrive.controls.controlsd import Controls
+from openpilot.selfdrive.controls.lib.volvo_pullaway_shadow import StopSignGuard
 from openpilot.selfdrive.controls.lib.volvo_resume_shadow import ResumeAssistFlag, VolvoResumeShadow
 
 DT = 0.05
 
 
+def path_and_driver(plan_stop=False, model_stop=False, face=True, distracted=False):
+  """The E4 inputs controlsd reads at a Resume (handoff 0.62): the planner's and the model's stop, the driver's attention."""
+  plan = messaging.new_message('longitudinalPlan')
+  plan.longitudinalPlan.shouldStop = plan_stop
+  model = messaging.new_message('modelV2')
+  model.modelV2.action.shouldStop = model_stop
+  dms = messaging.new_message('driverMonitoringState')
+  dms.driverMonitoringState.visionPolicyState.faceDetected = face
+  dms.driverMonitoringState.visionPolicyState.isDistracted = distracted
+  return {'longitudinalPlan': plan.as_reader().longitudinalPlan, 'modelV2': model.as_reader().modelV2,
+          'driverMonitoringState': dms.as_reader().driverMonitoringState}
+
+
 class FakeSubMaster:
-  def __init__(self):
+  def __init__(self, **path):
     self.seen = {'radarState': True}
-    self.data = {}
+    self.data = path_and_driver(**path)
 
   def __getitem__(self, key):
     return self.data[key]
@@ -43,14 +57,14 @@ def car_state(standstill, v_ego=0.):
   return msg.as_reader().carState
 
 
-def run_stop(monkeypatch, tmp_path, radar=True, leaving_track=7, flag_on=False):
+def run_stop(monkeypatch, tmp_path, radar=True, leaving_track=7, flag_on=False, **path):
   clock = SimpleNamespace(now=0.)
   monkeypatch.setattr(controlsd.time, 'monotonic', lambda: clock.now)
   logged = []
   monkeypatch.setattr(controlsd.cloudlog, 'info', logged.append)
 
-  fake = SimpleNamespace(sm=FakeSubMaster(), volvo_resume_shadow=VolvoResumeShadow(),
-                         volvo_resume_assist_flag=ResumeAssistFlag(str(tmp_path / 'off')))
+  fake = SimpleNamespace(sm=FakeSubMaster(**path), volvo_resume_shadow=VolvoResumeShadow(),
+                         volvo_resume_assist_flag=ResumeAssistFlag(str(tmp_path / 'off')), volvo_green_sign_guard=StopSignGuard())
   if flag_on:
     (tmp_path / 'on').touch()
     fake.volvo_resume_assist_flag = ResumeAssistFlag(str(tmp_path / 'on'))
@@ -84,17 +98,23 @@ def test_vision_only_lead_has_no_track(monkeypatch, tmp_path):
   assert all('"radar": false' in e and '"track": -1' in e for e in events)
 
 
-def test_resume_assist_stays_off_even_with_its_flag_file(monkeypatch, tmp_path):
-  # handoff 0.61: off until the E4 same-trackId gate is validated; the shadow still logs what it would have done
-  assert controlsd.RESUME_ASSIST_ENABLED is False
+def test_master_switch_off_stops_every_resume(monkeypatch, tmp_path):
+  # RESUME_ASSIST_ENABLED False (as in 0.61) turns every Resume off again; the shadow still logs what it would have done
+  monkeypatch.setattr(controlsd, 'RESUME_ASSIST_ENABLED', False)
   resumes, events = run_stop(monkeypatch, tmp_path, flag_on=True)
   assert any('"ev": "would_resume"' in e for e in events)
   assert resumes == 0
 
 
+def test_e4_planner_or_model_stop_or_inattentive_driver_blocks(monkeypatch, tmp_path):
+  # handoff 0.62: a red light / stop line ahead (planner or model stop) or a driver not watching: no Resume
+  for path in ({"plan_stop": True}, {"model_stop": True}, {"distracted": True}, {"face": False}):
+    resumes, events = run_stop(monkeypatch, tmp_path, flag_on=True, **path)
+    assert resumes == 0 and any('"ev": "resume_blocked"' in e for e in events), path
+
+
 def test_controlsd_passes_the_track_so_its_own_lead_still_resumes(monkeypatch, tmp_path):
-  # the dormant path, with the hard-off lifted: its own lead's track still resumes
-  monkeypatch.setattr(controlsd, 'RESUME_ASSIST_ENABLED', True)
+  assert controlsd.RESUME_ASSIST_ENABLED is True  # handoff 0.62: on, with the E4 gates
   resumes, events = run_stop(monkeypatch, tmp_path, flag_on=True)
   assert any('"ev": "would_resume"' in e for e in events)
   assert resumes > 0
@@ -102,7 +122,6 @@ def test_controlsd_passes_the_track_so_its_own_lead_still_resumes(monkeypatch, t
 
 def test_controlsd_never_resumes_for_another_track(monkeypatch, tmp_path):
   # handoff 0.49 F1: the stopped lead is track 7, the car pulling away is track 8 (cross traffic)
-  monkeypatch.setattr(controlsd, 'RESUME_ASSIST_ENABLED', True)
   resumes, events = run_stop(monkeypatch, tmp_path, leaving_track=8, flag_on=True)
   assert any('"ev": "other_track_moved"' in e for e in events)
   assert not any('"ev": "would_resume"' in e for e in events)  # stop_end carries "would_resume": false
