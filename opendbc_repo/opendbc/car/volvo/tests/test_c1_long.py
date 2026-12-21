@@ -189,6 +189,7 @@ class Drive:
                          c1_fsm0_frames=[] if fsm0 is None else [parse("FSM0", FSM0_ID, 100, fsm0)],
                          c1_button_frames=[] if button is None else [parse("CCButtons", BUTTONS, 50, button)],
                          c1_cam_acc_active=cam_active, c1_c2_hold=self.c2_hold, c1_tko_hold=self.tko_hold,
+                         c1_cam_target=fsm0 is not None and bool(fsm0[7] & 0x01),  # CarState: FSM0 ACCStatusTracking (8f)
                          c1_ecm_acc_frames=[parse("ACC", 0x2C5, 17, ECM_ACC_ON)] if ecm else [],
                          c1_ecm7_frames=[parse("ECM7", 0x2B5, 25, ECM7_ON)] if ecm else [],
                          c1_ecm3_frames=[parse("ECM3", 0x145, 50, ecm3)] if ecm else [],

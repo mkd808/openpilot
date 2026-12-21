@@ -34,7 +34,7 @@ from openpilot.selfdrive.selfdrived.bookmarks import BookmarkCounter
 from openpilot.selfdrive.selfdrived.volvo_brake_gap import (BrakeGapWarning, StopHandoffAlert, HOLD_BRAKE_ALERT_S,
                                                             HOLD_BRAKE_EVENT_TYPE, TAP_BRAKE_EVENT_TYPE, TapBrakeAlert,
                                                             OP_STOP_MAX_AGE_S, PRESS_GAS_EVENT_TYPE, PRESS_GAS_MAX_AGE_S,
-                                                            CAM_CANCEL_EVENT_TYPE, CAM_CANCEL_MAX_AGE_S,
+                                                            CAM_CANCEL_EVENT_TYPE, CAM_CANCEL_MAX_AGE_S, LAUNCH_MAX_AGE_S,
                                                             driver_going, hands_free_hold, hold_brake_alert)
 from openpilot.starpilot.bookmark_state import BookmarkCheckpoint
 from openpilot.starpilot.longitudinal.enhanced_stop_alert import HoldAlertState, EVENT_TYPE as FORCE_STOP_HOLD
@@ -138,6 +138,8 @@ class SelfdriveD:
     self.volvo_c3_flag = ResumeAssistFlag(VolvoCCP.C1_OP_C3_FLAG)
     self.volvo_tap_brake = TapBrakeAlert(VolvoCCP.C1_TAP_BRAKE_ALERT_FILE) if volvo_v40_long else None
     self.volvo_cam_cancel = TapBrakeAlert(VolvoCCP.C1_CAM_CANCEL_ALERT_FILE, CAM_CANCEL_MAX_AGE_S) if volvo_v40_long else None
+    # OP's takeover launch off a stop (route 9e at 424.42): the stop handoff's stall check is skipped while the car side keeps it
+    self.volvo_launch = TapBrakeAlert(VolvoCCP.C1_LAUNCH_FILE, LAUNCH_MAX_AGE_S) if volvo_v40_long else None
     self.ordinary_axis_ack_required = axis_policy_for(self.CP).ordinary_axis_ack_required
     self.aol_cruise_main_required = axis_policy_for(self.CP).cruise_main_required
     self.axis_transport_required = self.aol_replay or self.ordinary_axis_ack_required
@@ -874,7 +876,8 @@ class SelfdriveD:
                                                  self.volvo_full_stop_flag.enabled(now), CS.aEgo,
                                                  CS.brakeHoldActive,
                                                  hold or self.volvo_c3_flag.enabled(now),
-                                                 op_stop=self.volvo_op_stop is not None and self.volvo_op_stop.active(now))
+                                                 op_stop=self.volvo_op_stop is not None and self.volvo_op_stop.active(now),
+                                                 launch=self.volvo_launch is not None and self.volvo_launch.active(now))
       going = driver_going(CS.vEgo, CS.gasPressed)
       if going:
         self.volvo_hold_brake_until = 0.  # the driver goes: no 3 s tail (route 7f at 468.1 s)

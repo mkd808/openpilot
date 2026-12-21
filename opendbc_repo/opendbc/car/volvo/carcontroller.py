@@ -76,6 +76,10 @@ class CarController(CarControllerBase):
     self.c1_fs_lead_seen = False  # a lead appeared during this stop (logged once; it doesn't end the stop)
     self.c1_fs_hold_armed = False  # AEB-on hold armed (C1_OP_FULLSTOP_HOLD_FLAG): standstill hold, camera stays active on the approach
     self.c1_tko_scoped = False  # eucd_p3: the camera in standby only for the low-speed stop (AEB on above C1_SCOPED_ENTER_SPEED)
+    self.c1_lead_frame: int | None = None  # the last frame with hudControl.leadVisible (C1_SOLO_NO_LEAD_FRAMES)
+    self.c1_tko_gate_logged = False  # the takeover's entry waited for a lead / the camera's target this stop (logged once)
+    self.c1_launch_mark = False  # C1_LAUNCH_FILE is on: OP's takeover launch, until the stop it left is behind
+    self.c1_launch_left_frames = 0  # frames in a row out of the stop the launch left (C1_LAUNCH_MARK_LEFT_FRAMES)
     self.c1_lt_max_bstat = 0  # v40aeb0 latch test: max 0x1B0 BrakeStatus seen during a full-stop/takeover hold attempt
     self.c1_lt_latched = False  # v40aeb0 latch test: did BrakeHold latch during this attempt
     self.c1_tpl_160 = None  # the camera's last clean ACTIVE 0x160/0x280 (replayed in the standby hold so the brake module
@@ -645,6 +649,13 @@ class CarController(CarControllerBase):
     at 25.6 km/h and opened a 'lead' onset at stopDecel 0.40. Every real lead episode on 8e-90 had leadVisible."""
     return bool(CC.hudControl.leadBraking and CC.hudControl.leadVisible)
 
+  def _c1_no_lead(self, CC) -> bool:
+    """No lead now and none for C1_SOLO_NO_LEAD_FRAMES without a break (route 9e at 450.66: a 108 ms leadVisible gap as a
+    lead turned left out of the path started OP's solo stop and the takeover). c1_lead_frame is kept every frame in
+    _c1_longitudinal."""
+    return (not CC.hudControl.leadVisible and
+            (self.c1_lead_frame is None or self.frame - self.c1_lead_frame > CarControllerParams.C1_SOLO_NO_LEAD_FRAMES))
+
   @staticmethod
   def _c1_onset_decel(stop_decel: float, v_ego: float) -> float:
     """hudControl.stopDecel (v^2 / 2d) with the stop C1_OP_STOP_ONSET_EXTRA_M nearer: the onset's 9 m margin."""
@@ -1076,6 +1087,33 @@ class CarController(CarControllerBase):
     return (CarControllerParams.C1_FULLSTOP_HOLD or self.c1_fs_hold_armed or self.c1_c3_armed or
             (self.c1_tko_scoped and self.c1_tko_standby) or self.c1_cmd_stop)
 
+  def _c1_launch_mark_set(self, on: bool, CS, why: str) -> None:
+    """C1_LAUNCH_FILE on/off (selfdrived's stop handoff skips its stall check while it is on)."""
+    if on == self.c1_launch_mark:
+      return
+    self.c1_launch_mark = on
+    self.c1_launch_left_frames = 0
+    carlog.warning(f"volvo_c1_launch_mark {'start' if on else 'end'} ({why}) at {CS.out.vEgo * 3.6:.1f} km/h")
+    self._c1_alert_file(CarControllerParams.C1_LAUNCH_FILE, on)
+
+  def _c1_launch_mark_update(self, CC, CS) -> None:
+    """Every frame: the launch mark lasts until the stop the launch left is behind (C1_LAUNCH_FILE)."""
+    CCP = CarControllerParams
+    if not self.c1_launch_mark:
+      return
+    since = self.frame - self.c1_fs_frame
+    # out of the stop: no stop signal, or the planner out of its stopping/starting state (as _c1_tko_launch's planner_left_stop),
+    # for C1_LAUNCH_MARK_LEFT_FRAMES without a break, so a one-frame blip of the same stop can't end it
+    left = (not CC.hudControl.stopBraking or
+            CC.actuators.longControlState not in (LongCtrlState.stopping, LongCtrlState.starting))
+    self.c1_launch_left_frames = self.c1_launch_left_frames + 1 if left else 0
+    why = ("the takeover ended" if not self.c1_tko_scoped else "disengaged" if not CC.enabled else
+           "speed" if CS.out.vEgo >= CCP.C1_LAUNCH_MARK_END_SPEED else
+           "the planner left the stop" if self.c1_launch_left_frames >= CCP.C1_LAUNCH_MARK_LEFT_FRAMES else
+           "time" if since > CCP.C1_LAUNCH_MARK_MAX_FRAMES else None)
+    if why is not None:
+      self._c1_launch_mark_set(False, CS, why)
+
   def _c1_fs_go(self, stage: int, CS, why: str) -> None:
     carlog.warning(f"volvo_c1_fullstop {self.c1_fs_stage}->{stage} ({why}) at {CS.out.vEgo * 3.6:.1f} km/h")
     if why == "launch":
@@ -1094,7 +1132,10 @@ class CarController(CarControllerBase):
       self.c1_tko_marker = (self.c1_tko_press_frame is not None and
                             self.frame - self.c1_tko_press_frame <= CarControllerParams.C1_TKO_MARKER_PRESS_FRAMES)
       self.c1_tko_go_frame, self.c1_tko_go_driver = None, False
+      self._c1_launch_mark_set(True, CS, "the takeover's launch")
       return
+    if stage >= 1:
+      self._c1_launch_mark_set(False, CS, "a new stop")  # a re-hold, or the next stop: its stall check is a real one
     if stage in (0, 5) and self.c1_fs_stage >= 2:
       # v40aeb0 latch test: did this hold attempt drive the BCM through BrakeStatus 5 (ACC braking) and latch BrakeHold?
       carlog.warning(f"volvo_c1_latchtest max_BrakeStatus={self.c1_lt_max_bstat} latched={self.c1_lt_latched} "
@@ -1106,6 +1147,7 @@ class CarController(CarControllerBase):
       self._c1_alert_file(CarControllerParams.C1_OP_STOP_FILE, self.c1_op_stop_on)
     if stage in (0, 1):
       self.c1_fs_lead_seen = self.c1_fs_lead_stop = False
+      self.c1_tko_gate_logged = False
     if stage == 3:  # a new standstill: the early ECM hand-back starts over
       self.c1_ec_latch_frame, self.c1_ec_frame, self.c1_ec_done, self.c1_ec_brake_pedal = None, None, False, False
     if (stage == 3 and self._c1_hold_mode()) or (stage == 2 and self.c1_c3_armed):
@@ -1148,7 +1190,7 @@ class CarController(CarControllerBase):
         self._c1_fs_go(0, CS, "gas" if CS.out.gasPressed else "brake" if CS.out.brakePressed else "released")
       return
     if s == 0:
-      if (self.c1_osb_armed or self.c1_cmd_stop) and self.c1_ob_active and self.c1_ob_stop and not CC.hudControl.leadVisible and not cam_hydraulic:
+      if (self.c1_osb_armed or self.c1_cmd_stop) and self.c1_ob_active and self.c1_ob_stop and self._c1_no_lead(CC) and not cam_hydraulic:
         self._c1_fs_go(1, CS, "cmd-stop approach" if self.c1_cmd_stop else "approach")
       return
     if s in (2, 3, 4) and not self.c1_c2 and self._c1_hold_mode() and not getattr(CS, "c1_cam_acc_active", True):
@@ -1223,6 +1265,8 @@ class CarController(CarControllerBase):
     brake mode. A stop OP would have to finish while the camera asks to drive is handed to the driver by cancelling
     stock ACC (C1_LONG_HANDOFF_SPEED); until ACC is off OP's frames keep going out, also at a standstill."""
     CCP = CarControllerParams
+    if CC.hudControl.leadVisible:
+      self.c1_lead_frame = self.frame  # every frame, for _c1_no_lead
     self._c1_cmd_stop_update(CC, CS)  # LKA double-tap commanded stop (arm/cancel/abort), before the braking logic below
     ecm3 = getattr(CS, "c1_ecm3_frames", [])
     if ecm3:
@@ -1367,6 +1411,7 @@ class CarController(CarControllerBase):
     self._c1_deepen(CC, CS, cam_hydraulic and cam_owns and cam_mode_known and not CS.out.standstill)
     self._c1_fullstop(CC, CS, cam_hydraulic and not tko_standby)  # the standby camera isn't really braking
     self._c1_tko_update(CC, CS, cam_active)
+    self._c1_launch_mark_update(CC, CS)
     if self.c1_ecm_exit_frame is not None:
       exit_sends = self._c1_ecm_exit(CS, live_request_frames, live_mode_frames)
       if exit_sends is not None:
@@ -1891,10 +1936,23 @@ class CarController(CarControllerBase):
     # Scoped entry: only OP's own stop approach below C1_SCOPED_ENTER_SPEED (the camera's AEB stays on above; volvo_c1.h
     # enforces it at 27 km/h). Once the camera is in standby the episode ends only with the resync (the camera back), the
     # driver, the ECM's drop or the takeover's bounds (C1_TKO_TPL_MAX_FRAMES, C1_TKO_MAX_SPEED: the ECM-led exit)
-    if (self.c1_tko_armed and not self.c1_tko_scoped and CC.longActive and self.c1_fs_stage in (1, 2) and
-        CS.out.vEgo < CCP.C1_SCOPED_ENTER_SPEED and self.c1_ecm_engaged and self.c1_tpl_160s):
+    entry = (self.c1_tko_armed and not self.c1_tko_scoped and CC.longActive and self.c1_fs_stage in (1, 2) and
+             CS.out.vEgo < CCP.C1_SCOPED_ENTER_SPEED and self.c1_ecm_engaged and bool(self.c1_tpl_160s))
+    cam_target = bool(getattr(CS, "c1_cam_target", False))
+    if entry and cam_target:
+      # route 9e at 450.66: never cancel the camera while it tracks a car (0x30 8f: the ECM dropped ACC 1.2 s after that
+      # Cancel). The stop goes on with the camera active; the takeover starts later if the camera loses its target below
+      # C1_SCOPED_ENTER_SPEED. No leadVisible gate here: a vision-only lead with the camera at 8e (route 9a at 115.2 / 192.97)
+      # took over and held fine; the 0.5 s no-lead debounce is on the solo stop's start (_c1_no_lead, fullstop 0->1)
+      if not self.c1_tko_gate_logged:
+        self.c1_tko_gate_logged = True
+        carlog.warning(f"volvo_c1_tko_gate waits at {CS.out.vEgo * 3.6:.1f} km/h, stage {self.c1_fs_stage}: " +
+                       "the camera tracks a target (0x30 8f)")
+      entry = False
+    if entry:
       self.c1_tko_scoped = True
-      carlog.warning(f"volvo_c1_tko start at {CS.out.vEgo * 3.6:.1f} km/h, stage {self.c1_fs_stage}: the camera cancelled")
+      carlog.warning(f"volvo_c1_tko start at {CS.out.vEgo * 3.6:.1f} km/h, stage {self.c1_fs_stage}: the camera cancelled" +
+                     (" (the gate had waited)" if self.c1_tko_gate_logged else ""))
     elif self.c1_tko_scoped:
       standby = self.c1_tko_standby
       tpl_old = self.c1_tpl_frame is None or self.frame - self.c1_tpl_frame > CCP.C1_TKO_TPL_MAX_FRAMES
@@ -1919,6 +1977,7 @@ class CarController(CarControllerBase):
   def _c1_tko_end(self, CS, why: str) -> None:
     carlog.warning(f"volvo_c1_tko end ({why}) at {CS.out.vEgo * 3.6:.1f} km/h, stage {self.c1_fs_stage}, " +
                    f"resync tries {self.c1_resync_tries}")
+    self._c1_launch_mark_set(False, CS, "the takeover ended")
     self.c1_tko_scoped = self.c1_tko_standby = False
     self.c1_tko_go_frame = self.c1_tko_launch_frame = None
     self.c1_tko_go_driver = self.c1_tko_stop_guard = False

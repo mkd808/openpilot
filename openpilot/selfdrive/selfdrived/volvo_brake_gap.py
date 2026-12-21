@@ -95,6 +95,11 @@ TAP_BRAKE_MAX_AGE_S = 3.0
 # at ~4 km/h toward a stationary target showed only a quiet disengage. A take-control alert; the car side ends it at 4 s.
 CAM_CANCEL_EVENT_TYPE = 'volvoCamCancel'
 CAM_CANCEL_MAX_AGE_S = 5.0
+# OP's takeover launch off a stop (the car side's C1_LAUNCH_FILE, handoff 0.55): route 9e at 424.42 the driver's Resume launched
+# the takeover off a stop sign the planner still stopped for (stopBraking on, -2.01 asked), and the stall check below read the
+# car not slowing at 2-15 km/h as a stalled stop: "BRAKE! Risk of Collision". The car side ends the file once that stop is
+# behind (the takeover's end, a new stop, 15 km/h, stopBraking off, 15 s); older than this it is a crashed card's
+LAUNCH_MAX_AGE_S = 15.0
 
 
 class TapBrakeAlert:
@@ -140,8 +145,9 @@ class StopHandoffAlert:
 
   def update(self, t: float, long_active: bool, v_ego: float, desired_accel: float, stop_braking: bool,
              full_stop: bool = False, a_ego: float = 0., brake_hold: bool = False, full_stop_hold: bool = True,
-             op_stop: bool = True) -> bool:
+             op_stop: bool = True, launch: bool = False) -> bool:
     # op_stop: OP made this stop (C1_OP_STOP_FILE). A stock hold (Set at 0 with the brake) is the car's: nothing to hand over
+    # launch: OP's takeover is driving off the stop (C1_LAUNCH_FILE): the car not slowing is the launch, not a stall
     if full_stop and op_stop and not full_stop_hold and long_active and stop_braking and v_ego < STOP_HANDOFF_MIN_SPEED:
       return True  # OP stopped the car and hands over at once: hold the brake
     if (full_stop and op_stop and long_active and v_ego < STOP_HANDOFF_MIN_SPEED and
@@ -155,7 +161,7 @@ class StopHandoffAlert:
       return self.hold_seen or t - self.stopped_since >= FULL_STOP_NO_HOLD_S
     self.stopped_since = None
     want = (long_active and stop_braking and STOP_HANDOFF_MIN_SPEED <= v_ego < STOP_HANDOFF_SPEED and
-            desired_accel < STOP_HANDOFF_WANT and (not full_stop or a_ego > STOP_STALL_ACCEL))
+            desired_accel < STOP_HANDOFF_WANT and (not full_stop or a_ego > STOP_STALL_ACCEL) and not launch)
     if not want:
       self.since = None
       return False

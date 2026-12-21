@@ -197,3 +197,50 @@ def test_cam_cancel_alert_follows_the_car_sides_file(tmp_path):
   path.write_text("100.000")
   assert alert.active(100.) and alert.active(100. + CAM_CANCEL_MAX_AGE_S - 0.1)
   assert not alert.active(100. + CAM_CANCEL_MAX_AGE_S + 0.1)
+
+
+# route 9e at 422.5-425.4 (handoff 0.54 D): the driver's Resume launched OP's takeover off a stop sign the planner still stopped
+# for (stopBraking, stopping at -2.01); the stall check fired BRAKE! at 424.42, 1.0 s after 2 km/h
+STOP_SIGN_LAUNCH = {'long_active': True, 'desired_accel': -2.01, 'stop_braking': True, 'full_stop': True, 'a_ego': 1.0,
+                    'op_stop': False}
+
+
+def run_launch(launch: bool) -> list[bool]:
+  alert, fired = StopHandoffAlert(), []
+  for i in range(300):  # 0 -> 7.5 km/h over 3 s, as 9e
+    fired.append(alert.update(i * DT, v_ego=min(i * DT * 0.7, 7.5 / 3.6), launch=launch, **STOP_SIGN_LAUNCH))
+  return fired
+
+
+def test_stop_sign_launch_fired_brake_before():
+  fired = run_launch(False)
+  assert any(fired)  # 9e's false alert, reproduced
+
+
+def test_no_brake_alert_in_the_takeovers_launch():
+  assert not any(run_launch(True))
+
+
+def test_launch_doesnt_hide_a_real_stall():
+  # without the car side's launch file (a stop OP is still making, any stop after the launch) the stall check is as before
+  assert run_handoff(1.1, **STOP_HANDOFF, full_stop=True, a_ego=0., launch=False)
+  assert not run_handoff(1.1, **STOP_HANDOFF, full_stop=True, a_ego=0., launch=True)
+
+
+def test_launch_leaves_the_standstill_handoff():
+  # OP's own standstill (op_stop, no hold): "hold the brake" still fires with the launch file
+  assert run_handoff(0.05, **{**STOP_HANDOFF, 'v_ego': 0.}, full_stop=True, full_stop_hold=False, launch=True)
+  assert run_stop([{}] * 60 + [{'brake_hold': True}] * 100 + [{'stop_braking': False}], launch=True)[-1]
+
+
+def test_launch_alert_follows_the_car_sides_file(tmp_path):
+  from opendbc.car import DT_CTRL
+  from opendbc.car.volvo.values import CarControllerParams
+  from openpilot.selfdrive.selfdrived.volvo_brake_gap import LAUNCH_MAX_AGE_S, TapBrakeAlert
+  assert CarControllerParams.C1_LAUNCH_FILE.startswith("/dev/shm/")
+  assert CarControllerParams.C1_LAUNCH_MARK_MAX_FRAMES * DT_CTRL <= LAUNCH_MAX_AGE_S
+  path = tmp_path / "volvo_c1_launch"
+  launch = TapBrakeAlert(str(path), LAUNCH_MAX_AGE_S)
+  assert not launch.active(100.)
+  path.write_text("100.000")
+  assert launch.active(100. + LAUNCH_MAX_AGE_S - 0.1) and not launch.active(100. + LAUNCH_MAX_AGE_S + 0.1)

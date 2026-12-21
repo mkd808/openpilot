@@ -339,6 +339,13 @@ class CarControllerParams:
   # that low-speed approach through the hold until the drive-off (the gas), exited above C1_SCOPED_EXIT_SPEED.
   C1_SCOPED_ENTER_SPEED = 25 * CV.KPH_TO_MS
   C1_SCOPED_EXIT_SPEED = 28 * CV.KPH_TO_MS
+  # Route 9e at 450.66 (handoff 0.54 C): a lead turning left out of the path dropped leadVisible for 108 ms (radar leadOne
+  # 99 ms) at 24.7 km/h inside an e2e stop, so OP's solo stop and the takeover's camera Cancel started in that gap, with the
+  # camera still tracking that car (0x30 8f). The ECM dropped ACC 1.2 s later (no alert). OP's solo stop (fullstop 0->1) now
+  # needs leadVisible off this long without a break, and the takeover the camera without a target (0x30 byte 7 bit 0, 8e not
+  # 8f): the camera keeps its own stop behind a car it tracks. (A lead that shows up later in the stop still doesn't end it or
+  # gate the takeover: route 9a at 115.2 / 192.97, a vision-only lead with the camera at 8e, took over and held fine.)
+  C1_SOLO_NO_LEAD_FRAMES = int(0.5 / DT_CTRL)
   # Resync (eucd_p3, the V60's EUCD_CAM_SET_FRAMES): after a scoped stop and the drive-off, OP sends the camera a Set
   # above C1_RESYNC_SPEED to re-engage its ACC, so OP long + lateral come back on their own (no button). Only within
   # C1_RESYNC_MAX_FRAMES of the drive-off and if the brake wasn't pressed since (the driver didn't mean to take over).
@@ -447,6 +454,16 @@ class CarControllerParams:
   C1_PRESS_GAS_MAX_FRAMES = int(4.0 / DT_CTRL)
   C1_PRESS_GAS_MOVING = 0.3  # m/s
   C1_PRESS_GAS_ALERT_FILE = "/dev/shm/volvo_c1_press_gas"
+  # Route 9e at 424.42 (handoff 0.54 D): the driver's Resume launched OP's takeover off a stop sign the planner still stopped for
+  # (stopBraking, longControlState stopping at -2.01), and selfdrived's stop handoff took the car not slowing at 2-15 km/h for
+  # a stalled stop: "BRAKE! Risk of Collision" 1.0 s in. The car side keeps this file (its start in CLOCK_MONOTONIC) from the
+  # takeover's launch until the stop it left is behind: the takeover's end, a new stop stage, C1_LAUNCH_MARK_END_SPEED (the
+  # handoff's top), the planner out of that stop for C1_LAUNCH_MARK_LEFT_FRAMES, or C1_LAUNCH_MARK_MAX_FRAMES. selfdrived
+  # skips the stall check meanwhile
+  C1_LAUNCH_FILE = "/dev/shm/volvo_c1_launch"
+  C1_LAUNCH_MARK_END_SPEED = 15 * CV.KPH_TO_MS
+  C1_LAUNCH_MARK_MAX_FRAMES = int(15.0 / DT_CTRL)
+  C1_LAUNCH_MARK_LEFT_FRAMES = int(0.5 / DT_CTRL)  # out of the stop this long without a break (9e: stopping through 425.4)
   # The camera's own ACC cancel while the car rolls (handoff 0.46): its 0x30 ACCStatusActive drops with a cancel code in byte 3
   # (0x10, or 0x08) above this speed. Routes 70-99: 24 such drops at 1.9-25.8 km/h, every one a real ACC drop (ECM fe), most
   # the no-target creep after a Resume (98 at 335.6, 99 at 408.2) that showed only as a quiet disengage. 0x08 without the
