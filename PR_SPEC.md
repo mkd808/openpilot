@@ -2,7 +2,7 @@
 
 Branch `mkd808/openpilot:c1v40noaeb`. Cleanup commits: `6cecc6f282` (byte-5 pre-fill removed), `1da84b82cb` (flags folded into
 Alpha Longitudinal), `cdde4902aa` (firmware objects `DEV-1da84b82-Pf38f504f-DEBUG`, panda signature `082185c96abe5cc7`),
-`d58f5f0cd0` (Resume Assist with the E4 stop-and-go gates, Python only).
+`d58f5f0cd0` + `5484c394a4` (Resume Assist with the E4 stop-and-go gates, Python only).
 Running on the development car (2017 Volvo V40, C1 platform) since 2026-12-21. The engineering log is
 `v40_c1v40_handoff.md` (§ numbers below refer to it).
 
@@ -57,7 +57,7 @@ go, Green-light Resume, Pull-away, Stop-sign 2 s shadow, Commanded stop, Resume 
    | Baseline | the radar track that was the lead when the hold began, < 15 m, \|yRel\| < 1.0 m |
    | Departure | the same track still in view and leaving: gap +0.4 m, vLead > 1.0 m/s, for 0.2 s + 0.4 s grace |
    | Driver | face seen and not distracted |
-   | Path | no planner stop, no model stop, no stop sign |
+   | Path | no planner stop, no model stop, no stop sign. Fail-closed: with no valid stop-sign vision in the last 2 s, it never fires. |
    | Camera (car side) | locked on a target (0x30 `8f` AND a 0x270 lead) on every frame of the hold. A dropout ends it for that hold, and a running burst stops the moment the lock goes. |
    | Takeover holds | never (its standby camera has no lock) |
    | Panda | its own Resume budget (0.4 s) |
