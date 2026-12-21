@@ -252,13 +252,6 @@ static uint8_t volvo_c1_aol_permission(void) {
 // OP's braking target (0x280 byte 5) is never below the current speed less this (the car code sends start speed - 15;
 // 2 km/h margin for speed jitter), so a bug can't send the camera's hard-stop target of 0-2
 #define VOLVO_C1_BRAKE_TARGET_MAX_DROP_KPH 17
-// Byte 5 pre-fill (handoff 0.59): the stock camera counts byte 5 down to 0-9 km/h over the ~1 s before its hydraulic flag
-// (v40-logs 0d/19/08) and its brake pressure follows in 0.34-0.47 s; OP's (the speed - 15) waited 1.46-3.67 s. Under the
-// floor above, down to 0, only in the brake test's permission, outside the takeover, at most VOLVO_C1_PREFILL_MAX_KPH, in
-// coast (engine drag) or brake mode (no traction), with OP's own latest 0x160 asking for at most 0 (no drive), at most the
-// camera's own byte 5 and never while the camera brakes hydraulically. The hydraulic flags' rules are unchanged.
-#define VOLVO_C1_PREFILL_MAX_KPH 60
-#define VOLVO_C1_PREFILL_REQUEST_MAX 0  // counts from 64
 #define VOLVO_C1_LONG_TRACTION_MAX 186U  // drive traction for +2.0 m/s^2 (93 per m/s^2)
 typedef struct {
   uint8_t data[VOLVO_C1_CAM_FRAMES][8];
@@ -577,19 +570,6 @@ static bool volvo_c1_cam_hydraulic(void) {
   return !volvo_c1_cam_frame_fresh(&volvo_c1_cam_request, last) || ((cam[2] & 0x20U) != 0U) || ((cam[5] & 0x20U) != 0U);
 }
 
-// OP's latest accepted 0x160 request (counts from 64) and when, for the byte 5 pre-fill
-static int volvo_c1_op_req_counts = 0;
-static bool volvo_c1_op_req_seen = false;
-static uint32_t volvo_c1_op_req_ts = 0U;
-
-static bool volvo_c1_prefill_ok(bool coast_ok, bool brake_ok) {
-  const bool op_req_fresh = volvo_c1_op_req_seen &&
-                            (safety_get_ts_elapsed(microsecond_timer_get(), volvo_c1_op_req_ts) <= 50000U);  // one 0x160 gap
-  const bool slow = (vehicle_speed.max * 36) <= (VOLVO_C1_PREFILL_MAX_KPH * 10000);  // m/s * 1000 vs kph
-  return volvo_c1_brake_test && !volvo_c1_tko_active && (coast_ok || brake_ok) && op_req_fresh &&
-         (volvo_c1_op_req_counts <= VOLVO_C1_PREFILL_REQUEST_MAX) && slow;
-}
-
 static bool volvo_c1_acc_mode_tx_ok(const CANPacket_t *msg) {
   // Signals: ACC_Mode (byte 6 bits 1-0: 0 brake, 1 coast, 2 drive), ACC_TractionRequest (byte 7, signed in coast)
   const unsigned int mode = (unsigned int)msg->data[6] & 0x3U;
@@ -597,7 +577,6 @@ static bool volvo_c1_acc_mode_tx_ok(const CANPacket_t *msg) {
   const bool coast_ok = (mode == 1U) && (traction >= 0x81U);  // -127 to -1: engine drag only
   const bool drive_ok = (mode == 2U) && (traction <= VOLVO_C1_LONG_TRACTION_MAX);
   const bool brake_ok = volvo_c1_brake_test && (mode == 0U) && (traction == 0U);
-  const bool prefill = volvo_c1_prefill_ok(coast_ok, brake_ok);
   if (volvo_c1_tko_active) {
     const bool numeric = (mode == 0U) ? (traction == 0U) : (mode == 1U) ? (traction >= 0x81U) : (traction <= VOLVO_C1_LONG_TRACTION_MAX);
     return numeric && (mode != 3U) && volvo_c1_tko_mode_ok(msg);
@@ -614,14 +593,12 @@ static bool volvo_c1_acc_mode_tx_ok(const CANPacket_t *msg) {
       // Test 5: in its brake mode OP may lower byte 5 (SpeedTarget), the speed the braking aims for, below the camera's:
       // the camera drops it to the lead's speed, or 0, while it brakes, and OP's copies kept its cruising value
       const bool target_floor_ok = (((int)msg->data[5] + VOLVO_C1_BRAKE_TARGET_MAX_DROP_KPH) * 10000) >= (vehicle_speed.max * 36);  // kph vs (m/s * 1000)
-      const bool target_ok = brake_ok && (msg->data[5] <= cam[5]) && (target_floor_ok || prefill);
+      const bool target_ok = brake_ok && (msg->data[5] <= cam[5]) && target_floor_ok;
       const bool cam_brakes = (cam[6] & 0x3U) == 0U;
       const bool unchanged = same && (msg->data[6] == cam[6]) && (msg->data[7] == cam[7]);
-      // the pre-fill in OP's coast frame (the camera not in brake mode, as for any coast frame of OP's)
-      const bool coast_prefill = prefill && coast_ok && !cam_brakes && (msg->data[5] <= cam[5]);
       // the target may change also while the camera only engine-brakes (brake mode without its hydraulic flags)
       ok = ok || unchanged || (same && !cam_brakes && (coast_ok || drive_ok || brake_ok)) ||
-           (same_but_target && (target_ok || coast_prefill) && !volvo_c1_cam_hydraulic());
+           (same_but_target && target_ok && !volvo_c1_cam_hydraulic());
     }
   }
   return ok;
@@ -1658,9 +1635,6 @@ static bool volvo_c1_tx_hook(const CANPacket_t *msg) {
     if (tx) {
       volvo_c1_op_request_sent = true;
       volvo_c1_op_request_ts = microsecond_timer_get();
-      volvo_c1_op_req_counts = (int)(msg->data[7] & 0x7FU) - 64;
-      volvo_c1_op_req_seen = true;
-      volvo_c1_op_req_ts = volvo_c1_op_request_ts;
     }
     if (tx && volvo_c1_brake_test && ((msg->data[2] & 0x20U) != 0U)) {
       volvo_c1_op_braked = true;
@@ -1855,8 +1829,6 @@ static safety_config volvo_c1_init(uint16_t param) {
   volvo_c1_relay_button = 0U;
   volvo_c1_op_request_sent = false;
   volvo_c1_op_mode_sent = false;
-  volvo_c1_op_req_seen = false;
-  volvo_c1_op_req_counts = 0;
   volvo_c1_aol_reset();
   volvo_c1_aol_enabled = (unsigned int)alternative_experience == 32U;
   if (volvo_c1_aol_enabled) {

@@ -131,15 +131,8 @@ class CarController(CarControllerBase):
     self.c1_fsm5_frame = None  # the frame OP last sent one
     self.c1_ob_stop = False  # this frame OP may brake for a stop
     self.c1_ob_check_frame = None
-    self.c1_pf_armed = False  # C1_PREFILL_B5_FLAG
-    self.c1_pf_kph: float | None = None  # this stop's pre-fill byte 5 so far (never rising within the stop)
-    self.c1_pf_from = 0.  # the countdown's start value (km/h)
-    self.c1_pf_frame = None  # the countdown's first frame
-    self.c1_pf_last = 0  # the last frame _c1_prefill_b5 ran
-    self.c1_pf_sent = None  # byte 5 OP sent last frame (the lag log)
-    self.c1_lag_frame = None  # OP's hydraulic flag rose this frame, BrakePress0 not seen yet
+    self.c1_lag_frame = None  # OP's hydraulic flag rose this frame, BrakePress0 not seen yet (_c1_flag_lag)
     self.c1_lag_v = 0.
-    self.c1_lag_b5 = None
     self.c1_lag_flags = False  # OP's hydraulic flags last frame
     self.c1_ob_active = False  # OP's planner brakes, or ramps back out of it
     self.c1_ob_release = False  # overshoot: flags dropped until the car is back near the target
@@ -646,54 +639,21 @@ class CarController(CarControllerBase):
       return CCP.C1_BRAKE_TEST_FAST_RAMP
     return CCP.C1_BRAKE_TEST_RAMP if self.c1_accel > CCP.C1_BRAKE_SLOW_FROM else CCP.C1_BRAKE_SLOW_RAMP
 
-  def _c1_prefill_b5(self, CC, CS, cam_owns: bool, tko_standby: bool, brake_test: bool) -> float | None:
-    """C1_PREFILL_B5_FLAG: byte 5 (km/h) for OP's 0x280 this frame in its own solo stop, None for the usual one. Called every
-    frame, so a stop's countdown ends with it."""
-    CCP = CarControllerParams
-    v = CS.out.vEgo
-    if self.frame - self.c1_pf_last > 1:
-      self.c1_pf_kph = None  # not called last frame (OP's long off): a new stop starts fresh
-    self.c1_pf_last = self.frame
-    stop_decel = float(CC.hudControl.stopDecel)
-    onset = self._c1_onset_decel(stop_decel, v)
-    solo = self.c1_ob_stop and not self.c1_cmd_stop and not self._c1_lead_braking(CC)
-    flagged = self.c1_bt_flags and self.c1_ob_active
-    # never in the takeover (volvo_c1_tko_mode_ok keeps its 17 km/h floor) or the full stop's own sequence (target 0 there)
-    ok = (self.c1_pf_armed and CC.longActive and not brake_test and not cam_owns and not tko_standby and solo and
-          self.c1_fs_stage <= 1 and v <= CCP.C1_PF_MAX_SPEED and self.c1_accel <= 0. and self.c1_long_mode != LongMode.DRIVE)
-    go = ok and (flagged or (self.c1_pf_kph is not None and CC.hudControl.stopBraking) or onset >= CCP.C1_PF_START_ONSET)
-    if not go:
-      if self.c1_pf_kph is not None:
-        carlog.warning(f"volvo_c1_prefill_b5 end at {v * 3.6:.1f} km/h, byte 5 {self.c1_pf_kph:.0f}")
-      self.c1_pf_kph = None
-      return None
-    plain = max(v - CCP.C1_BRAKE_TARGET_DROP, 0.) * 3.6
-    if self.c1_pf_kph is None:
-      self.c1_pf_from, self.c1_pf_frame = plain, self.frame
-      carlog.warning(f"volvo_c1_prefill_b5 start at {v * 3.6:.1f} km/h, onset {onset:.2f}, stop decel {stop_decel:.2f}, " +
-                     f"byte 5 from {plain:.0f}{', at the flag' if flagged else ''}")
-    frac = min((self.frame - self.c1_pf_frame) * DT_CTRL / CCP.C1_PF_COUNTDOWN_S, 1.)
-    kph = self.c1_pf_from + (CCP.C1_PF_FLOOR_KPH - self.c1_pf_from) * frac
-    kph = min(kph, plain, self.c1_pf_kph if self.c1_pf_kph is not None else kph)  # never rising within the stop
-    self.c1_pf_kph = max(kph, 0.)
-    return self.c1_pf_kph
-
   def _c1_flag_lag(self, CS) -> None:
-    """Every OP stop (with or without C1_PREFILL_B5_FLAG): OP's hydraulic flag -> the first BrakePress0 > 0, the A/B's
-    measure (carlog volvo_c1_prefill_b5 lag)."""
+    """Every OP stop: OP's hydraulic flag -> the first BrakePress0 > 0, the brake module's bite lag (0.97-3.77 s on the V40,
+    handoff 0.59/0.60). Logging only (carlog volvo_c1_flag_lag)."""
     CCP = CarControllerParams
     flags = self.c1_bt_flags and self.c1_ob_active
     p0 = int(getattr(CS, "c1_brake_pressure", 0))
     if flags and not self.c1_lag_flags and p0 == 0:
-      self.c1_lag_frame, self.c1_lag_v, self.c1_lag_b5 = self.frame, CS.out.vEgo, self.c1_pf_sent
+      self.c1_lag_frame, self.c1_lag_v = self.frame, CS.out.vEgo
     elif self.c1_lag_frame is not None:
       lag = (self.frame - self.c1_lag_frame) * DT_CTRL
-      head = (f"volvo_c1_prefill_b5 lag: flag at {self.c1_lag_v * 3.6:.1f} km/h, byte 5 at the flag " +
-              f"{'-' if self.c1_lag_b5 is None else self.c1_lag_b5}, prefill {'on' if self.c1_pf_armed else 'off'}")
+      head = f"volvo_c1_flag_lag: flag at {self.c1_lag_v * 3.6:.1f} km/h"
       if p0 > 0:
         carlog.warning(f"{head}, BrakePress0 {p0} after {lag:.2f} s at {CS.out.vEgo * 3.6:.1f} km/h")
         self.c1_lag_frame = None
-      elif not flags or lag > CCP.C1_PF_LAG_MAX_S:
+      elif not flags or lag > CCP.C1_FLAG_LAG_MAX_S:
         carlog.warning(f"{head}, no BrakePress0 ({'flag dropped' if not flags else 'timeout'}) after {lag:.2f} s")
         self.c1_lag_frame = None
     self.c1_lag_flags = flags
@@ -737,7 +697,6 @@ class CarController(CarControllerBase):
       self.c1_osb_armed = os.path.exists(CCP.C1_OP_STOP_BRAKE_FLAG)
       self.c1_deepen_armed = os.path.exists(CCP.C1_OP_DEEPEN_FLAG)
       self.c1_fs_armed = os.path.exists(CCP.C1_OP_FULLSTOP_FLAG)
-      self.c1_pf_armed = os.path.exists(CCP.C1_PREFILL_B5_FLAG)
       self.c1_c3_armed = os.path.exists(CCP.C1_OP_C3_FLAG)
       self.c1_tko_armed = self.c1_tko_capable and os.path.exists(CCP.C1_OP_TAKEOVER_FLAG)  # param 114 at car start
       self.c1_fs_hold_armed = os.path.exists(CCP.C1_OP_FULLSTOP_HOLD_FLAG)
@@ -1713,8 +1672,6 @@ class CarController(CarControllerBase):
         if brake:
           # relay the car's 0x1B0 to the camera from OP's first braking frame on, as volvo_c1.h allows
           self.c1_bt_relay_until = self.frame + CCP.C1_BRAKE_TEST_RELAY_TAIL_FRAMES
-    pf_kph = self._c1_prefill_b5(CC, CS, cam_owns, tko_standby, brake_test)  # every frame, so a stop's state ends with it
-    sent_b5 = None
     for frame in mode_frames:
       # the camera's engine-braking frames go out as they are, except while OP brakes hydraulically: then OP's brake frame
       # with its target speed (volvo_c1.h allows it while the camera itself isn't braking hydraulically). Not the takeover's
@@ -1728,16 +1685,8 @@ class CarController(CarControllerBase):
       if brake_test:
         target = max(self.c1_bt_v0 - self.c1_bt_drop, target)
       target_kph = target * 3.6 if self.c1_bt_flags else None
-      if pf_kph is not None:
-        # the pre-fill countdown: on the camera's engine-braking frame, OP's coast frame or its brake frame alike, never above
-        # the camera's own byte 5 (volvo_c1.h: VOLVO_C1_PREFILL_*)
-        frame = {**frame, "SpeedTarget": min(int(frame["SpeedTarget"]), int(round(pf_kph)))}
-        target_kph = None if target_kph is None else min(target_kph, pf_kph)
-      sent_b5 = int(frame["SpeedTarget"]) if target_kph is None or cam_frame else min(int(frame["SpeedTarget"]), max(int(round(target_kph)), 0))
       sends.append(create_c1_acc_mode(self.packer, frame) if cam_frame else
                    create_c1_acc_mode(self.packer, frame, self.c1_accel, self.c1_long_mode, target_kph))
-    if mode_frames:
-      self.c1_pf_sent = sent_b5
     self._c1_flag_lag(CS)
     if self.frame <= self.c1_bt_relay_until:
       # the 0x1B0 relay keeps going through the hold so create_c1_brake_relay masks the brake module's hold from the camera;
