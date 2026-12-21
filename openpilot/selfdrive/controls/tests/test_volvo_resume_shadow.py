@@ -278,3 +278,17 @@ def test_the_same_track_after_another_one_still_departs():
   tracks = [TRACK] * int(8.0 / DT) + [99] * int(1.0 / DT) + [TRACK] * int(5.7 / DT)
   ev = run(steps, tracks)
   assert kinds(ev)[:4] == ["baseline", "other_track_moved", "lead_moved", "would_resume"]
+
+
+def test_core_flags_follow_alpha_long_not_files(tmp_path, monkeypatch):
+  # handoff 0.61: C1_ALPHA_LONG_CORE features are on exactly with Alpha Longitudinal; a dev flag file still works for the rest
+  from opendbc.car.volvo.values import CarControllerParams as CCP
+  from openpilot.selfdrive.controls.lib.volvo_resume_shadow import ResumeAssistFlag
+  for path in (CCP.C1_OP_BRAKE_FLAG, CCP.C1_OP_FULLSTOP_FLAG, CCP.C1_OP_FULLSTOP_HOLD_FLAG, CCP.C1_OP_EARLY_CANCEL_FLAG,
+               CCP.C1_GREEN_RESUME_FLAG):
+    assert ResumeAssistFlag(path, alpha_long=True).enabled(0.)
+    assert not ResumeAssistFlag(path, alpha_long=False).enabled(0.)
+  dev = tmp_path / 'volvo_c1_c3'
+  assert not ResumeAssistFlag(str(dev), alpha_long=True).enabled(0.)
+  dev.touch()
+  assert ResumeAssistFlag(str(dev), alpha_long=False).enabled(0.)

@@ -127,12 +127,12 @@ class SelfdriveD:
     self.volvo_stop_handoff = StopHandoffAlert() if volvo_v40_long else None
     from opendbc.car.volvo.values import CarControllerParams as VolvoCCP
     from openpilot.selfdrive.controls.lib.volvo_resume_shadow import ResumeAssistFlag
-    self.volvo_op_braking_flag = ResumeAssistFlag(VolvoCCP.C1_OP_BRAKE_FLAG)  # step 2b's flag file, checked once a second
-    self.volvo_full_stop_flag = ResumeAssistFlag(VolvoCCP.C1_OP_FULLSTOP_FLAG)
+    self.volvo_op_braking_flag = ResumeAssistFlag(VolvoCCP.C1_OP_BRAKE_FLAG, alpha_long=volvo_v40_long)  # Alpha Longitudinal core (handoff 0.61)
+    self.volvo_full_stop_flag = ResumeAssistFlag(VolvoCCP.C1_OP_FULLSTOP_FLAG, alpha_long=volvo_v40_long)
     self.volvo_full_stop_hold = VolvoCCP.C1_FULLSTOP_HOLD
     # the car side's own hold switches (route 7f: only the constant was read here since 2b09219a10), see hands_free_hold
-    self.volvo_full_stop_hold_flag = ResumeAssistFlag(VolvoCCP.C1_OP_FULLSTOP_HOLD_FLAG)
-    self.volvo_early_cancel_flag = ResumeAssistFlag(VolvoCCP.C1_OP_EARLY_CANCEL_FLAG)
+    self.volvo_full_stop_hold_flag = ResumeAssistFlag(VolvoCCP.C1_OP_FULLSTOP_HOLD_FLAG, alpha_long=volvo_v40_long)
+    self.volvo_early_cancel_flag = ResumeAssistFlag(VolvoCCP.C1_OP_EARLY_CANCEL_FLAG, alpha_long=volvo_v40_long)
     self.volvo_op_stop = TapBrakeAlert(VolvoCCP.C1_OP_STOP_FILE, OP_STOP_MAX_AGE_S) if volvo_v40_long else None
     self.volvo_press_gas = TapBrakeAlert(VolvoCCP.C1_PRESS_GAS_ALERT_FILE, PRESS_GAS_MAX_AGE_S) if volvo_v40_long else None
     self.volvo_c3_flag = ResumeAssistFlag(VolvoCCP.C1_OP_C3_FLAG)

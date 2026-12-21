@@ -31,7 +31,7 @@ from openpilot.selfdrive.controls.lib.latcontrol import LatControl
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.lateral_controller_factory import create_lateral_controller
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
-from openpilot.selfdrive.controls.lib.volvo_resume_shadow import ResumeAssistFlag, VolvoResumeShadow
+from openpilot.selfdrive.controls.lib.volvo_resume_shadow import RESUME_ASSIST_ENABLED, ResumeAssistFlag, VolvoResumeShadow
 from openpilot.selfdrive.controls.lib.volvo_pullaway_shadow import GreenResumeFile, StopSignGuard, VolvoPullawayShadow, driver_attentive
 from openpilot.selfdrive.controls.lib.volvo_stop_shadow import VolvoStopShadow
 from openpilot.selfdrive.controls.lib import volvo_stop_sign_shadow as ss2s
@@ -182,14 +182,14 @@ class Controls:
     self.volvo_resume_shadow = VolvoResumeShadow() if volvo_v40 else None
     self.volvo_resume_assist_flag = ResumeAssistFlag()
     from opendbc.car.volvo.values import CarControllerParams as VolvoCCP
-    self.volvo_full_stop_flag = ResumeAssistFlag(VolvoCCP.C1_OP_FULLSTOP_FLAG)
+    self.volvo_full_stop_flag = ResumeAssistFlag(VolvoCCP.C1_OP_FULLSTOP_FLAG, alpha_long=volvo_v40 and self.CP.openpilotLongitudinalControl)
     # Step 5 shadow (see volvo_stop_shadow.py): where the model would stop for a light or a sign, logged only
     self.volvo_stop_shadow = VolvoStopShadow() if volvo_v40 else None
     # Green-light pull-away shadow (see volvo_pullaway_shadow.py): when an automatic pull-away would go, logged only
     self.volvo_pullaway_shadow = VolvoPullawayShadow() if volvo_v40 else None
-    # Green-light virtual Resume (C1_GREEN_RESUME_FLAG, OFF by default): the shadow's planner_would_go with nothing blocking
+    # Green-light virtual Resume (C1_GREEN_RESUME_FLAG: Alpha Longitudinal core, handoff 0.61): the shadow's planner_would_go with nothing blocking
     # and no lead becomes Resume Assist's Resume request; the car side sends it only in the pull-away's PREP
-    self.volvo_green_resume_flag = ResumeAssistFlag(VolvoCCP.C1_GREEN_RESUME_FLAG)
+    self.volvo_green_resume_flag = ResumeAssistFlag(VolvoCCP.C1_GREEN_RESUME_FLAG, alpha_long=volvo_v40 and self.CP.openpilotLongitudinalControl)
     self.volvo_green_resume_file = GreenResumeFile(VolvoCCP.C1_GREEN_RESUME_FILE)
     self.volvo_green_sign_guard = StopSignGuard()
     # Stop-sign 2 s auto-resume shadow (volvo_stop_sign_shadow.py, C1_SS2S_FLAG): logs only, nothing is sent
@@ -1031,7 +1031,7 @@ class Controls:
       self.volvo_pullaway_shadow = None
 
   def update_volvo_green_resume(self, CC, CS):
-    # Only with its own flag file: Resume Assist's flag and the stop-sign 2 s shadow never turn it on. A request that is the
+    # Alpha Longitudinal core (handoff 0.61): Resume Assist and the stop-sign 2 s shadow never turn it on. A request that is the
     # green light's alone is marked in C1_GREEN_RESUME_FILE first; without the mark nothing is requested
     try:
       now = time.monotonic()
@@ -1119,7 +1119,7 @@ class Controls:
       self.volvo_resume_shadow = None
       CC.cruiseControl.resume = False
       return
-    CC.cruiseControl.resume = bool(self.volvo_resume_shadow.resume_requested and
+    CC.cruiseControl.resume = bool(RESUME_ASSIST_ENABLED and self.volvo_resume_shadow.resume_requested and
                                    self.volvo_resume_assist_flag.enabled(time.monotonic()))
 
   def publish(self, CC, lac_log):

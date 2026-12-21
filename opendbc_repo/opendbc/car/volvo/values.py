@@ -490,6 +490,13 @@ class CarControllerParams:
   # so the hold never armed. Driver-commanded, so no phantom braking; gas, brake, a lead or another double-tap ends it.
   # Back on the vehicle page (op_cmd_stop_settings, handoff 0.36): retired in 27eec3b1b2, so route 91's double-taps did nothing
   C1_OP_CMD_STOP_FLAG = "/data/volvo_c1_cmd_stop"
+  # Handoff 0.61: the validated V40 longitudinal / stop-and-go behaviour is ON whenever Alpha Longitudinal is on (the C1 car
+  # side only runs with OP long + the brake-test permission), no flag files and no separate toggles: OP braking behind a lead
+  # and for stops, deepening the camera's braking, OP's full stop + hold (camera AEB on the approach), the early ECM Cancel,
+  # the <= 25 km/h scoped takeover (param 114) with its 33 km/h resync, and the green-light Resume launch. Their old flag
+  # files are ignored (left on the device only for a rollback). Every other C1 flag file is a dormant dev hook with no UI.
+  C1_ALPHA_LONG_CORE = frozenset((C1_OP_BRAKE_FLAG, C1_OP_STOP_BRAKE_FLAG, C1_OP_DEEPEN_FLAG, C1_OP_FULLSTOP_FLAG,
+                                  C1_OP_FULLSTOP_HOLD_FLAG, C1_OP_EARLY_CANCEL_FLAG, C1_OP_TAKEOVER_FLAG, C1_GREEN_RESUME_FLAG))
   # the flag files of the retired test toggles, deleted at every car start (interface.py) so none lingers without a switch
   C1_RETIRED_FLAGS = (C1_OP_PULLAWAY_STAGE_FLAG, C1_OP_PULLAWAY_P2_FLAG, C1_OP_PULLAWAY_P3_FLAG)
   C1_OP_NO_CLAMP_FLAG = "/data/volvo_c1_no_clamp"  # A/B test: disable only the creep clamp (does the firm end-braking make the camera fault?)
@@ -717,3 +724,12 @@ def volvo_c1_acc_owns_brake(brake_status: int, brake_hold: bool, acc_active: boo
 # After ACC braking ends its pressure bleeds off for up to ~0.7 s: while ACC stays active the pressure bits keep counting
 # as ACC's this long (100 Hz frames) after ACC last owned the brake. Mirrors VOLVO_C1_ACC_BRAKE_GRACE_US in volvo_c1.h.
 C1_ACC_BRAKE_GRACE_FRAMES = 100
+
+
+def volvo_c1_feature_on(path: str, alpha_long: bool = True) -> bool:
+  """A C1 feature: the Alpha Longitudinal core (CarControllerParams.C1_ALPHA_LONG_CORE) is on with OP long, anything else
+  only with its dev flag file."""
+  if path in CarControllerParams.C1_ALPHA_LONG_CORE:
+    return alpha_long
+  import os
+  return os.path.exists(path)

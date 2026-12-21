@@ -24,8 +24,11 @@ def confirmation_question(request):
       return f"{verb} the parked Alpha Long startup test? Keep the car in Park and out of READY until the test finishes."
     return f"{verb} Radar Testing after restart? StarPilot steering and speed control will be off for the entire drive."
   if request.key == "AlphaLongitudinalEnabled":
-    return (f"{verb} Alpha Longitudinal after the next startup? StarPilot will request speed control instead of factory ACC. " +
-            "Automatic Emergency Braking may be disabled; exact startup checks still apply.")
+    question = (f"{verb} Alpha Longitudinal after the next startup? StarPilot will request speed control instead of factory ACC. " +
+                "Automatic Emergency Braking may be disabled; exact startup checks still apply.")
+    if request.value == "On" and volvo_vehicle_settings.is_v40(getattr(request, "vehicle_fingerprint", None)):
+      question += " " + volvo_vehicle_settings.ALPHA_LONG_WARNING
+    return question
   if request.key == MUTE_CLUSTER_TAKEOVER:
     return ("Mute the cluster takeover chime and message after the next startup?" if request.value == "On" else
             "Restore the cluster takeover chime and message after the next startup?")

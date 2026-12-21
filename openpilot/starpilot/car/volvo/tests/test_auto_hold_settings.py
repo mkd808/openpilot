@@ -3,11 +3,30 @@ from types import SimpleNamespace
 
 import pytest
 
-from opendbc.car.volvo.values import CarControllerParams
-from openpilot.starpilot.car.volvo import auto_hold_settings as ah, op_pullaway_settings as pa, takeover_settings as tk, \
-  vehicle_settings
-from openpilot.starpilot.car.volvo.tests.test_op_pullaway_settings import Owner, v40_params
+from opendbc.car.volvo.interface import CarInterface
+from opendbc.car.volvo.values import CAR, CarControllerParams
+from openpilot.starpilot.car.volvo import auto_hold_settings as ah, vehicle_settings
 from openpilot.starpilot.ui.vehicle_bool import VEHICLE_BOOL_KEYS, confirmation_question
+
+
+def v40_params(alpha: bool):
+  cp = CarInterface.get_non_essential_params(CAR.VOLVO_V40)
+  return CarInterface._get_params(cp, CAR.VOLVO_V40, {0: {}, 1: {}, 2: {}}, [], alpha, False, False)
+
+
+class Owner:
+  def __init__(self, cp, parked=True):
+    self.cp, self.parked = cp, parked
+    self.params = None
+
+  def vehicle_params(self):
+    return self.cp
+
+  def vehicle_fingerprint(self):
+    return str(self.cp.carFingerprint)
+
+  def authority(self, name):
+    return name == 'parked_preferences' and self.parked
 
 
 @dataclass
@@ -22,14 +41,12 @@ class Request:
 
 
 @pytest.fixture
-def files(monkeypatch, tmp_path):
-  monkeypatch.setattr(pa, 'read_selection', lambda params: SimpleNamespace(readable=True, valid=True, raw=b'v40'))
-  pullaway, flag, takeover = tmp_path / 'volvo_c1_pullaway', tmp_path / 'volvo_c1_auto_hold', tmp_path / 'volvo_c1_takeover'
-  monkeypatch.setattr(pa.enabled, '__defaults__', (str(pullaway),))
-  monkeypatch.setattr(tk.enabled, '__defaults__', (str(takeover),))
-  monkeypatch.setattr(ah.enabled, '__defaults__', (str(flag),))
-  monkeypatch.setattr(ah.apply, '__defaults__', (str(flag),))
-  return SimpleNamespace(pullaway=pullaway, flag=flag, takeover=takeover)
+def flag(monkeypatch, tmp_path):
+  monkeypatch.setattr(ah, 'read_selection', lambda params: SimpleNamespace(readable=True, valid=True, raw=b'v40'))
+  path = tmp_path / 'volvo_c1_auto_hold'
+  monkeypatch.setattr(ah.enabled, '__defaults__', (str(path),))
+  monkeypatch.setattr(ah.apply, '__defaults__', (str(path),))
+  return path
 
 
 def turn(o, value, expected=None):
@@ -38,31 +55,34 @@ def turn(o, value, expected=None):
 
 def test_its_own_flag_file_off_by_default():
   assert ah.FLAG == CarControllerParams.C1_AUTO_HOLD_FLAG == "/data/volvo_c1_auto_hold"
-  assert ah.FLAG not in (CarControllerParams.C1_GREEN_RESUME_FLAG, CarControllerParams.C1_OP_TAKEOVER_FLAG,
-                         CarControllerParams.C1_OP_PULLAWAY_FLAG)
+  assert ah.FLAG not in CarControllerParams.C1_ALPHA_LONG_CORE  # a standalone toggle, not part of the core
   assert ah.KEY in vehicle_settings.KEYS and ah.KEY in VEHICLE_BOOL_KEYS
   assert 'brake' in confirmation_question(SimpleNamespace(key=ah.KEY, value='On'))
 
 
-def test_needs_a_mode_with_the_brake_test_permission(files):
+def test_standalone_with_alpha_long(flag):
+  # no other toggle needed: Alpha Longitudinal on the V40 always has the brake-test permission (param 114)
   o = Owner(v40_params(alpha=True))
   row = ah.row(o, True, ah.capability(o))
-  assert not row.available and row.value == 'Off' and 'Hands-off stop and go' in row.reason
-  assert not turn(o, 'On') and not files.flag.exists()
-  for mode in (files.takeover, files.pullaway):
-    mode.touch()
-    assert ah.row(o, True, ah.capability(o)).available
-    assert turn(o, 'On', b'0') and files.flag.exists()
-    mode.unlink()
-    assert ah.row(o, True, ah.capability(o)).available  # Off stays reachable
-    assert turn(o, 'Off', b'1') and not files.flag.exists()
+  assert row.available and row.value == 'Off'
+  assert turn(o, 'On', b'0') and flag.exists()
+  assert ah.row(o, True, ah.capability(o)).value == 'On'
+  assert turn(o, 'Off', b'1') and not flag.exists()
 
 
-def test_on_only_while_parked_off_any_time(files):
-  files.takeover.touch()
-  assert not turn(Owner(v40_params(alpha=True), parked=False), 'On')
+def test_on_only_while_parked_off_any_time(flag):
+  assert not turn(Owner(v40_params(alpha=True), parked=False), 'On') and not flag.exists()
+  assert not ah.row(Owner(v40_params(alpha=True), parked=False), False, ah.capability(Owner(v40_params(alpha=True)))).available
   assert turn(Owner(v40_params(alpha=True)), 'On')
-  assert turn(Owner(v40_params(alpha=True), parked=False), 'Off') and not files.flag.exists()
+  assert turn(Owner(v40_params(alpha=True), parked=False), 'Off') and not flag.exists()
+
+
+def test_unconfirmed_or_stale_requests_refused(flag):
+  o = Owner(v40_params(alpha=True))
+  assert not ah.apply(o, Request('On', ah.capability(o), o.vehicle_fingerprint(), confirmation=False))
+  assert not ah.apply(o, Request('On', ah.capability(o), o.vehicle_fingerprint(), expected=b'1'))
+  assert not ah.apply(o, Request('On', None, o.vehicle_fingerprint()))
+  assert not flag.exists()
 
 
 def test_no_row_without_alpha_long():

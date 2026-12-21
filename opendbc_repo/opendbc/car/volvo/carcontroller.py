@@ -639,6 +639,12 @@ class CarController(CarControllerBase):
       return CCP.C1_BRAKE_TEST_FAST_RAMP
     return CCP.C1_BRAKE_TEST_RAMP if self.c1_accel > CCP.C1_BRAKE_SLOW_FROM else CCP.C1_BRAKE_SLOW_RAMP
 
+  @staticmethod
+  def _c1_on(path: str) -> bool:
+    """A core feature (CarControllerParams.C1_ALPHA_LONG_CORE): always on here, the C1 car side only runs it with OP long and
+    the brake-test permission. Anything else: its dev flag file."""
+    return path in CarControllerParams.C1_ALPHA_LONG_CORE or os.path.exists(path)
+
   def _c1_flag_lag(self, CS) -> None:
     """Every OP stop: OP's hydraulic flag -> the first BrakePress0 > 0, the brake module's bite lag (0.97-3.77 s on the V40,
     handoff 0.59/0.60). Logging only (carlog volvo_c1_flag_lag)."""
@@ -693,18 +699,18 @@ class CarController(CarControllerBase):
     if not self.c1_bt_capable:
       return False
     if self.c1_ob_check_frame is None or self.frame - self.c1_ob_check_frame >= CCP.C1_BRAKE_TEST_FLAG_CHECK_FRAMES:
-      self.c1_ob_armed = os.path.exists(CCP.C1_OP_BRAKE_FLAG)
-      self.c1_osb_armed = os.path.exists(CCP.C1_OP_STOP_BRAKE_FLAG)
-      self.c1_deepen_armed = os.path.exists(CCP.C1_OP_DEEPEN_FLAG)
-      self.c1_fs_armed = os.path.exists(CCP.C1_OP_FULLSTOP_FLAG)
+      self.c1_ob_armed = self._c1_on(CCP.C1_OP_BRAKE_FLAG)
+      self.c1_osb_armed = self._c1_on(CCP.C1_OP_STOP_BRAKE_FLAG)
+      self.c1_deepen_armed = self._c1_on(CCP.C1_OP_DEEPEN_FLAG)
+      self.c1_fs_armed = self._c1_on(CCP.C1_OP_FULLSTOP_FLAG)
       self.c1_c3_armed = os.path.exists(CCP.C1_OP_C3_FLAG)
-      self.c1_tko_armed = self.c1_tko_capable and os.path.exists(CCP.C1_OP_TAKEOVER_FLAG)  # param 114 at car start
-      self.c1_fs_hold_armed = os.path.exists(CCP.C1_OP_FULLSTOP_HOLD_FLAG)
+      self.c1_tko_armed = self.c1_tko_capable and self._c1_on(CCP.C1_OP_TAKEOVER_FLAG)  # param 114 at car start
+      self.c1_fs_hold_armed = self._c1_on(CCP.C1_OP_FULLSTOP_HOLD_FLAG)
       # the vehicle page's "Commanded stop - LKA double-tap" (op_cmd_stop_settings), at either param (114 or 178)
       self.c1_cmd_stop_enabled = os.path.exists(CCP.C1_OP_CMD_STOP_FLAG)
       self.c1_no_clamp = os.path.exists(CCP.C1_OP_NO_CLAMP_FLAG)
       # never the hold without the early Cancel: one switch sets both (op_stops_settings), and a stale file can't split them
-      self.c1_early_cancel_armed = os.path.exists(CCP.C1_OP_EARLY_CANCEL_FLAG) or self.c1_fs_hold_armed
+      self.c1_early_cancel_armed = self._c1_on(CCP.C1_OP_EARLY_CANCEL_FLAG) or self.c1_fs_hold_armed
       self.c1_ob_check_frame = self.frame
     was_stop = self.c1_ob_stop
     self.c1_ob_stop = False
@@ -1781,7 +1787,7 @@ class CarController(CarControllerBase):
     if self.c1_pa_check_frame is None or self.frame - self.c1_pa_check_frame >= CCP.C1_BRAKE_TEST_FLAG_CHECK_FRAMES:
       self.c1_pa_armed, self.c1_pa_stage = self._c1_pullaway_flag()
       self.c1_pa_spoof_sel = self._c1_pa_spoof_flag()
-      self.c1_green_armed = os.path.exists(CCP.C1_GREEN_RESUME_FLAG)
+      self.c1_green_armed = self._c1_on(CCP.C1_GREEN_RESUME_FLAG)
       self.c1_pa_check_frame = self.frame
     self._c1_pa_observe(CS, request_frames)
     v_kph = CS.out.vEgo * 3.6

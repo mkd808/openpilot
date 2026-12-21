@@ -1,6 +1,5 @@
 """The Volvo V40 parked preferences through StarPilot 7.1.0's vehicle page: rows from vehicle_feature_rows, the confirmation
 from vehicle_bool and the apply dispatch in FeatureSettingsOwner, all via the vehicle_settings registry."""
-import os
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -8,8 +7,7 @@ import pytest
 
 from opendbc.car.volvo.interface import CarInterface
 from opendbc.car.volvo.values import CAR
-from openpilot.starpilot.car.volvo import (auto_hold_settings, green_resume_settings, nvme_storage_settings, op_pullaway_settings,
-                                           stop_sign_2s_settings, takeover_settings, vehicle_settings)
+from openpilot.starpilot.car.volvo import auto_hold_settings, nvme_storage_settings, vehicle_settings
 from openpilot.starpilot.ui.vehicle_bool import VEHICLE_BOOL_KEYS, confirmation_question
 
 try:  # libparams_c is built for the device; on a dev machine without it only the registry test runs
@@ -33,16 +31,11 @@ def flags(monkeypatch, tmp_path):
   paths = {}
   for module in FLAG_TOGGLES:
     path = str(tmp_path / module.KEY)
-    if hasattr(module, 'FLAGS'):  # one switch for several files (op_stops_settings)
-      path = tuple(f"{path}_{i}" for i in range(len(module.FLAGS)))
-      monkeypatch.setattr(module.present, '__defaults__', (path,))
     paths[module.KEY] = path
     monkeypatch.setattr(module.enabled, '__defaults__', (path,))
     monkeypatch.setattr(module.apply, '__defaults__', (path,))
     if hasattr(module, 'read_selection'):
       monkeypatch.setattr(module, 'read_selection', lambda params: SimpleNamespace(readable=True, valid=True, raw=b'v40'))
-  from opendbc.car.volvo.values import CarControllerParams
-  monkeypatch.setattr(CarControllerParams, 'C1_OP_TAKEOVER_FLAG', paths[takeover_settings.KEY])  # the pull-away's exclusion check
   return paths
 
 
@@ -59,9 +52,8 @@ def vehicle_rows(owner, current):
 
 
 def test_registry_keys_and_questions():
-  assert vehicle_settings.KEYS == {
-    'VolvoC1ResumeAssist', 'VolvoC1PullAway', 'VolvoC1StopSign2sShadow', 'VolvoC1GreenResume', 'VolvoC1OpBraking', 'VolvoC1OpStopBraking',
-    'VolvoC1OpStops', 'VolvoNvmeStorage', 'VolvoC1Takeover', 'VolvoC1CmdStop', 'VolvoC1AutoHold'}
+  # handoff 0.61: the longitudinal / stop-and-go rows are gone (the Alpha Longitudinal core); Auto Brake Hold stays standalone
+  assert vehicle_settings.KEYS == {'VolvoC1AutoHold', 'VolvoNvmeStorage'}
   assert vehicle_settings.KEYS <= VEHICLE_BOOL_KEYS
   for key in vehicle_settings.KEYS:
     on = confirmation_question(SimpleNamespace(key=key, value='On'))
@@ -75,10 +67,6 @@ def test_every_flag_toggle_round_trips_through_the_vehicle_page(flags, tmp_path)
   rows = vehicle_rows(owner, current)
   assert {m.KEY for m in FLAG_TOGGLES} <= set(rows)
   for module in FLAG_TOGGLES:
-    if module in (stop_sign_2s_settings, green_resume_settings, auto_hold_settings):  # sub-toggles of the pull-away: On needs it on
-      open(flags[op_pullaway_settings.KEY], 'a').close()
-    if module is takeover_settings:  # never together with the pull-away: On needs it off
-      os.remove(flags[op_pullaway_settings.KEY])
     row = vehicle_rows(owner, current)[module.KEY]
     assert row.available and row.value == 'Off'
     request = row_change(row)
@@ -100,9 +88,29 @@ def test_every_flag_toggle_round_trips_through_the_vehicle_page(flags, tmp_path)
 @needs_params
 def test_no_volvo_rows_without_alpha_long_or_on_other_cars(flags, tmp_path):
   owner, current = owner_for(tmp_path, v40_params(alpha=False))
-  assert not ({'VolvoC1PullAway', 'VolvoC1OpStops'} & set(vehicle_rows(owner, current)))
+  assert not ({auto_hold_settings.KEY} & set(vehicle_rows(owner, current)))
   from opendbc.car.toyota.interface import CarInterface as ToyotaInterface
   from opendbc.car.toyota.values import CAR as TOYOTA
   from opendbc.car import gen_empty_fingerprint
   current.cp = ToyotaInterface.get_params(TOYOTA.TOYOTA_COROLLA_TSS2, gen_empty_fingerprint(), [], False, False, False)
   assert not vehicle_rows(owner, current)
+
+
+def test_v40_alpha_long_warning_only_for_the_v40():
+  # what Alpha Longitudinal turns on for the V40 (C1_ALPHA_LONG_CORE + param 114) is spelled out before it is turned on
+  w = vehicle_settings.ALPHA_LONG_WARNING
+  assert '25 km/h' in w and '33 km/h' in w and 'automatic emergency braking' in w and 'Resume Assist stays off' in w
+  on = confirmation_question(SimpleNamespace(key='AlphaLongitudinalEnabled', value='On', vehicle_fingerprint=str(CAR.VOLVO_V40)))
+  assert on.endswith(w)
+  off = confirmation_question(SimpleNamespace(key='AlphaLongitudinalEnabled', value='Off', vehicle_fingerprint=str(CAR.VOLVO_V40)))
+  other = confirmation_question(SimpleNamespace(key='AlphaLongitudinalEnabled', value='On', vehicle_fingerprint='TOYOTA_COROLLA_TSS2'))
+  assert w not in off and w not in other
+
+
+def test_alpha_long_selects_the_takeover_safety_mode():
+  # the core includes the takeover: Alpha Longitudinal on the V40 = param 114 (long + brake test + takeover), no flag file
+  from opendbc.car.volvo.values import VolvoSafetyFlags
+  cp = v40_params(alpha=True)
+  assert [(str(c.safetyModel), c.safetyParam) for c in cp.safetyConfigs] == [('volvo', 114)]
+  assert cp.safetyConfigs[0].safetyParam & VolvoSafetyFlags.C1_TAKEOVER
+  assert v40_params(alpha=False).safetyConfigs[0].safetyParam == VolvoSafetyFlags.C1.value

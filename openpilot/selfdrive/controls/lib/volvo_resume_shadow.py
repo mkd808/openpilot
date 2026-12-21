@@ -40,16 +40,26 @@ LAUNCH_WATCH_S = 3.0      # after the hold ends, how long to wait for a launch b
 # The Resume send is on only while this file exists (touch it over SSH, remove it to turn it off). A Params key would
 # need the prebuilt params library rebuilt, so a file is used until that is done.
 RESUME_ASSIST_FLAG = "/data/volvo_c1_resume_assist"
+# Resume Assist stays OFF whatever the flag file says (handoff 0.51/0.61: it fired on cross traffic at red lights, 9d 244.64)
+# until the E4 same-trackId gate is built and validated; the shadow still logs what it would have done
+RESUME_ASSIST_ENABLED = False
 FLAG_CHECK_S = 1.0
 
 
 class ResumeAssistFlag:
-  def __init__(self, path: str = RESUME_ASSIST_FLAG):
+  """A V40 feature switch. The Alpha Longitudinal core (CarControllerParams.C1_ALPHA_LONG_CORE, handoff 0.61) is on exactly
+  when alpha_long is; anything else is a dormant dev flag file, checked once a second."""
+  def __init__(self, path: str = RESUME_ASSIST_FLAG, alpha_long: bool = False):
+    from opendbc.car.volvo.values import CarControllerParams
     self.path = path
+    self._core = path in CarControllerParams.C1_ALPHA_LONG_CORE
+    self._alpha_long = alpha_long
     self._checked_at: float | None = None
     self._on = False
 
   def enabled(self, now: float) -> bool:
+    if self._core:
+      return self._alpha_long
     if self._checked_at is None or now - self._checked_at >= FLAG_CHECK_S:
       self._checked_at = now
       try:

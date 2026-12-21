@@ -38,11 +38,14 @@ def test_v40_keeps_aol_with_op_long():
   model = int(structs.CarParams.SafetyModel.volvo)
   cp = CarInterface.get_params(CAR.VOLVO_V40, {i: {} for i in range(8)}, [], True, False, False)
   cp.alternativeExperience = 32
-  assert cp.openpilotLongitudinalControl and cp.safetyConfigs[0].safetyParam == 50
+  # handoff 0.61: Alpha Longitudinal on the V40 always runs the takeover profile (114); 50 (long + brake test) stays admitted
+  assert cp.openpilotLongitudinalControl and cp.safetyConfigs[0].safetyParam == 114
   assert aol.qualified(cp, marked_only=True) and aol.policy_for(cp).intent_supported
-  for param in (18, 50):
+  for param in (18, 50, 114):
     assert aol.native_profile_supported(model, param)
-  assert aol.native_accepts_cp(cp, model, 50) and not aol.native_accepts_cp(cp, model, 2)
+  assert aol.native_accepts_cp(cp, model, 114) and not aol.native_accepts_cp(cp, model, 2)
+  cp.safetyConfigs[0].safetyParam = 50
+  assert aol.qualified(cp, marked_only=True) and aol.native_accepts_cp(cp, model, 50)
   for wrong in (16, 34, 48, 24):
     cp.safetyConfigs[0].safetyParam = wrong
     assert not aol.qualified(cp)
@@ -58,6 +61,9 @@ def test_v40_keeps_aol_with_the_pullaway(tmp_path, monkeypatch):
   flag = tmp_path / "volvo_c1_pullaway"
   flag.touch()
   monkeypatch.setattr(CarControllerParams, "C1_OP_PULLAWAY_FLAG", str(flag))
+  # the pull-away is dormant since handoff 0.61 (the core's takeover wins); its 178 profile only with the takeover out of the core
+  monkeypatch.setattr(CarControllerParams, "C1_ALPHA_LONG_CORE",
+                      CarControllerParams.C1_ALPHA_LONG_CORE - {CarControllerParams.C1_OP_TAKEOVER_FLAG})
   model = int(structs.CarParams.SafetyModel.volvo)
   cp = CarInterface.get_params(CAR.VOLVO_V40, {i: {} for i in range(8)}, [], True, False, False)
   cp.alternativeExperience = 32

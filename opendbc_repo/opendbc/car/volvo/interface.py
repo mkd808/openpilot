@@ -3,7 +3,8 @@ from opendbc.car.interfaces import CarInterfaceBase
 from opendbc.car.volvo.carcontroller import CarController
 from opendbc.car.volvo.carstate import CarState
 from opendbc.car.volvo.radar_interface import RadarInterface
-from opendbc.car.volvo.values import CAR, DBC, CarControllerParams, VolvoC1PlatformConfig, VolvoEUCDPlatformConfig, VolvoSafetyFlags
+from opendbc.car.volvo.values import CAR, DBC, CarControllerParams, VolvoC1PlatformConfig, VolvoEUCDPlatformConfig, VolvoSafetyFlags, \
+  volvo_c1_feature_on
 
 TransmissionType = structs.CarParams.TransmissionType
 
@@ -55,9 +56,9 @@ class CarInterface(CarInterfaceBase):
           _os.remove(path)
         except OSError:
           pass
-      # read at start, so either toggle takes effect on the next drive. The takeover (C1_OP_TAKEOVER_FLAG, param 114: FSM
-      # AEB off for OP's own low-speed stop) wins over the pull-away (178), which volvo_c1.h never runs with it
-      if _os.path.exists(CarControllerParams.C1_OP_TAKEOVER_FLAG):
+      # The takeover (param 114: FSM AEB off for OP's own stop below 25 km/h until the 33 km/h resync) is part of the Alpha
+      # Longitudinal core (C1_ALPHA_LONG_CORE, handoff 0.61), so it wins; the dormant 178 pull-away is never selected with it
+      if volvo_c1_feature_on(CarControllerParams.C1_OP_TAKEOVER_FLAG):
         safety_param |= VolvoSafetyFlags.C1_TAKEOVER.value
       elif _os.path.exists(CarControllerParams.C1_OP_PULLAWAY_FLAG):
         safety_param |= VolvoSafetyFlags.C1_PULLAWAY.value

@@ -84,7 +84,17 @@ def test_vision_only_lead_has_no_track(monkeypatch, tmp_path):
   assert all('"radar": false' in e and '"track": -1' in e for e in events)
 
 
+def test_resume_assist_stays_off_even_with_its_flag_file(monkeypatch, tmp_path):
+  # handoff 0.61: off until the E4 same-trackId gate is validated; the shadow still logs what it would have done
+  assert controlsd.RESUME_ASSIST_ENABLED is False
+  resumes, events = run_stop(monkeypatch, tmp_path, flag_on=True)
+  assert any('"ev": "would_resume"' in e for e in events)
+  assert resumes == 0
+
+
 def test_controlsd_passes_the_track_so_its_own_lead_still_resumes(monkeypatch, tmp_path):
+  # the dormant path, with the hard-off lifted: its own lead's track still resumes
+  monkeypatch.setattr(controlsd, 'RESUME_ASSIST_ENABLED', True)
   resumes, events = run_stop(monkeypatch, tmp_path, flag_on=True)
   assert any('"ev": "would_resume"' in e for e in events)
   assert resumes > 0
@@ -92,6 +102,7 @@ def test_controlsd_passes_the_track_so_its_own_lead_still_resumes(monkeypatch, t
 
 def test_controlsd_never_resumes_for_another_track(monkeypatch, tmp_path):
   # handoff 0.49 F1: the stopped lead is track 7, the car pulling away is track 8 (cross traffic)
+  monkeypatch.setattr(controlsd, 'RESUME_ASSIST_ENABLED', True)
   resumes, events = run_stop(monkeypatch, tmp_path, leaving_track=8, flag_on=True)
   assert any('"ev": "other_track_moved"' in e for e in events)
   assert not any('"ev": "would_resume"' in e for e in events)  # stop_end carries "would_resume": false
