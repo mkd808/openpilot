@@ -1,7 +1,8 @@
 # PR spec: Volvo V40 (C1) openpilot longitudinal + stop-and-go (`c1v40noaeb`)
 
 Branch `mkd808/openpilot:c1v40noaeb`. Cleanup commits: `6cecc6f282` (byte-5 pre-fill removed), `1da84b82cb` (flags folded into
-Alpha Longitudinal), `cdde4902aa` (firmware objects `DEV-1da84b82-Pf38f504f-DEBUG`, panda signature `082185c96abe5cc7`).
+Alpha Longitudinal), `cdde4902aa` (firmware objects `DEV-1da84b82-Pf38f504f-DEBUG`, panda signature `082185c96abe5cc7`),
+`d58f5f0cd0` (Resume Assist with the E4 stop-and-go gates, Python only).
 Running on the development car (2017 Volvo V40, C1 platform) since 2026-12-21. The engineering log is
 `v40_c1v40_handoff.md` (§ numbers below refer to it).
 
@@ -48,6 +49,18 @@ go, Green-light Resume, Pull-away, Stop-sign 2 s shadow, Commanded stop, Resume 
    - F3 (§0.55): the launch suppresses the stop-handoff "BRAKE!" stall alert (`/dev/shm/volvo_c1_launch`).
 5. **Green-light Resume:** controlsd's green-light request becomes the takeover hold's 30-frame Resume burst. It is never used near
    a stop sign (`StopSignGuard`) or with a lead.
+6. **Resume Assist (E4, traffic stop-and-go):** in a stock ACC hold behind a car, one 30-frame Resume burst when **that same car**
+   pulls away. Every gate below must hold:
+
+   | Gate | Rule |
+   |---|---|
+   | Baseline | the radar track that was the lead when the hold began, < 15 m, \|yRel\| < 1.0 m |
+   | Departure | the same track still in view and leaving: gap +0.4 m, vLead > 1.0 m/s, for 0.2 s + 0.4 s grace |
+   | Driver | face seen and not distracted |
+   | Path | no planner stop, no model stop, no stop sign |
+   | Camera (car side) | locked on a target (0x30 `8f` AND a 0x270 lead) on every frame of the hold. A dropout ends it for that hold, and a running burst stops the moment the lock goes. |
+   | Takeover holds | never (its standby camera has no lock) |
+   | Panda | its own Resume budget (0.4 s) |
 
 ### 2.3 Feature switches (this PR)
 - `CarControllerParams.C1_ALPHA_LONG_CORE` holds the files of layers 2–5: `op_braking`, `op_stop_braking`, `op_deepen`,
@@ -56,10 +69,10 @@ go, Green-light Resume, Pull-away, Stop-sign 2 s shadow, Commanded stop, Resume 
   in selfdrived/controlsd.
 - `interface.py` therefore always selects 114 = C1 (2) | LONG (16) | BRAKE_TEST (32) | TAKEOVER (64) with Alpha Longitudinal, and
   2 without it.
-- **Resume Assist:** hard off (`RESUME_ASSIST_ENABLED = False`). It fired on cross traffic at red lights (9d 244.64, ECM
-  accepted). It stays off until the E4 same-trackId gate is validated. The shadow still logs.
+- **Resume Assist:** in the core (`C1_RESUME_ASSIST_FLAG`) with the E4 gates of §2.2 item 6. `RESUME_ASSIST_ENABLED` is its
+  master switch. Before E4 it fired on cross traffic at red lights (9a/9b/9d; at 9d 244.64 the ECM accepted it).
 - **Dormant dev hooks (code kept, no UI):** the 178 pull-away + its override spoof, the stop-sign 2 s shadow, the LKA double-tap
-  commanded stop, C3, `no_clamp`, the button brake test, and the `resume_assist` file. Their flag files are inert unless created
+  commanded stop, C3, `no_clamp`, and the button brake test. Their flag files are inert unless created
   by hand. The pull-away can never be selected together with the core's takeover.
 - Logging kept: `volvo_c1_flag_lag: flag at X km/h, BrakePress0 P after L s` on every OP stop (§6).
 
@@ -72,8 +85,10 @@ go, Green-light Resume, Pull-away, Stop-sign 2 s shadow, Commanded stop, Resume 
 | OP braking + full stop + hold | routes 83–9f |
 | 0 `f9` lockouts | every route since §0.40 |
 | **F2 lead debounce in traffic** | **NOT YET exercised** (9f had no lead while engaged) |
+| Resume Assist false fires, before E4 | 9a/9b (different track), 9d (same crossing car); fixed by E4 in replay |
 | **Green-light Resume, 3 clean reds** | **0/3 on the car.** The 30-frame burst is unit-tested only (§0.52 C). It was already on the device before this PR. |
 | **Auto Brake Hold** | **Not yet driven** (§0.48 F step 1). Off by default. |
+| **Resume Assist (E4)** | **Replay only, not yet driven with E4** (see the summary below). |
 
 ## 4. Safety invariants enforced by the panda (`volvo_c1.h`, unchanged from `d07c581bf7`)
 
@@ -123,6 +138,14 @@ frames ≤ 100 ms old).
 | **ISO 11270** (LKA) | Lateral control is unchanged by this PR (angle limits and relay tolerance in `volvo_c1.h`, AOL policy). | Not re-validated here. |
 | **NHTSA / SAE J3016 Level 2** | Driver monitoring stays active; every feature is supervised, with visible alerts ("Hold the Brake", "TAKE CONTROL / ACC cancelled by the camera", "Press Gas"); the driver can override at all times. | The seatbelt is handled by the car (the ECM ends ACC on unbuckle, route 99). openpilot does not read the V40 seatbelt; this is pre-existing and intentionally untouched. |
 
+**Resume Assist E4 replay summary** (`rp_e4.py`: the real shadow + the camera lock from logged bus-2 CAN, 61 routes 5d–9f):
+
+| Case | Result |
+|---|---|
+| 9a / 9b / 9d | **0 Resumes** |
+| Real queue departures, 70 592.09 / 71 770.12 | **sent** 0.41 / 0.40 s after the lead moved (the driver pressed at 1.12 / 0.70 s) |
+| 83 / 8e | the BCM hold was already off, so nothing to press |
+
 ### 5.1 The AEB scope, stated plainly
 With Alpha Longitudinal on, in **openpilot's own stop with no car ahead below 25 km/h**, the forward camera (which hosts the stock
 ACC collision warning and AEB) is put in standby until ACC re-engages above ~33 km/h. City Safety (CVM) stays on. The radar does
@@ -168,6 +191,7 @@ when this can happen (§4).
 ## 7. Before upstream submission
 
 1. Run `opendbc/safety/tests/misra/test_misra.sh` and fix any findings in `volvo_c1.h`.
-2. Validate on the car: F2 behind a turning lead in traffic, green-light Resume ×3, and Auto Brake Hold on a closed lot.
+2. Validate on the car: F2 behind a turning lead in traffic, green-light Resume ×3, Resume Assist (E4) in queues (and 0 fires
+   at red lights with crossing traffic), and Auto Brake Hold on a closed lot.
 3. Decide whether the dormant dev hooks (§2.3) are deleted or kept behind a developer-only build flag.
 4. Split the PR: panda safety mode, car port, then UI. Keep `PR_SPEC.md` out of the upstream diff.
