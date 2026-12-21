@@ -127,11 +127,6 @@ class CarController(CarControllerBase):
     self.c1_fsm5_frame = None  # the frame OP last sent one
     self.c1_ob_stop = False  # this frame OP may brake for a stop
     self.c1_ob_check_frame = None
-    self.c1_st_armed = False  # C1_SPEED_TARGET_FLAG
-    self.c1_st_kph: float | None = None  # this stop's SpeedTarget so far (never rises within a stop)
-    self.c1_st_late = False  # this stop fell back to the plain target (C1_ST_LATE_DECEL)
-    self.c1_st_log_frame = 0
-    self.c1_st_frame = 0
     self.c1_ob_active = False  # OP's planner brakes, or ramps back out of it
     self.c1_ob_release = False  # overshoot: flags dropped until the car is back near the target
     self.c1_ob_pressure = False  # this OP braking has built brake pressure (0x1B0)
@@ -637,56 +632,6 @@ class CarController(CarControllerBase):
       return CCP.C1_BRAKE_TEST_FAST_RAMP
     return CCP.C1_BRAKE_TEST_RAMP if self.c1_accel > CCP.C1_BRAKE_SLOW_FROM else CCP.C1_BRAKE_SLOW_RAMP
 
-  @staticmethod
-  def c1_stop_speed_target(v_ego: float, stop_decel: float) -> float:
-    """SpeedTarget (km/h): the speed a stopDecel profile ending C1_ST_FINAL_M before the stop's point (v^2 / 2 stopDecel ahead)
-    has C1_ST_LOOKAHEAD_S from now, so 0 only in the last ~1.2-1.6 m; never below C1_BRAKE_TARGET_DROP under the speed."""
-    CCP = CarControllerParams
-    plain = max(v_ego - CCP.C1_BRAKE_TARGET_DROP, 0.)
-    if stop_decel <= 0. or v_ego <= 0.:
-      return plain * 3.6
-    room = v_ego ** 2 / (2. * stop_decel) - CCP.C1_ST_FINAL_M  # to C1_ST_FINAL_M before the stop point
-    curve = float(np.sqrt(2. * stop_decel * room)) - stop_decel * CCP.C1_ST_LOOKAHEAD_S if room > 0. else 0.
-    return max(curve, plain, 0.) * 3.6
-
-  def _c1_speed_target(self, CC, CS) -> float | None:
-    """C1_SPEED_TARGET_FLAG: OP's brake-mode SpeedTarget in its own solo stop (km/h), None for the plain one."""
-    CCP = CarControllerParams
-    v = CS.out.vEgo
-    if self.frame - self.c1_st_frame > 1:
-      self.c1_st_kph, self.c1_st_late = None, False  # not called last frame (OP's long off): a new stop starts fresh
-    self.c1_st_frame = self.frame
-    stop = (self.c1_st_armed and self.c1_bt_flags and self.c1_ob_active and self.c1_ob_stop and not self.c1_cmd_stop and
-            not CC.hudControl.leadVisible and not self._c1_lead_braking(CC) and self.c1_fs_stage <= 1)
-    if not stop:
-      if self.c1_st_kph is not None or self.c1_st_late:
-        carlog.warning(f"volvo_c1_speed_target end at {v * 3.6:.1f} km/h")
-      self.c1_st_kph, self.c1_st_late = None, False
-      return None
-    stop_decel = float(CC.hudControl.stopDecel)
-    plain = max(v - CCP.C1_BRAKE_TARGET_DROP, 0.) * 3.6
-    if (not self.c1_st_late and stop_decel >= CCP.C1_ST_LATE_DECEL and
-        stop_decel + CS.out.aEgo >= CCP.C1_ST_LATE_GAP):
-      self.c1_st_late = True
-      carlog.warning(f"volvo_c1_speed_target late at {v * 3.6:.1f} km/h: stop decel {stop_decel:.2f}, aEgo " +
-                     f"{CS.out.aEgo:+.2f}, plain target from here")
-    if self.c1_st_late or stop_decel <= 0.:
-      kph = plain
-    else:
-      kph = self.c1_stop_speed_target(v, stop_decel)
-    # never rising within the stop (the module is never asked to back off what it built), never under the plain target
-    kph = max(min(kph, self.c1_st_kph) if self.c1_st_kph is not None else kph, plain)
-    if self.c1_st_kph is None:
-      carlog.warning(f"volvo_c1_speed_target start at {v * 3.6:.1f} km/h, stop decel {stop_decel:.2f}")
-    self.c1_st_kph = kph
-    if self.frame - self.c1_st_log_frame >= CCP.C1_ST_LOG_FRAMES:
-      self.c1_st_log_frame = self.frame
-      d_left = v ** 2 / (2. * stop_decel) if stop_decel > 0. else -1.
-      carlog.warning(f"volvo_c1_speed_target {kph:.1f} km/h (plain {plain:.1f}) at {v * 3.6:.1f} km/h, stop decel " +
-                     f"{stop_decel:.2f}, {d_left:.1f} m left, aEgo {CS.out.aEgo:+.2f}, BrakePress0 " +
-                     f"{getattr(CS, 'c1_brake_pressure', 0)}{', late' if self.c1_st_late else ''}")
-    return kph
-
   def _c1_stop_latch_end(self, CS, why: str) -> None:
     if self.c1_ob_latch_frame is not None:
       carlog.warning(f"volvo_c1_op_brake stop latch end ({why}) after {(self.frame - self.c1_ob_latch_frame) * DT_CTRL:.2f} s " +
@@ -719,7 +664,6 @@ class CarController(CarControllerBase):
       self.c1_osb_armed = os.path.exists(CCP.C1_OP_STOP_BRAKE_FLAG)
       self.c1_deepen_armed = os.path.exists(CCP.C1_OP_DEEPEN_FLAG)
       self.c1_fs_armed = os.path.exists(CCP.C1_OP_FULLSTOP_FLAG)
-      self.c1_st_armed = os.path.exists(CCP.C1_SPEED_TARGET_FLAG)
       self.c1_c3_armed = os.path.exists(CCP.C1_OP_C3_FLAG)
       self.c1_tko_armed = self.c1_tko_capable and os.path.exists(CCP.C1_OP_TAKEOVER_FLAG)  # param 114 at car start
       self.c1_fs_hold_armed = os.path.exists(CCP.C1_OP_FULLSTOP_HOLD_FLAG)
@@ -1661,7 +1605,6 @@ class CarController(CarControllerBase):
         if brake:
           # relay the car's 0x1B0 to the camera from OP's first braking frame on, as volvo_c1.h allows
           self.c1_bt_relay_until = self.frame + CCP.C1_BRAKE_TEST_RELAY_TAIL_FRAMES
-    st_kph = None if brake_test else self._c1_speed_target(CC, CS)  # every frame, so a stop's state ends with it
     for frame in mode_frames:
       # the camera's engine-braking frames go out as they are, except while OP brakes hydraulically: then OP's brake frame
       # with its target speed (volvo_c1.h allows it while the camera itself isn't braking hydraulically). Not the takeover's
@@ -1675,8 +1618,6 @@ class CarController(CarControllerBase):
       if brake_test:
         target = max(self.c1_bt_v0 - self.c1_bt_drop, target)
       target_kph = target * 3.6 if self.c1_bt_flags else None
-      if target_kph is not None and not brake_test:
-        target_kph = st_kph if st_kph is not None else target_kph
       sends.append(create_c1_acc_mode(self.packer, frame) if cam_frame else
                    create_c1_acc_mode(self.packer, frame, self.c1_accel, self.c1_long_mode, target_kph))
     if self.frame <= self.c1_bt_relay_until:
