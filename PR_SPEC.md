@@ -3,6 +3,9 @@
 Branch `mkd808/openpilot:c1v40noaeb`. Cleanup commits: `6cecc6f282` (byte-5 pre-fill removed), `1da84b82cb` (flags folded into
 Alpha Longitudinal), `cdde4902aa` (firmware objects `DEV-1da84b82-Pf38f504f-DEBUG`, panda signature `082185c96abe5cc7`),
 `d58f5f0cd0` + `5484c394a4` (Resume Assist with the E4 stop-and-go gates, Python only).
+**Base: StarPilot `stable` 7.1.4 (`b30674c9d9`)**, merged as `7487342ab1` (from 7.1.2 `38d83cf8bb`). Rebuilt on the device: firmware
+`14ac29f66c` (`DEV-7487342a-Pf38f504f-DEBUG`; the comma three flashes `panda.bin.signed`, signature `5e632bd2246765f3`) and pandad +
+`libpanda`/`libcereal`/`libcommon` `3768333f5e` (pandad sha256 `b7052a89…`).
 Running on the development car (2017 Volvo V40, C1 platform) since 2026-12-21. The engineering log is
 `v40_c1v40_handoff.md` (§ numbers below refer to it).
 
@@ -93,6 +96,13 @@ go, Green-light Resume, Pull-away, Stop-sign 2 s shadow, Commanded stop, Resume 
 ## 4. Safety invariants enforced by the panda (`volvo_c1.h`, unchanged from `d07c581bf7`)
 
 Every OP frame is checked in the firmware, whatever the Python side does.
+
+**Paired safety (StarPilot 7.1.4).** Upstream now builds every H7 image (and an opt-in `panda_paired*` F4 image, used on a comma
+three only with `/data/starpilot-c3-paired`) with two copies of the safety engine. Every rx/tx/forward/tick is run on both and
+compared, and any mismatch latches `redundancy_fault` (controls off until power cycle). The development car (comma three, internal
+`dos` F4) runs the classic single engine. `volvo_c1.h` is compatible with the paired build: it never calls `can_send` and reads
+time only through `microsecond_timer_get()` (sampled once per event for both copies). A replay of logged V40 CAN (routes 97–9f:
+~17.7 M rx, ~600 k OP tx, VOLVO/114 as logged) through the paired H7 engine gave 0 mismatches.
 
 **Dual-bus rule.** OP may replace only the request / flags / stopping bit (0x160) and the mode / traction (0x280). The masked
 copies and hydraulic flags otherwise come from the camera. **While the camera itself brakes (0x160 flags, 0x280 brake mode), only
@@ -191,6 +201,7 @@ when this can happen (§4).
 ## 7. Before upstream submission
 
 1. Run `opendbc/safety/tests/misra/test_misra.sh` and fix any findings in `volvo_c1.h`.
+1a. Ignition-on check on the 7.1.4 base (volvo/114, controlsd/selfdrived/card/aolSafetyWire running, 0 CAN gaps > 25 ms).
 2. Validate on the car: F2 behind a turning lead in traffic, green-light Resume ×3, Resume Assist (E4) in queues (and 0 fires
    at red lights with crossing traffic), and Auto Brake Hold on a closed lot.
 3. Decide whether the dormant dev hooks (§2.3) are deleted or kept behind a developer-only build flag.
