@@ -114,6 +114,7 @@ go, Green-light Resume, Pull-away, Stop-sign 2 s shadow, Commanded stop, Resume 
 | **Resume Assist (E4)** | **Replay only, not yet driven with E4** (see the summary below). |
 | **C1 lateral never blocked by the panda (Fix A)** | **Replay only.** The logged drives open loop through the real `volvo_c1.h` (libsafety), 58 routes 5d–a3: the old controller reproduces the logged blocks exactly (a3: 80 + 77 at 372.15–373.73 / 430.81–432.33 s), 1531 in all; the new one blocks **0** (0 steering frames also with the panda seeing the wheel 25 ms ahead of OP). **Not yet driven:** a closed-loop hand unwind can still upset the PSCM some other way (driver torque against the command), which needs a lot test. |
 | **Rack-refusal fault (Fix B)** | **Replay only.** One fault per real PSCM lockout (17 in the fleet), none anywhere else (a3 311.6 s: OP's own recovery with the rack fine, no fault). |
+| **23-route health sweep, 8d–a3 (140 min, §0.66)** | 0 control-process tracebacks, 0 panda faults / heartbeat losses / rx-check failures, `aolSafetyWire` 10.0 Hz on every route (0 windows < 9.5 Hz), 0 ECM `f9` lockouts, 0 `canError`/`relayMalfunction`/`steerUnavailable`/`accFaulted`. Every mid-drive alert and every refused frame is classified in §0.66. Two open V40 items remain (§7 item 5 and §6). |
 
 ## 4. Safety invariants enforced by the panda (`volvo_c1.h`, unchanged from `d07c581bf7`)
 
@@ -236,3 +237,31 @@ when this can happen (§4).
    at red lights with crossing traffic), and Auto Brake Hold on a closed lot.
 3. Decide whether the dormant dev hooks (§2.3) are deleted or kept behind a developer-only build flag.
 4. Split the PR: panda safety mode, car port, then UI. Keep `PR_SPEC.md` out of the upstream diff.
+5. **Found by the §0.66 sweep, must be done before the PR:**
+   - **The branch breaks upstream's V60 (EUCD) and SPA (CMA) ports.** `eucd_can.py`, `eucd_carcontroller.py`,
+     `eucd_carstate.py`, `eucd_params.py`, `eucd_full_stop.py`, `volvo_eucd.h` and `volvo_eucd_aol.h`, plus 3 EUCD test files,
+     still carry this fork's pre-7.1.0 V60 work. Upstream 7.1.4 moved on: its V60 DBC no longer has `wheelspeed1`, so
+     `CarStateEUCD` can't even build its parser. 42 V60/SPA test failures on this branch vs 2 on pure 7.1.4 (and those 2,
+     `test_tx_hook_on_wrong_safety_mode`, fail on both).
+     - **Proposed:** restore those files to `b30674c9d9`. Keep this branch's V40-specific edits to `test_cma.py` and
+       `test_normal_discovery.py`. C1 imports only `LongMode` and `eucd_all_frames` from them, and both are identical upstream.
+     - **Checked in a scratch worktree:** the Volvo suites go from 51 failures/errors to 4, all known.
+       Patch: `v40_scripts/r66/pr_hygiene_v60_restore.patch`.
+     - `volvo_eucd.h` is compiled into the panda image, so this needs a firmware rebuild (§0.63 procedure), a new signature
+       and a flash.
+   - **Restore `brand_query_only=True` on the Volvo FW query** (`values.py FW_QUERY_CONFIG`). This branch dropped it, so
+     Volvo's `22f1a2` request joins the all-brand fallback for every car and a `0x7e8` reply matches "volvo". This branch also
+     deleted upstream's guard test `test_v60_firmware_request_cannot_enter_all_brand_fallback`. The V40 fingerprints from
+     CAN (a3: `source 0`), and with the flag back, upstream's test, `test_fw_fingerprint` and every V40 test pass.
+   - **Update 2 stale C1 safety tests:** `test_volvo_c1_long.py ::TestVolvoC1Hold/TestVolvoC1C3::test_the_hold_times_out`
+     assert the old 60 s hold cap, but `VOLVO_C1_C2_MAX_US` is 200 s on purpose.
+   - **Drop `opendbc/dbc/WIPvolvo_v40_2017.dbc`** (394 lines, referenced nowhere).
+   - **Keep fork-local device work out of the PR:** `system/manager/process.py`'s loggerd/navtilesd restart and
+     `tools/volvo_c1/nvme_guard.py` + the "Record drives to NVMe" row are a workaround for this one comma three's failing
+     NVMe, and they change behaviour for every car.
+   - **Open V40 item: an ECM drop in OP's own standstill hold → "TAKE CONTROL IMMEDIATELY / Controls Mismatch".**
+     4 of the 7 holds the ECM dropped in 8d–a3 (8f 139.0, 92 175.7, 94 47.1, 9d 70.2; the last on 9d). The panda drops
+     controls on the ECM frame 10 ms before OP's carState stops reporting the hold as ACC active (the C2/takeover hold keeps
+     `cruiseState.enabled` True), so selfdrived sees a native mismatch instead of a `pcmDisable`. Already noted as B2
+     (§0.4x); not fixed. Proposed: end the C2/takeover hold reporting in CarState on the ECM's own drop (0x145 b7 `fe`), so
+     the same frame shows cruise disabled. Not exercised since 9d (no OP holds on 9e–a3).
