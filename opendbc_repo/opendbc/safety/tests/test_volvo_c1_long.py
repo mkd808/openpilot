@@ -766,12 +766,12 @@ class TestVolvoC1Hold(unittest.TestCase):
   def test_the_hold_times_out(self):
     self._hold()
     t = 1_000_000
-    for _ in range(59):
+    for _ in range(198):  # VOLVO_C1_C2_MAX_US: 200 s, inside the V40's 240 s factory service-brake limit
       t += 1_000_000
       lib.set_timer(t)
       self._keep_sending()
       self._cam(FSM0_STANDBY)
-    self.assertTrue(lib.get_controls_allowed())  # held for a minute
+    self.assertTrue(lib.get_controls_allowed())  # held 198 s
     for _ in range(3):
       t += 1_000_000
       lib.set_timer(t)
