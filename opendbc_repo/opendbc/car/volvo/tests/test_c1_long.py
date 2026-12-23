@@ -154,11 +154,13 @@ class Drive:
            lka=False, lead=False, gas=False, brake_msg=None, fsm0=None, a_ego=0., lead_braking=None, stop_braking=False,
            stop_decel=0., plan_ahead=0., plan_accel=None, stopped_lead_decel=0., signal_ahead=0., brake_hold=False,
            resume=False, brake=False, cam_active=True, button=None, ecm=False, feed_speed=False, ecm3=ECM3_HOLD, fsm3=None, fsm5=None,
-           brake_light=False, cruise_resume=False, stock_buttons=False, strict=True, brake_pressure=0, long_state=None):
+           brake_light=False, cruise_resume=False, stock_buttons=False, strict=True, brake_pressure=0, long_state=None,
+           cam_frame=True):
     if feed_speed:
       for _ in range(3):
         lib.safety_rx_hook(packet(CANPacker(DBC).make_can_msg('VehicleSpeed1', 0, {'VehicleSpeed': (0. if standstill else v_ego) * 3.6})))
-    for addr, dat in ((FSM2, request), (FSM4, mode)):
+    # cam_frame=False: a control cycle without the camera's 0x160/0x280 (they are 50/40 Hz, the controller 100 Hz)
+    for addr, dat in ((FSM2, request), (FSM4, mode)) if cam_frame else ():
       lib.safety_rx_hook(packet((addr, dat, 2)))
     if brake_msg is not None:
       lib.safety_rx_hook(packet((BRAKE_MSGS, brake_msg, 0)))
@@ -183,8 +185,8 @@ class Drive:
     cs = SimpleNamespace(out=out, c1_lka_torque=0, c1_brake_hold=brake_hold, c1_buttons_stock=stock, c1_lka_on=lka, c1_brake_light=brake_light,
                          c1_brake_pressure=brake_pressure,
                          c1_msg_pscm={'SteeringAngleServo': 0, 'byte0': 0, 'byte3': 0, 'byte4': 0, 'byte7': 0, 'LKAActive': 0},
-                         c1_stock_acc_request_frames=[parse("FSM2", FSM2, 50, request)],
-                         c1_stock_acc_mode_frames=[parse("FSM4", FSM4, 40, mode)],
+                         c1_stock_acc_request_frames=[parse("FSM2", FSM2, 50, request)] if cam_frame else [],
+                         c1_stock_acc_mode_frames=[parse("FSM4", FSM4, 40, mode)] if cam_frame else [],
                          c1_brake_msg_frames=[] if brake_msg is None else [parse("BrakeMessages", BRAKE_MSGS, 50, brake_msg)],
                          c1_fsm0_frames=[] if fsm0 is None else [parse("FSM0", FSM0_ID, 100, fsm0)],
                          c1_button_frames=[] if button is None else [parse("CCButtons", BUTTONS, 50, button)],
@@ -1457,6 +1459,33 @@ def test_never_weaker_or_without_reason(deepen_flags, kwargs):
   drive = Drive(param=50)
   out = deepen(drive, 200, **kwargs)
   assert out[FSM2] == FSM2_CAM_GENTLE
+
+
+def test_deepen_holds_through_cycles_without_a_camera_frame(deepen_flags, monkeypatch):
+  # route a3 at 356.7-360.1 s: the camera's 0x160 is 50 Hz, every other cycle had none, stage B ended and restarted every
+  # cycle (168 times in 3.35 s) and never ramped past its first step. Now it starts once and ramps as with every frame
+  import opendbc.car.volvo.carcontroller as carcontroller
+  lines = []
+  monkeypatch.setattr(carcontroller.carlog, "warning", lambda msg, *a, **k: lines.append(msg))
+  drive = Drive(param=50)
+  out = None
+  for i in range(400):
+    args = {"request": FSM2_CAM_GENTLE, "v_ego": 45 / 3.6, "lead": True, "stopped_lead_decel": 1.8, "cam_frame": i % 2 == 0}
+    sent = drive.step(-0.6, **args)
+    out = sent if FSM2 in sent else out
+  assert sum("volvo_c1_deepen start" in line for line in lines) == 1
+  assert not any("volvo_c1_deepen end" in line for line in lines)
+  assert out[FSM2][:7] == FSM2_CAM_GENTLE[:7]
+  assert (out[FSM2][7] & 0x7F) - 64 == -25  # the same depth as with a frame every cycle
+
+
+def test_deepen_ends_when_the_camera_frames_stop(deepen_flags):
+  drive = Drive(param=50)
+  deepen(drive, 50, accel=-0.6, stopped_lead_decel=1.8)
+  assert drive.cc.c1_deepen_req is not None
+  for _ in range(CarControllerParams.C1_DEEPEN_FRAME_GAP + 1):
+    drive.step(-0.6, request=FSM2_CAM_GENTLE, v_ego=45 / 3.6, lead=True, stopped_lead_decel=1.8, cam_frame=False)
+  assert drive.cc.c1_deepen_req is None  # no camera frame for longer than the gap: not braking any more
 
 
 def test_no_deepen_without_its_toggle(op_flag):

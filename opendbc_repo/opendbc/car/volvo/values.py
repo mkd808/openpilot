@@ -75,6 +75,21 @@ class CarControllerParams:
   C1_ANGLE_DELTA_UP = [2.0, 1.2, 0.25, 0.20, 0.15, 0.10, 0.10]
   C1_ANGLE_DELTA_DOWN = [2.0, 1.2, 0.25, 0.20, 0.15, 0.10, 0.10]
   C1_ANGLE_LIMITS = AngleSteeringLimits(359.9, (C1_ANGLE_DELTA_BP, C1_ANGLE_DELTA_UP), (C1_ANGLE_DELTA_BP, C1_ANGLE_DELTA_DOWN))
+  # volvo_c1.h volvo_c1_angle_cmd_checks (VOLVO_C1_ANGLE_STEERING_LIMITS): its rate table, m/s -> deg per FSM1 frame, and
+  # its window, +-455 counts (20 deg) around the measured angle. A command outside the window must step back toward the
+  # wheel by at least the relaxed rate (this table at speed + 1 m/s, minus a count) and at most the normal one (at speed
+  # - 1 m/s, plus a count), or the panda blocks the frame. Route a3 at 372.2 and 430.8 s: the driver unwound a turn faster
+  # than OP's rate, OP's 1.55 deg/frame was under the panda's 1.93, 157 FSM1 frames were blocked, and the PSCM dropped LKA
+  # and locked out ~5 s (handoff 0.64). OP's own C1_ANGLE_DELTA_* stay at or under this table (test_c1_steer).
+  C1_PANDA_ANGLE_RATE_BP = [7.0, 17.0, 36.0]
+  C1_PANDA_ANGLE_RATE_V = [2.0, 0.25, 0.1]
+  C1_ANGLE_CAN_SCALE = 0.04395  # deg per FSM1/PSCM1 angle count (volvo_c1.h VOLVO_C1_ANGLE_DEG_TO_CAN = 1 / this)
+  C1_ANGLE_ERROR_COUNTS = 455  # the panda's window around the measured angle (it allows 456 around min/max of 6 samples)
+  # PSCM1 LKAActive bit 1: set (15) while the rack steers, clear (13) when it refuses. Commanding with it clear this long is
+  # a temporary steer fault, held C1_RACK_LOCKOUT_FRAMES: after an abort the PSCM refuses for 4.9-5.4 s (routes a3, 9c)
+  C1_RACK_ACTIVE_BIT = 0x2
+  C1_RACK_REFUSED_FRAMES = 30
+  C1_RACK_LOCKOUT_FRAMES = 520
   # V40 stop and go: Resume held this many frames at a held standstill, one burst per hold. volvo_c1.h lets 40 through.
   C1_RESUME_HOLD_FRAMES = int(0.3 / DT_CTRL)
   C1_RESUME_REARM_FRAMES = int(2.0 / DT_CTRL)  # no second burst this soon after one, even if the hold flickers
@@ -197,6 +212,10 @@ class CarControllerParams:
   # firmer braking out). OP's request moves down from the camera's at C1_DEEPEN_RAMP.
   C1_OP_DEEPEN_FLAG = "/data/volvo_c1_op_deepen"
   C1_DEEPEN_RAMP = 1.0  # m/s^3
+  # The camera's 0x160 is 50 Hz, the controller 100 Hz: a cycle without a camera frame carries the last frame's hydraulic
+  # flags this many frames (route a3 at 356.7 s: without it stage B ended and restarted every cycle, 168 times in 3.35 s,
+  # and never ramped past its first step)
+  C1_DEEPEN_FRAME_GAP = 4
   # Phase C, opt-in: OP stops fully for a stop (no lead) and the brake module holds, as the camera does at its own
   # standstill (route 00000035 at 144.7 s): below C1_FULLSTOP_BIT_SPEED flags A and B with the "stopping" bit (0x160
   # byte 0 bit 3) and a request easing to C1_FULLSTOP_STOP_ACCEL; at the standstill request 0, flag A off after

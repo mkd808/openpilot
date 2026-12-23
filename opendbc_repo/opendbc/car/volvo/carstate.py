@@ -5,7 +5,7 @@ from opendbc.car.dashboard_speed_limit import Tracker as LimitTracker, parser_ex
 from opendbc.car.interfaces import CarStateBase
 from opendbc.car import DT_CTRL
 from opendbc.car.volvo.eucd_carstate import eucd_all_frames
-from opendbc.car.volvo.helpers import RackAcceptanceMonitor, pscm_status_supported
+from opendbc.car.volvo.helpers import C1RackMonitor, RackAcceptanceMonitor, pscm_status_supported
 from opendbc.car.volvo.values import (C1_GAP_RELEASE_FRAMES, C1_GAP_TAP_S, C1_ACC_BRAKE_GRACE_FRAMES, C1_BUTTON_STOCK_SIGNALS,
                                        CAR, DBC, VolvoC1PlatformConfig, volvo_c1_acc_owns_brake, volvo_c1_aol_allowed)
 
@@ -45,6 +45,9 @@ class CarState(CarStateBase):
     self.rack_monitor = RackAcceptanceMonitor()
     self.c1_msg_pscm = {}
     self.c1_lka_torque = 0
+    self.c1_lat_requested = False  # set by CarController: OP wants to steer
+    self.c1_lat_steering = False  # set by CarController: its last FSM1 frame steered (direction 3)
+    self.c1_rack_monitor = C1RackMonitor()
     self.c1_brake_hold = False  # stock ACC holding the car at standstill (0x1B0 byte 2 bit 6)
     self.c1_brake_status = 0  # 0x1B0 BrakeStatus (byte 2 bits 2-0): 5 ACC braking, 1 stopping/standstill, 0 none (v40aeb0)
     # Phase C2 (CarControllerParams.C1_FULLSTOP_HOLD): set by the car controller while OP holds the car after its own stop
@@ -275,6 +278,9 @@ class CarState(CarStateBase):
 
     self.c1_msg_pscm = cp.vl["PSCM1"]
     self.c1_lka_torque = int(cp.vl["PSCM1"]["LKATorque"])
+    # the PSCM refusing OP's steering (C1RackMonitor): a visible temporary fault instead of a silent drift
+    ret.steerFaultTemporary = self.c1_rack_monitor.update(self.c1_lat_requested, self.c1_lat_steering,
+                                                           int(cp.vl["PSCM1"]["LKAActive"]))
 
     # FSM5 (0x355) SpeedSign: the camera's road-sign reading in 5 km/h steps, 0 = no sign. On route
     # 7c7d3d5e5ff31d51/00000016 it read 40/50/60 and, unlike the vision model, not the roundabout's 25 advisory.

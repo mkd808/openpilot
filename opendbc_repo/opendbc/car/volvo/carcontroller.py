@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import time
 from collections import deque
@@ -304,6 +305,30 @@ class CarController(CarControllerBase):
     limit = float(np.interp(v_ego, P.ANGLE_ERROR_BP, P.ANGLE_ERROR_V))
     return min(limit, self.angle_error + P.ANGLE_ERROR_RAMP * DT_CTRL)
 
+  @staticmethod
+  def _c1_angle_counts(angle: float) -> int:
+    """An angle as FSM1/PSCM1 counts, rounded as the packer rounds it (floor(x + 0.5) on the offset raw value)."""
+    scale = CarControllerParams.C1_ANGLE_CAN_SCALE
+    return int(math.floor((angle + 8192 * scale) / scale + 0.5)) - 8192
+
+  @staticmethod
+  def _c1_converge(apply_angle: float, angle_last: float, v_ego: float, steering_angle: float) -> float:
+    """Keep FSM1 legal for volvo_c1.h volvo_c1_angle_cmd_checks when the wheel has run away from OP's command (the driver
+    steering faster than OP's rate). Within C1_ANGLE_ERROR_COUNTS of the measured angle the command is unchanged. Outside
+    it the panda wants a step back toward the wheel between its relaxed and its normal rate, both from its own table and
+    the speed +-1 m/s, so OP steps by the middle of that band (at least a count inside each edge), in counts from the
+    last command it sent. The panda's window spans the min/max of 6 measured samples, OP's one sample is among them, so
+    inside for OP is inside for the panda too."""
+    P = CarControllerParams
+    last = CarController._c1_angle_counts(angle_last)
+    meas = int(round(steering_angle / P.C1_ANGLE_CAN_SCALE))
+    if abs(last - meas) <= P.C1_ANGLE_ERROR_COUNTS:
+      return apply_angle
+    up = int(float(np.interp(v_ego - 1., P.C1_PANDA_ANGLE_RATE_BP, P.C1_PANDA_ANGLE_RATE_V)) / P.C1_ANGLE_CAN_SCALE + 1.)
+    relaxed = int(float(np.interp(v_ego + 1., P.C1_PANDA_ANGLE_RATE_BP, P.C1_PANDA_ANGLE_RATE_V)) / P.C1_ANGLE_CAN_SCALE - 1.)
+    step = (up + relaxed) // 2
+    return (last - step if last > meas else last + step) * P.C1_ANGLE_CAN_SCALE
+
   def _update_c1(self, CC, CS):
     can_sends = []
     actuators = CC.actuators
@@ -336,6 +361,10 @@ class CarController(CarControllerBase):
       ))
       apply_angle = apply_std_steer_angle_limits(desired_angle, self.apply_angle_last, CS.out.vEgoRaw, CS.out.steeringAngleDeg,
                                                  lat_active, CarControllerParams.C1_ANGLE_LIMITS)
+      if lat_active:
+        apply_angle = self._c1_converge(apply_angle, self.apply_angle_last, CS.out.vEgoRaw, CS.out.steeringAngleDeg)
+      # CarState's rack-refusal check (C1RackMonitor) on its next update
+      CS.c1_lat_requested, CS.c1_lat_steering = bool(requested_active), bool(lat_active)
 
       can_sends.append(create_c1_pscm_message(self.packer, CS.c1_msg_pscm))
       can_sends.append(create_c1_steering_control(self.packer, apply_angle, lat_active))
@@ -1467,7 +1496,11 @@ class CarController(CarControllerBase):
     cam_owns = cam_brakes or not cam_mode_known or (CS.out.standstill and not self.c1_handoff)
     if tko_standby:
       cam_owns = False  # takeover: the camera is standby, its frames aren't commands; OP owns the drive
-    self._c1_deepen(CC, CS, cam_hydraulic and cam_owns and cam_mode_known and not CS.out.standstill)
+    # a cycle without a camera frame (0x160 is 50 Hz) keeps the last frame's flags, and with them the camera's ownership
+    # (C1_DEEPEN_FRAME_GAP); a cycle with frames decides as before
+    cam_hydraulic_now = cam_hydraulic or (not request_frames and not tko_standby and self.c1_cam_hydraulic_frame is not None and
+                                          self.frame - self.c1_cam_hydraulic_frame <= CCP.C1_DEEPEN_FRAME_GAP)
+    self._c1_deepen(CC, CS, cam_hydraulic_now and (cam_owns or not cam_hydraulic) and cam_mode_known and not CS.out.standstill)
     self._c1_fullstop(CC, CS, cam_hydraulic and not tko_standby)  # the standby camera isn't really braking
     self._c1_tko_update(CC, CS, cam_active)
     self._c1_launch_mark_update(CC, CS)
