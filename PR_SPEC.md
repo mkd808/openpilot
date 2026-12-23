@@ -2,7 +2,8 @@
 
 Branch `mkd808/openpilot:c1v40noaeb`. Cleanup commits: `6cecc6f282` (byte-5 pre-fill removed), `1da84b82cb` (flags folded into
 Alpha Longitudinal), `cdde4902aa` (firmware objects `DEV-1da84b82-Pf38f504f-DEBUG`, panda signature `082185c96abe5cc7`),
-`d58f5f0cd0` + `5484c394a4` (Resume Assist with the E4 stop-and-go gates, Python only).
+`d58f5f0cd0` + `5484c394a4` (Resume Assist with the E4 stop-and-go gates, Python only), `884a3da320` (C1 lateral kept legal for
+`volvo_c1.h` on fast hand unwinds, the PSCM rack-refusal fault, the deepen 50 Hz bridge; Python only, §0.65).
 **Base: StarPilot `stable` 7.1.4 (`b30674c9d9`)**, merged as `7487342ab1` (from 7.1.2 `38d83cf8bb`). Rebuilt on the device: firmware
 `14ac29f66c` (`DEV-7487342a-Pf38f504f-DEBUG`; the comma three flashes `panda.bin.signed`, signature `5e632bd2246765f3`) and pandad +
 `libpanda`/`libcereal`/`libcommon` `3768333f5e` (pandad sha256 `b7052a89…`).
@@ -21,7 +22,7 @@ reviewer will ask about. It shows where the design follows them and where it doe
 | **Alpha Longitudinal** (developer panel / vehicle page) | Off | On the V40, this one switch turns on the whole validated longitudinal set (§3). It also selects panda safety param **114** at car start. Its description and confirmation dialog spell out the AEB scope (`vehicle_settings.ALPHA_LONG_WARNING`). |
 | **Auto Brake Hold (alpha)** (vehicle page, parked only) | Off | Standalone. In D, with ACC in standby and the foot on the brake for 0.4 s, OP presses Set once per stop so the car's own brake hold latches. The gas ends it (OP's own Cancel follows within 0.2 s), and so does a brake tap. It re-arms only above 1.5 km/h. |
 | **Record drives to NVMe** (vehicle page) | — | Unrelated storage switch, unchanged. |
-| Always On Lateral | (StarPilot) | Unchanged. AOL keeps working at params 18/50/114/178 (`aol_policy.h`, `test_aol.py`). |
+| Always On Lateral | (StarPilot) | AOL keeps working at params 18/50/114/178 (`aol_policy.h`, `test_aol.py`). The C1 steering underneath it is fixed in this PR (§2.4). |
 
 Removed from the UI in this PR: 9 per-feature V40 rows (OP Braking, OP Braking for stops, OP stops and holds, Hands-off stop and
 go, Green-light Resume, Pull-away, Stop-sign 2 s shadow, Commanded stop, Resume Assist) and the Byte-5 Pre-Fill test row.
@@ -79,6 +80,25 @@ go, Green-light Resume, Pull-away, Stop-sign 2 s shadow, Commanded stop, Resume 
   by hand. The pull-away can never be selected together with the core's takeover.
 - Logging kept: `volvo_c1_flag_lag: flag at X km/h, BrakePress0 P after L s` on every OP stop (§6).
 
+### 2.4 C1 lateral against the panda (§0.64/§0.65, `884a3da320`)
+- **The bug (since the port, every C1 branch):** `volvo_c1_angle_cmd_checks` lets a command sit at most 455 counts (20°) from the
+  measured angle; outside that it must step back toward the wheel by at least its *relaxed* rate (its table at speed + 1 m/s, minus
+  a count: 1.93°/frame below 7 m/s). When the driver unwinds a turn faster than OP's own rate limit, OP's command falls outside
+  the window and stepped back at OP's rate (1.55°/frame at 17 km/h), so **the panda blocked every FSM1 frame**. After 0.9–1.6 s
+  without frames the PSCM dropped LKA and refused it for ~5 s, while OP still reported lateral active and showed no alert.
+  This happened on 14 of 58 replayed routes (21 episodes, 1531 blocked frames). On route a3 it looked like "AOL pauses after the
+  brake until I cycle the LKA switch". The brake only made AOL re-arm mid-turn, and the switch was a coincidence.
+- **Fix A (`CarController._c1_converge`):** outside the window OP steps toward the wheel by the middle of the panda's
+  [relaxed, normal] band, in CAN counts from its last command, with the panda's own table (`C1_PANDA_ANGLE_RATE_*`, checked
+  against `volvo_c1.h` by `test_c1_steer.py`). Inside the window nothing changes. OP's `C1_ANGLE_DELTA_*` are kept: they are at
+  or under the panda's rate at every speed (tested), and raising them to the panda's table would make normal steering
+  1.5–4× faster between 25 and 60 km/h. That is a behaviour change this fix doesn't need.
+- **Fix B (`helpers.C1RackMonitor` → `CarState.steerFaultTemporary`):** PSCM1 `LKAActive` bit 1 clear for more than 0.3 s of
+  OP's steering frames counts as a refusal. OP's own zero-torque recovery frames (direction 0) neither count nor reset the timer.
+  The fault is held 5.2 s (the PSCM's lockout is 4.9–5.4 s), then OP tries again. Under AOL this shows "Steering Assist
+  Temporarily Unavailable" and keeps the latch (`volvo/aol.py temporary_restriction`). With openpilot engaged it is the stock
+  `steerTempUnavailable` soft disable.
+
 ## 3. What is validated on the car
 
 | Behaviour | Evidence |
@@ -92,6 +112,8 @@ go, Green-light Resume, Pull-away, Stop-sign 2 s shadow, Commanded stop, Resume 
 | **Green-light Resume, 3 clean reds** | **0/3 on the car.** The 30-frame burst is unit-tested only (§0.52 C). It was already on the device before this PR. |
 | **Auto Brake Hold** | **Not yet driven** (§0.48 F step 1). Off by default. |
 | **Resume Assist (E4)** | **Replay only, not yet driven with E4** (see the summary below). |
+| **C1 lateral never blocked by the panda (Fix A)** | **Replay only.** The logged drives open loop through the real `volvo_c1.h` (libsafety), 58 routes 5d–a3: the old controller reproduces the logged blocks exactly (a3: 80 + 77 at 372.15–373.73 / 430.81–432.33 s), 1531 in all; the new one blocks **0** (0 steering frames also with the panda seeing the wheel 25 ms ahead of OP). **Not yet driven:** a closed-loop hand unwind can still upset the PSCM some other way (driver torque against the command), which needs a lot test. |
+| **Rack-refusal fault (Fix B)** | **Replay only.** One fault per real PSCM lockout (17 in the fleet), none anywhere else (a3 311.6 s: OP's own recovery with the rack fine, no fault). |
 
 ## 4. Safety invariants enforced by the panda (`volvo_c1.h`, unchanged from `d07c581bf7`)
 
@@ -145,7 +167,7 @@ frames ≤ 100 ms old).
 | **ISO 26262** (functional safety) | Safety mechanism split as in openpilot: the panda (C, deterministic, own limits) independently bounds every actuator frame; driver override on gas/brake; fail-silent on stale frames; hazards tracked per route in the handoff. | No item definition, HARA, ASIL assignment, safety case or tool qualification. AEB is deliberately off in the takeover scope (§5.1). |
 | **MISRA C:2012** | `volvo_c1.h` follows opendbc's conventions (fixed-width types, no dynamic memory, static state). | **opendbc's `tests/misra/test_misra.sh` (cppcheck + misra addon) was NOT run for this PR** (cppcheck unavailable on the build machine). It must pass before any upstream submission. |
 | **ISO 15622** (ACC) / **ISO 22179** (full-speed-range ACC) | Driver override by brake/gas; set speed owned by the car's ACC (pcmCruise); observed OP decel peaks −2.05 … −2.69 m/s² (9f); hold relies on the car's own brake hold (240 s factory limit); resync hands ACC back to the camera. | Stopping for stop signs / red lights is outside both standards (vision-only, no infrastructure). Below 25 km/h in OP's own solo stop the camera's AEB is off. The brake module's onset lag (§6) means OP cannot place the stop point precisely. |
-| **ISO 11270** (LKA) | Lateral control is unchanged by this PR (angle limits and relay tolerance in `volvo_c1.h`, AOL policy). | Not re-validated here. |
+| **ISO 11270** (LKA) | The panda's angle limits and relay tolerance (`volvo_c1.h`) are unchanged; OP's commands now stay inside them on fast hand unwinds (§2.4), and a PSCM refusal is shown to the driver instead of a silent drift. | Lateral performance is not re-validated on the car; the fix is replay-verified only. |
 | **NHTSA / SAE J3016 Level 2** | Driver monitoring stays active; every feature is supervised, with visible alerts ("Hold the Brake", "TAKE CONTROL / ACC cancelled by the camera", "Press Gas"); the driver can override at all times. | The seatbelt is handled by the car (the ECM ends ACC on unbuckle, route 99). openpilot does not read the V40 seatbelt; this is pre-existing and intentionally untouched. |
 
 **Resume Assist E4 replay summary** (`rp_e4.py`: the real shadow + the camera lock from logged bus-2 CAN, 61 routes 5d–9f):
@@ -197,11 +219,19 @@ when this can happen (§4).
   - The camera stock-cancels its own no-target holds (§0.43 B). The camera-cancel alert covers it.
   - Engine-only decel tops out at −0.35 … −0.57 m/s².
   - Rare single-frame `commIssue` blips after ~27 ms carState gaps (9a, 9f). They never disengaged OP while engaged.
+  - **The PSCM's LKA lockout.** After it drops LKA (no FSM1 frames for ~1 s, §0.64) it refuses every new request for
+    4.9–5.4 s. Cycling the dash LKA switch does not clear it (a3: refused 70 ms after switch-on). OP can only wait it out
+    (Fix B). Fix A removes the cause seen on 14 routes.
+  - **StarPilot AOL source freshness.** A selfdrived-only publish more than 30 ms late is a critical `controlsMismatch` (a3
+    388.62 s, 9c 305.5 s); steering is back within ~26 ms. This is upstream AOL timing, not V40 code (§0.64 §2).
 
 ## 7. Before upstream submission
 
 1. Run `opendbc/safety/tests/misra/test_misra.sh` and fix any findings in `volvo_c1.h`.
-1a. Ignition-on check on the 7.1.4 base (volvo/114, controlsd/selfdrived/card/aolSafetyWire running, 0 CAN gaps > 25 ms).
+1a. Ignition-on check on the 7.1.4 base (volvo/114, controlsd/selfdrived/card/aolSafetyWire running, 0 CAN gaps > 25 ms):
+    PASS on route a3 (§0.64).
+1b. Lot test of §2.4: AOL on, 90°+ hand turns unwound fast at 15–25 km/h ×3. Expect 0 FSM1 `safetyTxBlocked` increments, no
+    PSCM drop, and the temporary-unavailable alert if one happens anyway.
 2. Validate on the car: F2 behind a turning lead in traffic, green-light Resume ×3, Resume Assist (E4) in queues (and 0 fires
    at red lights with crossing traffic), and Auto Brake Hold on a closed lot.
 3. Decide whether the dormant dev hooks (§2.3) are deleted or kept behind a developer-only build flag.
