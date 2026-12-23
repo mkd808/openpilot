@@ -16,8 +16,11 @@ from openpilot.starpilot.vehicle_selection import read_selection
 
 KEY = 'VolvoC1AutoHold'
 LABEL = 'Auto Brake Hold (alpha)'
-DESCRIPTION = ("Stop in D with ACC on and keep your foot on the brake: openpilot presses Set for you and the car's brake hold " +
-               "holds you. Press the gas, or tap the brake, to leave it; it comes back at the next stop.")
+# Handoff 0.70: the car's own hold limit (route a4: 251.4 s) and the 200 s warning in the text. The gate is the brake light at
+# 0 km/h (any pedal press), not a pressure threshold
+DESCRIPTION = ("Automatically holds the brake at 0 km/h in D after 0.4 s with your foot on the brake (requires ACC main " +
+               "switch on). Releases on gas or brake tap. Volvo hardware max hold is ~4 min (240-250 s); a warning alert " +
+               "sounds at 200 s.")
 FLAG = CarControllerParams.C1_AUTO_HOLD_FLAG
 
 

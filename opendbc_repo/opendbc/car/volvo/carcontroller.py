@@ -33,6 +33,14 @@ class CarController(CarControllerBase):
     self.apply_angle_last = 0.0
     self.c1_torque_samples = deque(maxlen=CarControllerParams.C1_N_ZERO_TORQUE)
     self.c1_recovery_until = -1
+    self.c1_lat_active_last = False  # the last FSM1's direction was 3
+    self.c1_blend_frame = None  # the frame OP started steering: the engagement blend runs C1_ENGAGE_BLEND_FRAMES from it
+    self.c1_lat_requested_last = False
+    self.c1_center_gate = False  # Fix C: lateral dropped with the brake pressed; back only with the wheel near centre
+    self.c1_center_gate_frame = None  # Fix C holding lateral back since
+    self.c1_gear_exit_last = False
+    self.c1_gear_exit_frames = 0
+    self.c1_gear_exit_frame = None
     self.lca_5_angle_last = 0.0
     self.lca_auth = LcaAuthorityEnvelope()
     self.angle_error = CarControllerParams.ANGLE_ERROR_OVERRIDE
@@ -335,6 +343,7 @@ class CarController(CarControllerBase):
 
     if self.frame % 2 == 0:  # stock FSM1 and PSCM1 messages are 50 Hz
       requested_active = CC.latActive and CS.out.vEgo > self.CP.minSteerSpeed
+      requested_active = self._c1_center_gate(CS, requested_active)
       recovering = requested_active and self.frame < self.c1_recovery_until
 
       if not requested_active:
@@ -359,6 +368,10 @@ class CarController(CarControllerBase):
         CS.out.steeringAngleDeg - CarControllerParams.C1_ANGLE_ERROR,
         CS.out.steeringAngleDeg + CarControllerParams.C1_ANGLE_ERROR,
       ))
+      if lat_active and not self.c1_lat_active_last:
+        self.c1_blend_frame = self.frame
+      self.c1_lat_active_last = lat_active
+      desired_angle = self._c1_engage_blend(desired_angle, CS.out.steeringAngleDeg, lat_active)
       apply_angle = apply_std_steer_angle_limits(desired_angle, self.apply_angle_last, CS.out.vEgoRaw, CS.out.steeringAngleDeg,
                                                  lat_active, CarControllerParams.C1_ANGLE_LIMITS)
       if lat_active:
@@ -372,6 +385,7 @@ class CarController(CarControllerBase):
 
     if CC.cruiseControl.cancel and self.frame % 10 == 0:
       self._c1_cancel(CS, can_sends)
+    self._c1_gear_exit(CS, can_sends)
 
     self._c1_resume_buttons(CC, CS, can_sends)
     if self.CP.openpilotLongitudinalControl:
@@ -392,6 +406,72 @@ class CarController(CarControllerBase):
       new_actuators.accel = self.c1_accel
     self.frame += 1
     return new_actuators, can_sends
+
+  def _c1_engage_blend(self, desired_angle: float, steering_angle: float, lat_active: bool) -> float:
+    """The engagement blend (handoff 0.70 L1): for C1_ENGAGE_BLEND_FRAMES after OP starts steering, the command goes from the
+    measured angle to the controller's in a straight line, measured afresh each frame (the driver may still be moving the
+    wheel). Route a4 at 1016.0 s: the model's whole 4 deg step went out in ~0.2 s, the PSCM's own torque ramp moved the wheel
+    0.28 s later and the car swung 0.25 m past the lane centre. The rate limit and the panda convergence still apply after
+    it, and it only moves the command toward the measured angle, so nothing the panda allowed before is refused."""
+    if not lat_active or self.c1_blend_frame is None:
+      return desired_angle
+    done = (self.frame - self.c1_blend_frame + 2) / CarControllerParams.C1_ENGAGE_BLEND_FRAMES  # the first FSM1 is 1 step in
+    if done >= 1.:
+      self.c1_blend_frame = None
+      return desired_angle
+    return steering_angle + done * (desired_angle - steering_angle)
+
+  def _c1_center_gate(self, CS, requested_active: bool) -> bool:
+    """Fix C (handoff 0.64/0.70 L2): once lateral drops with the brake pressed (AOL's brake pause below its speed, OP's brake
+    disengage), it comes back only with the wheel within C1_CENTER_GATE_DEG of centre. Route a4 at 101.6, 603.6 and 1033.9 s
+    lateral paused with the wheel near straight (-26, 13, -1 deg), the driver turned during the pause, and AOL re-engaged at
+    the brake's release at -134, -190 and -308 deg, mid-turn: the model wanted the wheel unwound while the driver still turned,
+    the PSCM at its torque cap against the driver's hands. So the angle counts when lateral comes back, not when it paused.
+    Until then OP sends no steering (direction 0, which the rack-refusal check doesn't count), and the engagement blend
+    starts from wherever the driver lets go."""
+    if self.c1_lat_requested_last and not requested_active and CS.out.brakePressed:
+      self.c1_center_gate = True
+    gated = False
+    if requested_active and self.c1_center_gate:
+      if abs(CS.out.steeringAngleDeg) <= CarControllerParams.C1_CENTER_GATE_DEG:
+        self.c1_center_gate = False
+        if self.c1_center_gate_frame is not None:
+          carlog.warning(f"volvo_c1_center_gate released at {CS.out.steeringAngleDeg:.0f} deg, {CS.out.vEgo * 3.6:.1f} km/h, " +
+                         f"after {(self.frame - self.c1_center_gate_frame) * DT_CTRL:.2f} s")
+        self.c1_center_gate_frame = None
+      else:
+        gated = True
+        if self.c1_center_gate_frame is None:
+          self.c1_center_gate_frame = self.frame
+          carlog.warning(f"volvo_c1_center_gate holding: lateral back after a brake pause at {CS.out.steeringAngleDeg:.0f} deg, " +
+                         f"{CS.out.vEgo * 3.6:.1f} km/h")
+    self.c1_lat_requested_last = requested_active and not gated
+    return requested_active and not gated
+
+  def _c1_gear_exit(self, CS, can_sends):
+    """Out of D with the stock standstill hold latched (handoff 0.70 G2): CarState already reads ACC off from the first non-D
+    frame (G1, c1_gear_exit_hold). OP presses a stock Cancel (volvo_c1.h stock_cancel, always allowed) at most
+    C1_GEAR_EXIT_CANCEL_FRAMES, until the camera drops ACC, so the ECM and the brake module let go now rather than
+    0.08-0.48 s later on their own (route a4). The car's own drop needs nobody: this only shortens it."""
+    CCP = CarControllerParams
+    gear_exit = bool(getattr(CS, "c1_gear_exit_hold", False))
+    if gear_exit and not self.c1_gear_exit_last:
+      self.c1_gear_exit_frames = CCP.C1_GEAR_EXIT_CANCEL_FRAMES
+      self.c1_gear_exit_frame = self.frame
+      carlog.warning(f"volvo_c1_gear_exit cancel: {CS.out.gearShifter} with the stock hold latched, ACC reads off")
+    self.c1_gear_exit_last = gear_exit
+    if self.c1_gear_exit_frames <= 0:
+      return
+    since = (self.frame - self.c1_gear_exit_frame) * DT_CTRL
+    if not getattr(CS, "c1_cam_acc_active", False):
+      carlog.warning(f"volvo_c1_gear_exit cancel end (the camera dropped ACC) after {since:.2f} s")
+      self.c1_gear_exit_frames = 0
+      return
+    if self.c1_ah_cancel_frames == 0:  # Auto Hold's gas-exit Cancel already presses it this frame
+      self._c1_cancel(CS, can_sends)
+    self.c1_gear_exit_frames -= 1
+    if self.c1_gear_exit_frames == 0:
+      carlog.warning(f"volvo_c1_gear_exit cancel end (timeout: the camera kept ACC) after {since + DT_CTRL:.2f} s")
 
   def _c1_cancel(self, CS, can_sends):
     """Cancel like a real press: the stock frame's bytes on the car side, and the car's frames relayed pressed to the

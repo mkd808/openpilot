@@ -26,9 +26,7 @@ ALPHA_LONG_WARNING = (
 # (On question, Off question)
 QUESTIONS = {
   auto_hold_settings.KEY: (
-    "Turn on Volvo V40 Auto Brake Hold (alpha)? Stopped in D with ACC on and your foot on the brake, StarPilot presses Set " +
-    "for you so the car's brake hold holds you. Press the gas or tap the brake to leave it; it comes back only after the " +
-    "car has moved. Always be ready to brake.",
+    "Turn on Volvo V40 Auto Brake Hold (alpha)? " + auto_hold_settings.DESCRIPTION + " Always be ready to brake.",
     "Turn off Auto Brake Hold? You press Set yourself at a stop again."),
 }
 

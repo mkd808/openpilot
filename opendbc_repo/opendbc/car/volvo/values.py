@@ -90,6 +90,14 @@ class CarControllerParams:
   C1_RACK_ACTIVE_BIT = 0x2
   C1_RACK_REFUSED_FRAMES = 30
   C1_RACK_LOCKOUT_FRAMES = 520
+  # Engagement blend (handoff 0.70 L1): for this long after OP starts steering, the command goes from the measured angle to
+  # the controller's in a straight line. Route a4 at 1016.0 s: OP handed the rack the model's whole 4 deg step at once, the
+  # PSCM's own torque ramp moved the wheel only 0.28 s later, and the car swung 0.25 m past the lane centre
+  C1_ENGAGE_BLEND_FRAMES = int(0.8 / DT_CTRL)
+  # Fix C (handoff 0.64/0.70 L2): once lateral drops with the brake pressed (AOL's brake pause, OP's brake disengage), it comes
+  # back only with the wheel within this of centre. Route a4: 102.7, 608.1, 1044.8 s re-engaged at -134 to -308 deg (the
+  # pauses began near straight; the driver turned during them), the model wanting the wheel unwound while the driver turned
+  C1_CENTER_GATE_DEG = 35.0
   # V40 stop and go: Resume held this many frames at a held standstill, one burst per hold. volvo_c1.h lets 40 through.
   C1_RESUME_HOLD_FRAMES = int(0.3 / DT_CTRL)
   C1_RESUME_REARM_FRAMES = int(2.0 / DT_CTRL)  # no second burst this soon after one, even if the hold flickers
@@ -312,6 +320,11 @@ class CarControllerParams:
   # once the ECM drops ACC (OP's stock Cancel: 0.04-0.10 s on 9a/9b)
   C1_AUTO_HOLD_CANCEL_MAX_SPEED = 10 / 3.6  # m/s
   C1_AUTO_HOLD_CANCEL_FRAMES = int(0.2 / DT_CTRL)
+  # Out of D with the stock standstill hold latched (Auto Brake Hold or the driver's Set at 0; handoff 0.70 G1/G2): CarState
+  # reads ACC off from the first non-D gear frame and OP presses a stock Cancel at most this long, stopping once the camera
+  # drops ACC. Route a4: the car drops ACC itself 0.08-0.48 s after D, but the gear reached R first in 5 of 6 shifts and
+  # openpilot, still engaged, showed TAKE CONTROL IMMEDIATELY / Reverse Gear
+  C1_GEAR_EXIT_CANCEL_FRAMES = int(0.2 / DT_CTRL)
   # volvo_c1.h's VOLVO_C1_PA_PREP_RESUME_US (200 ms): it refuses OP's Resume until PREP has been open this long, counted from
   # the first accepted PREP 0x160. The car side counts from its own first PREP 0x160 and waits this plus a margin for loop
   # jitter, so no 0x10 frame of the burst is refused

@@ -102,6 +102,29 @@ CAM_CANCEL_MAX_AGE_S = 5.0
 LAUNCH_MAX_AGE_S = 15.0
 
 
+# The stock standstill hold's own time limit (handoff 0.69 C): route a4 held 251.4 s from the brake module's hold flag (VIDA:
+# 240 s), then the ECM dropped ACC and the brake module let go with nobody on the pedal; the car crept 0.13 m in D before the
+# driver braked. Warn from HOLD_TIMEOUT_WARN_S into any continuous hold at a standstill, louder from HOLD_TIMEOUT_CRITICAL_S.
+HOLD_TIMEOUT_WARN_S = 200.0
+HOLD_TIMEOUT_CRITICAL_S = 235.0
+HOLD_TIMEOUT_EVENT_TYPE = 'volvoHoldTimeout'
+
+
+class HoldTimeoutAlert:
+  """Seconds into the brake module's hold (CarState.brakeHoldActive at a standstill) -> 0 none, 1 warning, 2 critical."""
+  def __init__(self):
+    self.since: float | None = None
+
+  def update(self, t: float, hold: bool, standstill: bool) -> int:
+    if not (hold and standstill):
+      self.since = None
+      return 0
+    if self.since is None:
+      self.since = t
+    held = t - self.since
+    return 2 if held >= HOLD_TIMEOUT_CRITICAL_S else 1 if held >= HOLD_TIMEOUT_WARN_S else 0
+
+
 class TapBrakeAlert:
   """A car-side /dev/shm alert file holding its start in CLOCK_MONOTONIC: active while it exists and is younger than max_age_s
   (an older one is a crashed card's). Also the op-stop and press-gas files."""

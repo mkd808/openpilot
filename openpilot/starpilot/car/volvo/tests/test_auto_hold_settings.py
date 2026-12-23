@@ -60,6 +60,13 @@ def test_its_own_flag_file_off_by_default():
   assert 'brake' in confirmation_question(SimpleNamespace(key=ah.KEY, value='On'))
 
 
+def test_the_text_states_the_hold_limit_and_the_warning():
+  # handoff 0.70: the car's own hold limit (route a4: 251.4 s) and the 200 s alert, on the row and in the On question
+  for text in (ah.DESCRIPTION, confirmation_question(SimpleNamespace(key=ah.KEY, value='On'))):
+    assert '0.4 s' in text and 'ACC main switch' in text and '~4 min (240-250 s)' in text and '200 s' in text
+  assert 'firm' not in ah.DESCRIPTION  # the gate is the brake light, not a pressure threshold
+
+
 def test_standalone_with_alpha_long(flag):
   # no other toggle needed: Alpha Longitudinal on the V40 always has the brake-test permission (param 114)
   o = Owner(v40_params(alpha=True))

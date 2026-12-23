@@ -244,3 +244,34 @@ def test_launch_alert_follows_the_car_sides_file(tmp_path):
   assert not launch.active(100.)
   path.write_text("100.000")
   assert launch.active(100. + LAUNCH_MAX_AGE_S - 0.1) and not launch.active(100. + LAUNCH_MAX_AGE_S + 0.1)
+
+
+# The stock standstill hold's own limit (handoff 0.69 C / 0.70): route a4's 657.86 s hold let go by itself at 909.25 s
+def run_hold(seconds, hold=True, standstill=True, step=0.01):
+  from openpilot.selfdrive.selfdrived.volvo_brake_gap import HoldTimeoutAlert
+  alert, levels = HoldTimeoutAlert(), []
+  for i in range(int(round(seconds / step))):
+    levels.append(alert.update(i * step, hold, standstill))
+  return alert, levels
+
+
+def test_hold_timeout_warns_at_200_s_and_escalates_at_235_s():
+  from openpilot.selfdrive.selfdrived.volvo_brake_gap import HOLD_TIMEOUT_CRITICAL_S, HOLD_TIMEOUT_WARN_S
+  assert (HOLD_TIMEOUT_WARN_S, HOLD_TIMEOUT_CRITICAL_S) == (200.0, 235.0)
+  _, levels = run_hold(251.4)  # a4: the whole hold until the car let go
+  first_warn, first_critical = levels.index(1) * 0.01, levels.index(2) * 0.01
+  assert abs(first_warn - 200.0) < 0.02 and abs(first_critical - 235.0) < 0.02
+  assert set(levels[:19_990]) == {0} and levels[-1] == 2
+
+
+def test_hold_timeout_resets_when_the_hold_ends_or_the_car_moves():
+  alert, _ = run_hold(220.)
+  assert alert.update(220.01, False, True) == 0  # a brake tap, the gas, the shift: the hold is gone
+  assert alert.update(220.02, True, True) == 0  # a new hold counts from zero
+  assert alert.update(420.05, True, True) == 1
+  assert alert.update(420.06, True, False) == 0  # rolling
+
+
+def test_hold_timeout_never_without_a_hold():
+  _, levels = run_hold(300., hold=False)
+  assert set(levels) == {0}

@@ -31,6 +31,7 @@ from openpilot.selfdrive.car.car_events import CarEvents
 from openpilot.selfdrive.locationd.helpers import CalibratedDynamics, PoseCalibrator
 from openpilot.selfdrive.selfdrived.events import Events, ET, Alert, EngagementAlert, Priority as AlertPriority
 from openpilot.selfdrive.selfdrived.bookmarks import BookmarkCounter
+from openpilot.selfdrive.selfdrived.volvo_brake_gap import HOLD_TIMEOUT_EVENT_TYPE, HoldTimeoutAlert
 from openpilot.selfdrive.selfdrived.volvo_brake_gap import (BrakeGapWarning, StopHandoffAlert, HOLD_BRAKE_ALERT_S,
                                                             HOLD_BRAKE_EVENT_TYPE, TAP_BRAKE_EVENT_TYPE, TapBrakeAlert,
                                                             OP_STOP_MAX_AGE_S, PRESS_GAS_EVENT_TYPE, PRESS_GAS_MAX_AGE_S,
@@ -126,6 +127,8 @@ class SelfdriveD:
     volvo_v40_long = self.CP.carFingerprint == VOLVO_CAR.VOLVO_V40 and self.CP.openpilotLongitudinalControl
     self.volvo_brake_gap = BrakeGapWarning() if volvo_v40_long else None
     self.volvo_stop_handoff = StopHandoffAlert() if volvo_v40_long else None
+    # the stock standstill hold's ~240-251 s limit (handoff 0.69 C): any hold, Auto Brake Hold or the driver's own Set
+    self.volvo_hold_timeout = HoldTimeoutAlert() if self.CP.carFingerprint == VOLVO_CAR.VOLVO_V40 else None
     from opendbc.car.volvo.values import CarControllerParams as VolvoCCP
     from openpilot.selfdrive.controls.lib.volvo_resume_shadow import ResumeAssistFlag
     self.volvo_op_braking_flag = ResumeAssistFlag(VolvoCCP.C1_OP_BRAKE_FLAG, alpha_long=volvo_v40_long)  # Alpha Longitudinal core (handoff 0.61)
@@ -1501,6 +1504,22 @@ class SelfdriveD:
       alerts.append(alert)
     else:
       clear_event_types.add(CAM_CANCEL_EVENT_TYPE)
+    hold_timeout = getattr(self, 'volvo_hold_timeout', None)
+    timeout_level = hold_timeout.update(time.monotonic(), CS.brakeHoldActive, CS.standstill) if hold_timeout is not None else 0
+    if timeout_level:
+      # V40 stock hold near the brake module's own limit: it lets go by itself at ~4 min (route a4: 251.4 s, the car crept)
+      if timeout_level == 2:
+        alert = Alert("HOLD THE BRAKE NOW", "Brake hold releases in seconds", log.SelfdriveState.AlertStatus.critical,
+                      log.SelfdriveState.AlertSize.full, AlertPriority.HIGH, car.CarControl.HUDControl.VisualAlert.brakePressed,
+                      log.SelfdriveState.AudibleAlert.warningImmediate, 0.)
+      else:
+        alert = Alert("Brake Hold Ending Soon", "Press the brake: the car lets go at ~4 min",
+                      log.SelfdriveState.AlertStatus.userPrompt, log.SelfdriveState.AlertSize.mid, AlertPriority.MID,
+                      car.CarControl.HUDControl.VisualAlert.none, log.SelfdriveState.AudibleAlert.prompt, 0.)
+      alert.alert_type, alert.event_type = f"volvoHoldTimeout/{'critical' if timeout_level == 2 else 'warning'}", HOLD_TIMEOUT_EVENT_TYPE
+      alerts.append(alert)
+    else:
+      clear_event_types.add(HOLD_TIMEOUT_EVENT_TYPE)
     press_gas = getattr(self, 'volvo_press_gas', None)
     if (press_gas is not None and press_gas.active(time.monotonic()) and
         not driver_going(CS.vEgo, CS.gasPressed)):

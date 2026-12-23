@@ -55,6 +55,7 @@ class CarState(CarStateBase):
     self.c1_c2_hold = False
     self.c1_tko_hold = False  # takeover PoC: OP owns ACC, the camera reports standby (CarControllerParams.C1_OP_TAKEOVER_FLAG)
     self.c1_ecm_dropped_in_hold = False  # the ECM dropped ACC in the takeover's hold: ACC reads off until the hold flags clear
+    self.c1_gear_exit_hold = False  # out of D with the stock standstill hold latched: ACC reads off until the camera drops it
     self.c1_cam_acc_active = False  # the camera's own ACCStatusActive
     self.c1_cam_target = False  # the camera's ACCStatusTracking (0x30 byte 7 bit 0): it has a target (8f, not 8e)
     # The stock CCButtons frame as the CEM sent it (bytes 0-6), so a Resume can carry the same bytes a real press does
@@ -214,6 +215,23 @@ class CarState(CarStateBase):
     if not (self.c1_c2_hold or self.c1_tko_hold):
       self.c1_ecm_dropped_in_hold = False
     acc_active = self.c1_cam_acc_active or ((self.c1_c2_hold or self.c1_tko_hold) and not self.c1_ecm_dropped_in_hold)
+    ret.gearShifter = {
+      0: GearShifter.park,
+      1: GearShifter.reverse,
+      2: GearShifter.neutral,
+      3: GearShifter.drive,
+    }.get(int(cp.vl["TCM0"]["GearShifter"]), GearShifter.unknown)
+    # Out of D with the stock standstill hold latched (Auto Brake Hold or the driver's Set at 0, never OP's takeover/C2 hold):
+    # the car drops ACC itself 0.08-0.48 s later, but on route a4 the gear reached R first in 5 of 6 shifts (D-N-R takes
+    # 32-521 ms) and openpilot, still engaged, showed TAKE CONTROL IMMEDIATELY / Reverse Gear. ACC reads off from the first
+    # non-D frame, so the N frame is a plain disengage and R finds openpilot off; the controller's Cancel releases the hold
+    # (handoff 0.70 G1/G2). The latch ends when the camera drops ACC.
+    stock_hold = self.c1_cam_acc_active and self.c1_brake_hold and ret.vEgoRaw < 0.1 and not (self.c1_c2_hold or self.c1_tko_hold)
+    gear_seen = cp.ts_nanos["TCM0"]["GearShifter"] > 0  # before the first TCM0 the parser's 0 reads as park
+    if stock_hold and gear_seen and ret.gearShifter != GearShifter.drive:
+      self.c1_gear_exit_hold = True
+    if not self.c1_cam_acc_active:
+      self.c1_gear_exit_hold = False
     pressure_bits = bool(cp.vl["PedalandBrake"]["BrakePedalActive2"] or cp.vl["PedalandBrake"]["BrakePedalActive"])
     acc_owns_brake = volvo_c1_acc_owns_brake(brake_status, self.c1_brake_hold, acc_active)
     self.c1_acc_brake_age = 0 if acc_owns_brake else min(self.c1_acc_brake_age + 1, C1_ACC_BRAKE_GRACE_FRAMES + 1)
@@ -223,15 +241,8 @@ class CarState(CarStateBase):
     # 1 the transition around it, not a hold: counting them showed the "brake hold" warning whenever ACC braked.
     ret.brakeHoldActive = self.c1_brake_hold
 
-    ret.gearShifter = {
-      0: GearShifter.park,
-      1: GearShifter.reverse,
-      2: GearShifter.neutral,
-      3: GearShifter.drive,
-    }.get(int(cp.vl["TCM0"]["GearShifter"]), GearShifter.unknown)
-
     ret.cruiseState.available = bool(cp_cam.vl["FSM0"]["ACCStatusOnOff"])
-    ret.cruiseState.enabled = acc_active
+    ret.cruiseState.enabled = acc_active and not self.c1_gear_exit_hold
     ret.cruiseState.speed = cp.vl["ACC"]["SpeedTargetACC"] * CV.KPH_TO_MS
     ret.cruiseState.nonAdaptive = False
     ret.cruiseState.standstill = ret.standstill
