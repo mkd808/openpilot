@@ -54,6 +54,7 @@ class CarState(CarStateBase):
     # with the camera in standby; ACC then counts as active, as OP tells the car (volvo_c1.h VOLVO_C1_C2_MAX_US)
     self.c1_c2_hold = False
     self.c1_tko_hold = False  # takeover PoC: OP owns ACC, the camera reports standby (CarControllerParams.C1_OP_TAKEOVER_FLAG)
+    self.c1_ecm_dropped_in_hold = False  # the ECM dropped ACC in the takeover's hold: ACC reads off until the hold flags clear
     self.c1_cam_acc_active = False  # the camera's own ACCStatusActive
     self.c1_cam_target = False  # the camera's ACCStatusTracking (0x30 byte 7 bit 0): it has a target (8f, not 8e)
     # The stock CCButtons frame as the CEM sent it (bytes 0-6), so a Resume can carry the same bytes a real press does
@@ -203,7 +204,16 @@ class CarState(CarStateBase):
     self.c1_brake_light_frames = [(bool(f["BrakeLight"]), bool(f["BrakeLightInv"])) for f in eucd_all_frames(cp, "wheelspeed0")]
     self.c1_cam_acc_active = bool(cp_cam.vl["FSM0"]["ACCStatusActive"])
     self.c1_cam_target = bool(cp_cam.vl["FSM0"]["ACCStatusTracking"])
-    acc_active = self.c1_cam_acc_active or self.c1_c2_hold or self.c1_tko_hold
+    # The takeover's hold ends when the ECM drops ACC (0x145 byte 7 bits 1-0 no longer 0b11): volvo_c1.h volvo_c1_tko_update
+    # drops the controls on that frame. OP's hold flags only clear when its stage machine catches up (10-190 ms), so ACC read
+    # active and selfdrived saw the panda's refusal first: TAKE CONTROL IMMEDIATELY / Controls Mismatch at a standstill
+    # (routes 8f 139.0, 92 175.7, 94 47.1, 9d 70.2). ACC reads off from that same 0x145 now, a plain pcmDisable. Only in the
+    # takeover, as in the panda: the C2 hold alone doesn't follow the ECM.
+    if self.c1_tko_hold and any((int(f["Byte_7"]) & 0x3) != 0x3 for f in eucd_all_frames(cp, "ECM3")):
+      self.c1_ecm_dropped_in_hold = True
+    if not (self.c1_c2_hold or self.c1_tko_hold):
+      self.c1_ecm_dropped_in_hold = False
+    acc_active = self.c1_cam_acc_active or ((self.c1_c2_hold or self.c1_tko_hold) and not self.c1_ecm_dropped_in_hold)
     pressure_bits = bool(cp.vl["PedalandBrake"]["BrakePedalActive2"] or cp.vl["PedalandBrake"]["BrakePedalActive"])
     acc_owns_brake = volvo_c1_acc_owns_brake(brake_status, self.c1_brake_hold, acc_active)
     self.c1_acc_brake_age = 0 if acc_owns_brake else min(self.c1_acc_brake_age + 1, C1_ACC_BRAKE_GRACE_FRAMES + 1)
