@@ -7,7 +7,8 @@ Alpha Longitudinal), `cdde4902aa` (firmware objects `DEV-1da84b82-Pf38f504f-DEBU
 `d3a9d86030` (V60/EUCD files and the Volvo FW query back to upstream 7.1.4), `ee67e5418e` (C1 200 s hold-cap tests, the
 unused WIP DBC removed), `47df7e3810` (the device-local NVMe workaround removed), `540afaf4cc` (the ECM drop in OP's takeover
 hold reads ACC off at once) and `45732dfa5f` (firmware objects **`DEV-540afaf4-Pf38f504f-DEBUG`, panda signature
-`16da275f0fd53d18`**, built on the device).
+`16da275f0fd53d18`**, built on the device), and §0.70: `49eeaf4269` (route a4 polish, Python only: a clean disengage out of the
+stock hold on a shift out of D, the 200 s hold-timeout alert, the C1 engagement blend and Fix C; §2.5).
 **Base: StarPilot `stable` 7.1.4 (`b30674c9d9`)**, merged as `7487342ab1` (from 7.1.2 `38d83cf8bb`). Rebuilt on the device: firmware
 `14ac29f66c` (`DEV-7487342a-Pf38f504f-DEBUG`, signature `5e632bd2246765f3`; superseded by `45732dfa5f` above, the comma three
 flashes `panda.bin.signed`) and pandad +
@@ -25,7 +26,7 @@ reviewer will ask about. It shows where the design follows them and where it doe
 | Setting | Default | What it does |
 |---|---|---|
 | **Alpha Longitudinal** (developer panel / vehicle page) | Off | On the V40, this one switch turns on the whole validated longitudinal set (§3). It also selects panda safety param **114** at car start. Its description and confirmation dialog spell out the AEB scope (`vehicle_settings.ALPHA_LONG_WARNING`). |
-| **Auto Brake Hold (alpha)** (vehicle page, parked only) | Off | Standalone. In D, with ACC in standby and the foot on the brake for 0.4 s, OP presses Set once per stop so the car's own brake hold latches. The gas ends it (OP's own Cancel follows within 0.2 s), and so does a brake tap. It re-arms only above 1.5 km/h. |
+| **Auto Brake Hold (alpha)** (vehicle page, parked only) | Off | Standalone. In D, with ACC in standby and the foot on the brake for 0.4 s, OP presses Set once per stop so the car's own brake hold latches. The gas ends it (OP's own Cancel follows within 0.2 s), and so does a brake tap. It re-arms only above 1.5 km/h. The car's own hold limit (~4 min, 240–250 s) and the 200 s warning are in its description and confirmation (§2.5). The car declines some presses (route a4: 9 of 34 latched; also 3 of 6 of the driver's own standstill Sets). |
 | Always On Lateral | (StarPilot) | AOL keeps working at params 18/50/114/178 (`aol_policy.h`, `test_aol.py`). The C1 steering underneath it is fixed in this PR (§2.4). |
 
 Removed from the UI in this PR: 9 per-feature V40 rows (OP Braking, OP Braking for stops, OP stops and holds, Hands-off stop and
@@ -103,6 +104,26 @@ go, Green-light Resume, Pull-away, Stop-sign 2 s shadow, Commanded stop, Resume 
   Temporarily Unavailable" and keeps the latch (`volvo/aol.py temporary_restriction`). With openpilot engaged it is the stock
   `steerTempUnavailable` soft disable.
 
+### 2.5 Route a4 polish (§0.69/§0.70, `49eeaf4269`, Python only)
+- **Out of D with the stock standstill hold latched** (Auto Brake Hold or the driver's own Set at 0). The car drops ACC
+  itself 0.08–0.48 s after D, but on route a4 the gear reached R first in 5 of 6 shifts (D–N–R takes 32–521 ms). openpilot, still
+  engaged through pcmCruise, showed TAKE CONTROL IMMEDIATELY / Reverse Gear.
+  - **G1, CarState:** `cruiseState.enabled` reads off from the first non-D TCM0 frame (only with the camera's ACC active, the
+    brake module's hold, 0 km/h, TCM0 seen, never OP's takeover/C2 hold) until the camera drops ACC. The N frame is a plain
+    `pcmDisable` (USER_DISABLE beats wrongGear's soft disable), and R finds openpilot off.
+  - **G2, CarController `_c1_gear_exit`:** a stock Cancel at most 0.2 s, until the camera drops ACC, so the car lets go at once.
+  - Reading ACC off while the ECM is still engaged is the safe direction: controlsMismatch is the opposite one.
+- **Hold timeout (selfdrived, `volvo_brake_gap.HoldTimeoutAlert`):** "Brake Hold Ending Soon" from 200 s into any V40 standstill
+  hold (`brakeHoldActive`), and "HOLD THE BRAKE NOW" (critical) from 235 s. On route a4 a hold let go by itself at 251.4 s with
+  nobody on the pedal, and the car crept 0.13 m in D.
+- **L1, engagement blend (`_c1_engage_blend`):** for 0.8 s after OP starts steering, the command goes in a straight line from
+  the measured angle to the controller's. On route a4 at 1016.0 s the model's whole step went out at once; the PSCM's own torque
+  ramp moved the wheel 0.28 s later (steady rack lag 250–300 ms), and the car swung 0.25 m past the lane centre. The blend
+  only moves the command toward the measured angle, and the rate limit and Fix A apply after it.
+- **L2, Fix C (`_c1_center_gate`):** after lateral drops with the brake pressed (AOL's brake pause, OP's brake disengage), it
+  comes back only once the wheel is within 35°. On a4 the pauses began near straight and AOL re-engaged mid-turn at −134/−190/
+  −308°. Until then OP sends direction 0, which Fix B doesn't count.
+
 ## 3. What is validated on the car
 
 | Behaviour | Evidence |
@@ -120,6 +141,7 @@ go, Green-light Resume, Pull-away, Stop-sign 2 s shadow, Commanded stop, Resume 
 | **Rack-refusal fault (Fix B)** | **Replay only.** One fault per real PSCM lockout (17 in the fleet), none anywhere else (a3 311.6 s: OP's own recovery with the rack fine, no fault). |
 | **23-route health sweep, 8d–a3 (140 min, §0.66)** | 0 control-process tracebacks, 0 panda faults / heartbeat losses / rx-check failures, `aolSafetyWire` 10.0 Hz on every route (0 windows < 9.5 Hz), 0 ECM `f9` lockouts, 0 `canError`/`relayMalfunction`/`steerUnavailable`/`accFaulted`. Every mid-drive alert and every refused frame is classified in §0.66. The open V40 hold-end mismatch is fixed in §0.67 (next row); the upstream AOL timing item stays (§6). |
 | **ECM drop in OP's takeover hold → plain pcmDisable (§0.67, `540afaf4cc`)** | **Replay only.** The real CarState on the logged CAN of all 7 such drops in 8d–a3 (8f, 92, 93, 94, 99, 9d, 9e): ACC reads off in the drop's own CAN batch (+0 ms), 39–91 ms before the first native refusal reaches selfdrived. The 4 that showed TAKE CONTROL / Controls Mismatch (8f, 92, 94, 9d) had ACC reading on for ~1.04–1.10 s; the 3 clean ones already read off before the refusal. In the other 27 takeover windows the ECM never read not-engaged. selfdrived itself is not replayed (it can't import on the Mac), so this is a timing argument; it needs one OP stop ended by the brake on the car. |
+| **Route a4 polish (§0.70, `49eeaf4269`)** | **Replay only.** Route a4 through the real CarState/CarController/`volvo_c1.h` (`r70/rp70.py`): all 6 latched D→R shifts read ACC off on the first N frame and at every R frame, the route is otherwise unchanged (R shifts in standby, hold exits in D, the 251 s timeout); the timeout alert at +200/+235 s; 11 596 steering frames, 0 blocked; Fix C holds the 3 mid-turn resumes 5.1–6.4 s and lets the straight ones through. The blend is open loop (the car's response needs a drive). `test_c1_r70.py` 22 tests, each fix with a test that fails without it. |
 | **Upstream V60 / SPA ports intact (§0.67)** | The V60/EUCD files are byte-identical to `b30674c9d9`, and `brand_query_only` and upstream's guard test are back. Volvo opendbc suites: 51 failures/errors → **2** (`test_tx_hook_on_wrong_safety_mode` ×2, which also fail on pure 7.1.4). |
 
 ## 4. Safety invariants enforced by the panda (`volvo_c1.h`, unchanged from `d07c581bf7`)
