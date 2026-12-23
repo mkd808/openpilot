@@ -3,9 +3,14 @@
 Branch `mkd808/openpilot:c1v40noaeb`. Cleanup commits: `6cecc6f282` (byte-5 pre-fill removed), `1da84b82cb` (flags folded into
 Alpha Longitudinal), `cdde4902aa` (firmware objects `DEV-1da84b82-Pf38f504f-DEBUG`, panda signature `082185c96abe5cc7`),
 `d58f5f0cd0` + `5484c394a4` (Resume Assist with the E4 stop-and-go gates, Python only), `884a3da320` (C1 lateral kept legal for
-`volvo_c1.h` on fast hand unwinds, the PSCM rack-refusal fault, the deepen 50 Hz bridge; Python only, §0.65).
+`volvo_c1.h` on fast hand unwinds, the PSCM rack-refusal fault, the deepen 50 Hz bridge; Python only, §0.65), and §0.67:
+`d3a9d86030` (V60/EUCD files and the Volvo FW query back to upstream 7.1.4), `ee67e5418e` (C1 200 s hold-cap tests, the
+unused WIP DBC removed), `47df7e3810` (the device-local NVMe workaround removed), `540afaf4cc` (the ECM drop in OP's takeover
+hold reads ACC off at once) and `45732dfa5f` (firmware objects **`DEV-540afaf4-Pf38f504f-DEBUG`, panda signature
+`16da275f0fd53d18`**, built on the device).
 **Base: StarPilot `stable` 7.1.4 (`b30674c9d9`)**, merged as `7487342ab1` (from 7.1.2 `38d83cf8bb`). Rebuilt on the device: firmware
-`14ac29f66c` (`DEV-7487342a-Pf38f504f-DEBUG`; the comma three flashes `panda.bin.signed`, signature `5e632bd2246765f3`) and pandad +
+`14ac29f66c` (`DEV-7487342a-Pf38f504f-DEBUG`, signature `5e632bd2246765f3`; superseded by `45732dfa5f` above, the comma three
+flashes `panda.bin.signed`) and pandad +
 `libpanda`/`libcereal`/`libcommon` `3768333f5e` (pandad sha256 `b7052a89…`).
 Running on the development car (2017 Volvo V40, C1 platform) since 2026-12-21. The engineering log is
 `v40_c1v40_handoff.md` (§ numbers below refer to it).
@@ -21,7 +26,6 @@ reviewer will ask about. It shows where the design follows them and where it doe
 |---|---|---|
 | **Alpha Longitudinal** (developer panel / vehicle page) | Off | On the V40, this one switch turns on the whole validated longitudinal set (§3). It also selects panda safety param **114** at car start. Its description and confirmation dialog spell out the AEB scope (`vehicle_settings.ALPHA_LONG_WARNING`). |
 | **Auto Brake Hold (alpha)** (vehicle page, parked only) | Off | Standalone. In D, with ACC in standby and the foot on the brake for 0.4 s, OP presses Set once per stop so the car's own brake hold latches. The gas ends it (OP's own Cancel follows within 0.2 s), and so does a brake tap. It re-arms only above 1.5 km/h. |
-| **Record drives to NVMe** (vehicle page) | — | Unrelated storage switch, unchanged. |
 | Always On Lateral | (StarPilot) | AOL keeps working at params 18/50/114/178 (`aol_policy.h`, `test_aol.py`). The C1 steering underneath it is fixed in this PR (§2.4). |
 
 Removed from the UI in this PR: 9 per-feature V40 rows (OP Braking, OP Braking for stops, OP stops and holds, Hands-off stop and
@@ -114,7 +118,9 @@ go, Green-light Resume, Pull-away, Stop-sign 2 s shadow, Commanded stop, Resume 
 | **Resume Assist (E4)** | **Replay only, not yet driven with E4** (see the summary below). |
 | **C1 lateral never blocked by the panda (Fix A)** | **Replay only.** The logged drives open loop through the real `volvo_c1.h` (libsafety), 58 routes 5d–a3: the old controller reproduces the logged blocks exactly (a3: 80 + 77 at 372.15–373.73 / 430.81–432.33 s), 1531 in all; the new one blocks **0** (0 steering frames also with the panda seeing the wheel 25 ms ahead of OP). **Not yet driven:** a closed-loop hand unwind can still upset the PSCM some other way (driver torque against the command), which needs a lot test. |
 | **Rack-refusal fault (Fix B)** | **Replay only.** One fault per real PSCM lockout (17 in the fleet), none anywhere else (a3 311.6 s: OP's own recovery with the rack fine, no fault). |
-| **23-route health sweep, 8d–a3 (140 min, §0.66)** | 0 control-process tracebacks, 0 panda faults / heartbeat losses / rx-check failures, `aolSafetyWire` 10.0 Hz on every route (0 windows < 9.5 Hz), 0 ECM `f9` lockouts, 0 `canError`/`relayMalfunction`/`steerUnavailable`/`accFaulted`. Every mid-drive alert and every refused frame is classified in §0.66. Two open V40 items remain (§7 item 5 and §6). |
+| **23-route health sweep, 8d–a3 (140 min, §0.66)** | 0 control-process tracebacks, 0 panda faults / heartbeat losses / rx-check failures, `aolSafetyWire` 10.0 Hz on every route (0 windows < 9.5 Hz), 0 ECM `f9` lockouts, 0 `canError`/`relayMalfunction`/`steerUnavailable`/`accFaulted`. Every mid-drive alert and every refused frame is classified in §0.66. The open V40 hold-end mismatch is fixed in §0.67 (next row); the upstream AOL timing item stays (§6). |
+| **ECM drop in OP's takeover hold → plain pcmDisable (§0.67, `540afaf4cc`)** | **Replay only.** The real CarState on the logged CAN of all 7 such drops in 8d–a3 (8f, 92, 93, 94, 99, 9d, 9e): ACC reads off in the drop's own CAN batch (+0 ms), 39–91 ms before the first native refusal reaches selfdrived. The 4 that showed TAKE CONTROL / Controls Mismatch (8f, 92, 94, 9d) had ACC reading on for ~1.04–1.10 s; the 3 clean ones already read off before the refusal. In the other 27 takeover windows the ECM never read not-engaged. selfdrived itself is not replayed (it can't import on the Mac), so this is a timing argument; it needs one OP stop ended by the brake on the car. |
+| **Upstream V60 / SPA ports intact (§0.67)** | The V60/EUCD files are byte-identical to `b30674c9d9`, and `brand_query_only` and upstream's guard test are back. Volvo opendbc suites: 51 failures/errors → **2** (`test_tx_hook_on_wrong_safety_mode` ×2, which also fail on pure 7.1.4). |
 
 ## 4. Safety invariants enforced by the panda (`volvo_c1.h`, unchanged from `d07c581bf7`)
 
@@ -237,31 +243,8 @@ when this can happen (§4).
    at red lights with crossing traffic), and Auto Brake Hold on a closed lot.
 3. Decide whether the dormant dev hooks (§2.3) are deleted or kept behind a developer-only build flag.
 4. Split the PR: panda safety mode, car port, then UI. Keep `PR_SPEC.md` out of the upstream diff.
-5. **Found by the §0.66 sweep, must be done before the PR:**
-   - **The branch breaks upstream's V60 (EUCD) and SPA (CMA) ports.** `eucd_can.py`, `eucd_carcontroller.py`,
-     `eucd_carstate.py`, `eucd_params.py`, `eucd_full_stop.py`, `volvo_eucd.h` and `volvo_eucd_aol.h`, plus 3 EUCD test files,
-     still carry this fork's pre-7.1.0 V60 work. Upstream 7.1.4 moved on: its V60 DBC no longer has `wheelspeed1`, so
-     `CarStateEUCD` can't even build its parser. 42 V60/SPA test failures on this branch vs 2 on pure 7.1.4 (and those 2,
-     `test_tx_hook_on_wrong_safety_mode`, fail on both).
-     - **Proposed:** restore those files to `b30674c9d9`. Keep this branch's V40-specific edits to `test_cma.py` and
-       `test_normal_discovery.py`. C1 imports only `LongMode` and `eucd_all_frames` from them, and both are identical upstream.
-     - **Checked in a scratch worktree:** the Volvo suites go from 51 failures/errors to 4, all known.
-       Patch: `v40_scripts/r66/pr_hygiene_v60_restore.patch`.
-     - `volvo_eucd.h` is compiled into the panda image, so this needs a firmware rebuild (§0.63 procedure), a new signature
-       and a flash.
-   - **Restore `brand_query_only=True` on the Volvo FW query** (`values.py FW_QUERY_CONFIG`). This branch dropped it, so
-     Volvo's `22f1a2` request joins the all-brand fallback for every car and a `0x7e8` reply matches "volvo". This branch also
-     deleted upstream's guard test `test_v60_firmware_request_cannot_enter_all_brand_fallback`. The V40 fingerprints from
-     CAN (a3: `source 0`), and with the flag back, upstream's test, `test_fw_fingerprint` and every V40 test pass.
-   - **Update 2 stale C1 safety tests:** `test_volvo_c1_long.py ::TestVolvoC1Hold/TestVolvoC1C3::test_the_hold_times_out`
-     assert the old 60 s hold cap, but `VOLVO_C1_C2_MAX_US` is 200 s on purpose.
-   - **Drop `opendbc/dbc/WIPvolvo_v40_2017.dbc`** (394 lines, referenced nowhere).
-   - **Keep fork-local device work out of the PR:** `system/manager/process.py`'s loggerd/navtilesd restart and
-     `tools/volvo_c1/nvme_guard.py` + the "Record drives to NVMe" row are a workaround for this one comma three's failing
-     NVMe, and they change behaviour for every car.
-   - **Open V40 item: an ECM drop in OP's own standstill hold → "TAKE CONTROL IMMEDIATELY / Controls Mismatch".**
-     4 of the 7 holds the ECM dropped in 8d–a3 (8f 139.0, 92 175.7, 94 47.1, 9d 70.2; the last on 9d). The panda drops
-     controls on the ECM frame 10 ms before OP's carState stops reporting the hold as ACC active (the C2/takeover hold keeps
-     `cruiseState.enabled` True), so selfdrived sees a native mismatch instead of a `pcmDisable`. Already noted as B2
-     (§0.4x); not fixed. Proposed: end the C2/takeover hold reporting in CarState on the ECM's own drop (0x145 b7 `fe`), so
-     the same frame shows cruise disabled. Not exercised since 9d (no OP holds on 9e–a3).
+5. **Found by the §0.66 sweep: done in §0.67.** V60/EUCD files and `brand_query_only` restored to upstream (`d3a9d86030`;
+   firmware rebuilt, `45732dfa5f`). The 2 C1 hold-cap tests are at 200 s and the unused `WIPvolvo_v40_2017.dbc` is gone
+   (`ee67e5418e`). The NVMe workaround is out of the branch (`47df7e3810`; `process.py` = upstream, no vehicle-page row). The
+   ECM drop in OP's takeover hold reads ACC off at once (`540afaf4cc`, replay above). **Still to do on the car:** one OP stop
+   ended by the brake (expect a plain disengage, no TAKE CONTROL / Controls Mismatch).
