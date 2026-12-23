@@ -7,7 +7,7 @@ import pytest
 
 from opendbc.car.volvo.interface import CarInterface
 from opendbc.car.volvo.values import CAR
-from openpilot.starpilot.car.volvo import auto_hold_settings, nvme_storage_settings, vehicle_settings
+from openpilot.starpilot.car.volvo import auto_hold_settings, vehicle_settings
 from openpilot.starpilot.ui.vehicle_bool import VEHICLE_BOOL_KEYS, confirmation_question
 
 try:  # libparams_c is built for the device; on a dev machine without it only the registry test runs
@@ -18,7 +18,7 @@ except (OSError, ImportError):  # also msgq on a dev machine
   Params = None
 needs_params = pytest.mark.skipif(Params is None, reason="libparams_c / msgq not built")
 
-FLAG_TOGGLES = [m for m in vehicle_settings.MODULES if m is not nvme_storage_settings]
+FLAG_TOGGLES = list(vehicle_settings.MODULES)
 
 
 def v40_params(alpha: bool):
@@ -53,7 +53,7 @@ def vehicle_rows(owner, current):
 
 def test_registry_keys_and_questions():
   # handoff 0.61: the longitudinal / stop-and-go rows are gone (the Alpha Longitudinal core); Auto Brake Hold stays standalone
-  assert vehicle_settings.KEYS == {'VolvoC1AutoHold', 'VolvoNvmeStorage'}
+  assert vehicle_settings.KEYS == {'VolvoC1AutoHold'}
   assert vehicle_settings.KEYS <= VEHICLE_BOOL_KEYS
   for key in vehicle_settings.KEYS:
     on = confirmation_question(SimpleNamespace(key=key, value='On'))

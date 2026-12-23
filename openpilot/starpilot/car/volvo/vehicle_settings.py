@@ -4,13 +4,12 @@ FeatureSettingsOwner._apply and vehicle_bool).
 
 Handoff 0.61: the validated longitudinal / stop-and-go behaviour has no rows of its own any more; it is the Alpha Longitudinal
 core (CarControllerParams.C1_ALPHA_LONG_CORE), explained by ALPHA_LONG_WARNING on the Alpha Longitudinal toggle. What is left
-here is the standalone Auto Brake Hold and the NVMe recording switch."""
+here is the standalone Auto Brake Hold."""
 
-from openpilot.starpilot.car.volvo import auto_hold_settings, nvme_storage_settings
+from openpilot.starpilot.car.volvo import auto_hold_settings
 
 MODULES = (
   auto_hold_settings,
-  nvme_storage_settings,
 )
 BY_KEY = {module.KEY: module for module in MODULES}
 KEYS = frozenset(BY_KEY)
@@ -31,10 +30,6 @@ QUESTIONS = {
     "for you so the car's brake hold holds you. Press the gas or tap the brake to leave it; it comes back only after the " +
     "car has moved. Always be ready to brake.",
     "Turn off Auto Brake Hold? You press Set yourself at a stop again."),
-  nvme_storage_settings.KEY: (
-    "Record drives to the NVMe drive after the next reboot? If openpilot then reports loggerd not running " +
-    "or won't engage right after going onroad, turn this off again.",
-    "Record drives to internal storage after the next reboot? Drives on the NVMe drive stay on it."),
 }
 
 
