@@ -40,6 +40,9 @@ go, Green-light Resume, Pull-away, Stop-sign 2 s shadow, Commanded stop, Resume 
   speed (0x150), steering-wheel buttons (0x10). **CVM / City Safety (0x260) is a separate module on bus 0. Nothing here touches it.**
 - **Bus 2 (forward camera, "FSM"):** ACC status 0x30, accel request + hydraulic brake flags A/B + stopping bit 0x160, ACC mode /
   traction / SpeedTarget 0x280, lead 0x270, 0x355.
+- **Bus 1 (ESR radar, NOT on the comma harness):** the Delphi ESR tracks (0x500–0x535) run on a bus the panda neither reads nor
+  forwards (`volvo_c1.h` touches only bus 0 + bus 2). The ECM/camera read lead range off it directly — OP cannot see or spoof it
+  from a single panda (see §6).
 - **Panda (harness relay, `opendbc/safety/modes/volvo_c1.h`):** forwards both ways. It replaces the camera's 0x160/0x280 with
   OP's only inside the numeric envelopes in §4, keeps the camera's masked copies, and relays 0x1B0 / buttons inside short windows.
 
@@ -245,6 +248,13 @@ when this can happen (§4).
 - **Other C1 behaviour OP has to live with:**
   - The camera ignores OP's Cancel while moving at speed. The takeover arms only in the low-speed scope.
   - The ECM drops ACC if OP takes over while the camera tracks a target (route 7c/9d/9e family). F2 gates this.
+  - **The ECM reads lead presence directly off the ESR radar (bus 1), which the comma harness does not reach (§2.1).** So a
+    **solo no-lead takeover** (camera standby, `0x30 = 8a`, no target) cannot be kept alive from bus 0/2: the ECM drops ACC
+    cleanly at **~16–20 km/h** (route a5 441.30 / 499.10: `0x145` byte 7 `ff → fe`), which B2 turns into a plain `pcmDisable`
+    (0 Controls Mismatch), and OP hands back to the driver. A **lead-following stop** (a real car ahead, any approach speed) is
+    held by the ECM/camera off its own radar all the way to **0.0 km/h** (route a5 red light: `b7 = ff` through 16 → 0, 43.8 s
+    hold). The only software lever would be injecting a fake ESR track on bus 1 — a second-panda bus-1 spoof, out of scope for
+    this PR (§0.72; refuted that a bus-0 `0x270` spoof could substitute — the ECM held to 0 with idle `0x270`).
   - The camera stock-cancels its own no-target holds (§0.43 B). The camera-cancel alert covers it.
   - Engine-only decel tops out at −0.35 … −0.57 m/s².
   - Rare single-frame `commIssue` blips after ~27 ms carState gaps (9a, 9f). They never disengaged OP while engaged.
