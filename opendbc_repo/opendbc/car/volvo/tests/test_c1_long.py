@@ -214,14 +214,12 @@ class Drive:
     self.c2_hold = cs.c1_c2_hold
     self.tko_hold = cs.c1_tko_hold
     long_sends = self.long_sends = [(a, d, b) for a, d, b in sends if a in (FSM2, FSM4)]
-    for msg in long_sends:
-      assert lib.safety_tx_hook(packet(msg)), msg
     self.cancels = [(a, d, b) for a, d, b in sends if a == BUTTONS]
-    for msg in self.cancels:
-      assert lib.safety_tx_hook(packet(msg)), msg
     self.relays = [(a, d, b) for a, d, b in sends if a in (BRAKE_MSGS, FSM0_ID, 0x2C5, 0x2B5, 0x145, FSM3_ID, FSM5_ID)]
     self.refused = []  # strict=False: the panda's refusals recorded instead of failing the step
-    for msg in self.relays:
+    # when the ECM drops ACC the panda drops the controls, so OP's long/cancel tx on that same frame is refused too
+    # (route a5 441/499: longActive fell one frame after the drop) - record it under strict=False, as for the relays
+    for msg in long_sends + self.cancels + self.relays:
       if not lib.safety_tx_hook(packet(msg)):
         assert not strict, msg
         self.refused.append(msg)

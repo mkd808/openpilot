@@ -197,3 +197,50 @@ def test_no_launch_mark_without_a_launch(takeover_flags, monkeypatch):
     tko.step(cam="standby", v=0., ecm3=ECM3_ENG, hold=True, accel=-0.4, stop_braking=True)
   assert not tko.drive.cc.c1_launch_mark
   assert not any(p == CCP.C1_LAUNCH_FILE for p, _ in files)
+
+
+# Route a5 (handoff 0.71.2/0.72): the takeover-end-reason mislabel. At 441.30/499.10 the ECM dropped ACC itself at ~16 km/h on
+# a solo no-lead takeover (0x145 byte 7 ff->fe); OP's own braking had already raised 0x1B0 BrakePress0 above the ~75-100
+# BrakePedalActive threshold, so brakePressed tripped ~4 ms later with the brake light OFF the whole time. The end reason must
+# name the ECM drop, not "brake" (it was no pedal). A genuine pedal lights 0x0F5 and still logs "brake".
+ECM3_TKO_DROPPED = bytes.fromhex("a11068fc8dea51fe")  # 0x145 byte 7 fe: engaged bits (1-0) cleared, main on (byte 0 a1)
+
+
+def tko_to_moving_standby(tko):
+  """A solo takeover that has gone to standby while still moving (route a5: ~16-22 km/h, camera standby, ECM engaged, braking)."""
+  cc = tko.drive.cc
+  for _ in range(100):
+    tko.step(v=30.)  # the camera active: the templates
+  for _ in range(40):
+    tko.step(v=6., accel=-1.5, stop_braking=True, stop_decel=1.5)  # OP's stop below 25 km/h: stage >=1, camera still active
+  assert cc.c1_fs_stage >= 1 and cc.c1_tko_scoped
+  for _ in range(20):
+    tko.step(cam="standby", v=6., accel=-1.5, stop_braking=True, stop_decel=1.5)  # the camera cancelled to standby
+  assert cc.c1_tko_standby and lib.get_controls_allowed()
+
+
+def test_tko_end_reason_ecm_self_drop_not_mislabelled_brake(takeover_flags, monkeypatch):
+  logs = logs_of(monkeypatch)
+  tko = Tko()
+  cc = tko.drive.cc
+  tko_to_moving_standby(tko)
+  # the ECM drops ACC (byte 7 fe) while OP is braking; brakePressed trips off OP's own pressure, brake light OFF (route a5).
+  # strict=False: once the ECM drops ACC the panda drops the controls, so OP's long tx on this frame is refused (route a5:
+  # longActive fell 14 ms after the drop) - the expected safetyTxBlocked, not a safety failure.
+  tko.step(cam="standby", v=4., accel=-1.5, stop_braking=True, stop_decel=1.5, ecm3=ECM3_TKO_DROPPED, brake=True,
+           brake_light=False, strict=False)
+  assert not cc.c1_tko_scoped  # the takeover still ends (same frame as before)
+  assert any("volvo_c1_tko end (the ECM dropped ACC)" in m for m in logs), logs
+  assert not any("volvo_c1_tko end (brake)" in m for m in logs), logs
+
+
+def test_tko_end_reason_real_driver_brake_still_brake(takeover_flags, monkeypatch):
+  # a genuine pedal lights 0x0F5 (routes 269/391); the ECM stays engaged this frame -> it is correctly a "brake" end
+  logs = logs_of(monkeypatch)
+  tko = Tko()
+  cc = tko.drive.cc
+  tko_to_moving_standby(tko)
+  tko.step(cam="standby", v=4., accel=-1.5, stop_braking=True, stop_decel=1.5, ecm3=ECM3_ENG, brake=True, brake_light=True)
+  assert not cc.c1_tko_scoped
+  assert any("volvo_c1_tko end (brake)" in m for m in logs), logs
+  assert not any("volvo_c1_tko end (the ECM dropped ACC)" in m for m in logs), logs

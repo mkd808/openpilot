@@ -2129,11 +2129,19 @@ class CarController(CarControllerBase):
     elif self.c1_tko_scoped:
       standby = self.c1_tko_standby
       tpl_old = self.c1_tpl_frame is None or self.frame - self.c1_tpl_frame > CCP.C1_TKO_TPL_MAX_FRAMES
-      why = ("gas" if CS.out.gasPressed else "brake" if CS.out.brakePressed else "disengaged" if not CC.longActive else
+      # A genuine driver brake lights the brake light (0x0F5); OP's own takeover braking only raises 0x1B0 BrakePress0, which
+      # trips brakePressed (a ~75-100 pressure threshold, not a switch) as a SIDE-EFFECT once the ECM drops ACC and the accel
+      # grace ends (route a5 441.30/499.10: ECM 0x145 b7 ff->fe, then brakePressed 4 ms later, brake light OFF the whole time).
+      # So a brakePressed with the light off is not a pedal: attribute it to the real cause (the ECM drop) first, and only call
+      # it "brake" when the light confirms a pedal. The end frames are unchanged (brakePressed still ends the takeover either
+      # way, via the ECM-drop reason or the trailing brake fallback) - this is a logging accuracy fix only (handoff 0.71.2).
+      driver_brake = CS.out.brakePressed and bool(getattr(CS, "c1_brake_light", False))
+      why = ("gas" if CS.out.gasPressed else "brake" if driver_brake else "disengaged" if not CC.longActive else
              "resynced: the camera is back" if standby and cam_active else
              "the stop ended before the camera's standby" if not standby and self.c1_fs_stage == 0 and
              CS.out.vEgo > CCP.C1_SCOPED_EXIT_SPEED else
              "the ECM dropped ACC" if not self.c1_ecm_engaged else
+             "brake" if CS.out.brakePressed else  # ECM still engaged, no brake light: a bare pressure trip, still end as before
              "no resync by the takeover's top speed" if standby and CS.out.vEgo > CCP.C1_TKO_MAX_SPEED else
              "template age" if standby and tpl_old else None)
       if why is not None:
