@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 430" role="img" aria-label="Control loop and tuning leverage">
+    <defs>
+      <marker id="f4" markerWidth="9" markerHeight="9" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#15181d"/></marker>
+      <marker id="f4r" markerWidth="9" markerHeight="9" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#9a3412"/></marker>
+    </defs>
+    <!-- stage boxes -->
+    <g>
+      <rect x="20" y="60" width="150" height="86" rx="10" fill="#eef3fb" stroke="#1551b5"/>
+      <text x="95" y="86" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica,Arial,sans-serif" font-size="13" font-weight="700" fill="#1551b5">Vision / modeld</text>
+      <text x="95" y="106" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.5" fill="#5a6472">20 Hz · DT_MDL</text>
+      <text x="95" y="124" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#5a6472">raw x,v,a(t)</text>
+      <text x="95" y="139" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#5a6472">0..10 s plan</text>
+
+      <rect x="200" y="60" width="160" height="86" rx="10" fill="#edf7f1" stroke="#0a7c54"/>
+      <text x="280" y="86" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica,Arial,sans-serif" font-size="13" font-weight="700" fill="#0a7c54">Planner / MPC</text>
+      <text x="280" y="106" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.5" fill="#5a6472">20 Hz · N=12</text>
+      <text x="280" y="124" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#5a6472">a_target, curvature</text>
+      <text x="280" y="139" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#5a6472">T_FOLLOW · jerk</text>
+
+      <rect x="390" y="60" width="170" height="86" rx="10" fill="#fff" stroke="#15181d"/>
+      <text x="475" y="86" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica,Arial,sans-serif" font-size="13" font-weight="700" fill="#15181d">controlsd</text>
+      <text x="475" y="106" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.5" fill="#5a6472">100 Hz · DT_CTRL</text>
+      <text x="475" y="124" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#5a6472">delay look-ahead</text>
+      <text x="475" y="139" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#5a6472">clip_curvature · ki</text>
+
+      <rect x="590" y="60" width="150" height="86" rx="10" fill="#fff" stroke="#15181d"/>
+      <text x="665" y="86" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica,Arial,sans-serif" font-size="13" font-weight="700" fill="#15181d">car layer</text>
+      <text x="665" y="106" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.5" fill="#5a6472">50 Hz FSM1</text>
+      <text x="665" y="124" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#5a6472">ANGLE_DELTA table</text>
+      <text x="665" y="139" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#5a6472">checksum</text>
+
+      <rect x="760" y="60" width="100" height="86" rx="10" fill="#fff4ec" stroke="#9a3412"/>
+      <text x="810" y="86" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica,Arial,sans-serif" font-size="12.5" font-weight="700" fill="#9a3412">panda</text>
+      <text x="810" y="106" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#5a6472">C rate law</text>
+      <text x="810" y="124" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#5a6472">envelope</text>
+      <text x="810" y="139" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#5a6472">±455 cnt</text>
+    </g>
+    <!-- forward arrows -->
+    <g stroke="#15181d" stroke-width="2">
+      <line x1="170" y1="103" x2="198" y2="103" marker-end="url(#f4)"/>
+      <line x1="360" y1="103" x2="388" y2="103" marker-end="url(#f4)"/>
+      <line x1="560" y1="103" x2="588" y2="103" marker-end="url(#f4)"/>
+      <line x1="740" y1="103" x2="758" y2="103" marker-end="url(#f4)"/>
+    </g>
+    <text x="810" y="175" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#9a3412">→ V40 EPS / ECM</text>
+    <!-- tuning leverage lane -->
+    <rect x="20" y="210" width="840" height="150" rx="10" fill="#f7f8fa" stroke="#d8dde5"/>
+    <text x="34" y="232" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica,Arial,sans-serif" font-size="12.5" font-weight="700" fill="#15181d">Tuning leverage — which knob acts at which stage</text>
+    <g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.5" fill="#15181d">
+      <rect x="34" y="246" width="150" height="100" rx="7" fill="#fff" stroke="#cdd8ec"/>
+      <text x="44" y="266">E2E weights</text><text x="44" y="283" fill="#5a6472">experimental mode</text><text x="44" y="300" fill="#5a6472">raw trust level</text><text x="44" y="330" fill="#1551b5">adds: model latency</text>
+      <rect x="200" y="246" width="160" height="100" rx="7" fill="#fff" stroke="#bfe6d3"/>
+      <text x="210" y="266">J_EGO / A_CHANGE</text><text x="210" y="283" fill="#5a6472">T_FOLLOW · jerk factor</text><text x="210" y="300" fill="#5a6472">curve-speed cap</text><text x="210" y="330" fill="#0a7c54">adds: MPC horizon</text>
+      <rect x="390" y="246" width="170" height="100" rx="7" fill="#fff" stroke="#cdd8ec"/>
+      <text x="400" y="266">steerActuatorDelay</text><text x="400" y="283" fill="#5a6472">ki (0.2, integral-only)</text><text x="400" y="300" fill="#5a6472">MAX_LATERAL_JERK</text><text x="400" y="330" fill="#15181d">adds: 1 tick (10 ms)</text>
+      <rect x="590" y="246" width="150" height="100" rx="7" fill="#fff" stroke="#cdd8ec"/>
+      <text x="600" y="266">C1_ANGLE_DELTA</text><text x="600" y="283" fill="#5a6472">longActuatorDelay</text><text x="600" y="300" fill="#5a6472">0.4 s (ECM)</text><text x="600" y="330" fill="#15181d">adds: actuator lag</text>
+      <rect x="760" y="246" width="100" height="100" rx="7" fill="#fff" stroke="#f0cbb0"/>
+      <text x="770" y="266">PANDA_RATE</text><text x="770" y="283" fill="#5a6472">hard cap</text><text x="770" y="300" fill="#5a6472">(law, not</text><text x="770" y="314" fill="#5a6472">a tuning</text><text x="770" y="328" fill="#9a3412">knob)</text>
+    </g>
+    <!-- feedback -->
+    <path d="M665,146 C665,190 420,196 300,196 L300,150" fill="none" stroke="#9a3412" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#f4r)"/>
+    <text x="470" y="192" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#9a3412">feedback: vEgo, steeringAngleDeg, aEgo, radar (phase lag you measure in Ch.5)</text>
+  </svg>

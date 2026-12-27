@@ -1,0 +1,174 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 820" role="img" aria-label="System poster: a top-down Volvo V40 with its ECUs, the Comma 3 and Panda on the windshield, three CAN buses, and six annotated callout cards linking to the four-part study guide.">
+  <defs>
+    <marker id="mp" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto-start-reverse"><path d="M0,0 L8,4 L0,8 z" fill="#1d5c56"/></marker>
+    <marker id="mr" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto-start-reverse"><path d="M0,0 L8,4 L0,8 z" fill="#9a8f63"/></marker>
+    <marker id="mc" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto-start-reverse"><path d="M0,0 L8,4 L0,8 z" fill="#2c6e9a"/></marker>
+  </defs>
+
+  <!-- ===================== TITLE ===================== -->
+  <text x="560" y="34" text-anchor="middle" font-size="26" font-weight="800" fill="#1c1b19" letter-spacing="-0.5">Volvo V40 (C1) openpilot Port — System Poster &amp; Chapter Map</text>
+  <text x="560" y="55" text-anchor="middle" font-size="12.5" fill="#605c54">Pixels → neural plan → double-logic firewall → Volvo actuators  ·  commit a904b9b  ·  a 4-part CS study guide</text>
+
+  <!-- ===================== CAR (top-down, nose up) ===================== -->
+  <!-- body -->
+  <path d="M470,150 Q560,96 650,150 L664,430 Q664,690 560,700 Q456,690 456,430 Z" fill="#ffffff" stroke="#c9c2b2" stroke-width="2"/>
+  <!-- windshield -->
+  <path d="M492,205 Q560,178 628,205 L620,250 Q560,236 500,250 Z" fill="#dce7ec" stroke="#aabfc9" stroke-width="1.3"/>
+  <!-- rear window -->
+  <path d="M500,610 Q560,598 620,610 L612,650 Q560,640 508,650 Z" fill="#dce7ec" stroke="#aabfc9" stroke-width="1.3"/>
+  <!-- wheels -->
+  <rect x="446" y="300" width="22" height="64" rx="7" fill="#2b2b2b"/><rect x="652" y="300" width="22" height="64" rx="7" fill="#2b2b2b"/>
+  <rect x="446" y="520" width="22" height="64" rx="7" fill="#2b2b2b"/><rect x="652" y="520" width="22" height="64" rx="7" fill="#2b2b2b"/>
+  <text x="560" y="718" text-anchor="middle" font-size="10" fill="#605c54" font-style="italic">2013–2019 Volvo V40 (top-down)</text>
+
+  <!-- ===================== CAN BUSES (through the car) ===================== -->
+  <!-- Bus 0 PT spine (green) - two-way: Panda reads and sends -->
+  <line x1="538" y1="300" x2="538" y2="600" stroke="#1d5c56" stroke-width="3" marker-start="url(#mp)" marker-end="url(#mp)"/>
+  <!-- Bus 2 camera (blue) windshield <-> panda hub - two-way relayed -->
+  <line x1="582" y1="235" x2="582" y2="300" stroke="#2c6e9a" stroke-width="3" marker-start="url(#mc)" marker-end="url(#mc)"/>
+  <!-- Bus 1 radar (gold) nose -> hub - one-way receive from Radar ESR -->
+  <line x1="560" y1="150" x2="560" y2="196" stroke="#9a8f63" stroke-width="3" marker-end="url(#mr)"/>
+
+  <!-- ===================== ECUs ===================== -->
+  <!-- Radar (nose) -->
+  <rect x="520" y="128" width="80" height="24" rx="5" fill="#f3edda" stroke="#9a8f63"/><text x="560" y="144" text-anchor="middle" font-size="10" font-weight="700" fill="#6b5f31">Radar ESR</text>
+  <!-- Comma3 + Panda (on windshield) -->
+  <rect x="500" y="192" width="120" height="30" rx="6" fill="#1d5c56"/><text x="560" y="205" text-anchor="middle" font-size="10.5" font-weight="700" fill="#fff">Comma 3 + Panda</text><text x="560" y="217" text-anchor="middle" font-size="8" fill="#bfe0db">windshield mount · relay hub</text>
+  <!-- FSM camera (behind glass) -->
+  <rect x="512" y="256" width="96" height="24" rx="5" fill="#e3eef4" stroke="#2c6e9a"/><text x="560" y="272" text-anchor="middle" font-size="10" font-weight="700" fill="#1e4a63">FSM camera</text>
+  <!-- PSCM (steering, front-left) -->
+  <rect x="474" y="320" width="74" height="24" rx="5" fill="#e4efec" stroke="#1d5c56"/><text x="511" y="336" text-anchor="middle" font-size="9.5" font-weight="700" fill="#143f3a">PSCM</text>
+  <!-- ECM (engine, front-center/right) -->
+  <rect x="556" y="320" width="74" height="24" rx="5" fill="#e4efec" stroke="#1d5c56"/><text x="593" y="336" text-anchor="middle" font-size="9.5" font-weight="700" fill="#143f3a">ECM</text>
+  <!-- BCM + TCM (mid) -->
+  <rect x="474" y="430" width="74" height="24" rx="5" fill="#e4efec" stroke="#1d5c56"/><text x="511" y="446" text-anchor="middle" font-size="9.5" font-weight="700" fill="#143f3a">BCM</text>
+  <rect x="556" y="430" width="74" height="24" rx="5" fill="#e4efec" stroke="#1d5c56"/><text x="593" y="446" text-anchor="middle" font-size="9.5" font-weight="700" fill="#143f3a">TCM</text>
+  <!-- CEM gateway (center) -->
+  <rect x="508" y="520" width="104" height="26" rx="5" fill="#f6ece9" stroke="#b4452f"/><text x="560" y="537" text-anchor="middle" font-size="9.5" font-weight="700" fill="#7a2a1b">CEM gateway</text>
+
+  <!-- ===================== CONNECTOR LINES (card -> car) ===================== -->
+  <!-- TL camera -> Comma3 (blue) -->
+  <path d="M340,150 Q430,175 498,200" fill="none" stroke="#2c6e9a" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#mc)"/>
+  <!-- ML FSM relay -> FSM (blue) -->
+  <path d="M340,375 Q440,330 510,268" fill="none" stroke="#2c6e9a" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#mc)"/>
+  <!-- BL radar -> radar nose (gold) -->
+  <path d="M340,590 Q430,300 518,140" fill="none" stroke="#9a8f63" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#mr)"/>
+  <!-- TR panda firewall -> Comma3+Panda (green) -->
+  <path d="M780,150 Q690,180 622,205" fill="none" stroke="#1d5c56" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#mp)"/>
+  <!-- MR PSCM -> PSCM (green) -->
+  <path d="M780,375 Q640,345 550,332" fill="none" stroke="#1d5c56" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#mp)"/>
+  <!-- BR ECM/BCM -> ECM (green) -->
+  <path d="M780,590 Q680,430 632,340" fill="none" stroke="#1d5c56" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#mp)"/>
+
+  <!-- ===================== LEFT CARDS ===================== -->
+  <!-- TL: Camera & Comma 3 -->
+  <a href="volvo_v40_c1_control_math_e2e_part3.html">
+    <rect class="cardbox" x="20" y="70" width="320" height="188" rx="10" fill="#ffffff" stroke="#2c6e9a" stroke-width="1.4"/>
+    <rect x="20" y="70" width="320" height="26" rx="10" fill="#2c6e9a"/>
+    <text x="34" y="88" font-size="12.5" font-weight="800" fill="#fff">Windshield Camera &amp; Comma 3</text>
+    <text x="36" y="116" font-size="10.5" fill="#334155">AGNOS Linux + E2E neural net:</text>
+    <!-- mini icon: camera -->
+    <circle cx="52" cy="140" r="11" fill="none" stroke="#2c6e9a" stroke-width="2"/><circle cx="52" cy="140" r="4" fill="#2c6e9a"/>
+    <text x="72" y="137" font-size="10" fill="#1e293b">dual HDR photons → <tspan font-family="monospace">modeld</tspan></text>
+    <text x="72" y="151" font-size="10" fill="#1e293b">(supercombo CNN + GRU)</text>
+    <text x="36" y="176" font-size="10" fill="#334155">→ 3D trajectory &amp; speed → MPC planner (20 Hz)</text>
+    <rect x="36" y="214" width="288" height="30" rx="6" fill="#e3eef4" stroke="#2c6e9a"/>
+    <text x="180" y="233" text-anchor="middle" font-size="10" font-weight="700" fill="#1e4a63">&#128214; Part 3 (§4–6) &amp; Part 2 (§3) →</text>
+  </a>
+
+  <!-- ML: FSM relay -->
+  <a href="volvo_v40_c1_engineering_lifecycle_part2.html">
+    <rect class="cardbox" x="20" y="290" width="320" height="188" rx="10" fill="#ffffff" stroke="#2c6e9a" stroke-width="1.4"/>
+    <rect x="20" y="290" width="320" height="26" rx="10" fill="#2c6e9a"/>
+    <text x="34" y="308" font-size="12.5" font-weight="800" fill="#fff">Inline FSM Relay (Bus 2 MITM)</text>
+    <text x="36" y="336" font-size="10.5" fill="#334155">Panda splices the camera harness (CAN2):</text>
+    <!-- mini icon: switch -->
+    <circle cx="48" cy="360" r="4" fill="#2c6e9a"/><line x1="48" y1="360" x2="78" y2="352" stroke="#2c6e9a" stroke-width="2"/><circle cx="82" cy="360" r="4" fill="none" stroke="#2c6e9a" stroke-width="2"/>
+    <text x="96" y="363" font-size="10" fill="#1e293b">forwards stock frames; injects /</text>
+    <text x="36" y="384" font-size="10" fill="#1e293b">blocks steering &amp; ACC buttons selectively</text>
+    <text x="36" y="400" font-size="10" fill="#334155">hardware fail-safe relay bypass if unpowered</text>
+    <rect x="36" y="434" width="288" height="30" rx="6" fill="#e3eef4" stroke="#2c6e9a"/>
+    <text x="180" y="453" text-anchor="middle" font-size="10" font-weight="700" fill="#1e4a63">&#128214; Part 2 (§1–2: Inline CAN vs OBD-II) →</text>
+  </a>
+
+  <!-- BL: Radar fusion -->
+  <a href="volvo_v40_c1_control_math_e2e_part3.html">
+    <rect class="cardbox" x="20" y="510" width="320" height="188" rx="10" fill="#ffffff" stroke="#9a8f63" stroke-width="1.4"/>
+    <rect x="20" y="510" width="320" height="26" rx="10" fill="#9a8f63"/>
+    <text x="34" y="528" font-size="12.5" font-weight="800" fill="#fff">Front Radar Fusion (Bus 1 tap)</text>
+    <text x="36" y="556" font-size="10.5" fill="#334155">Passive tap on the Delphi ESR radar:</text>
+    <!-- mini icon: radar arcs -->
+    <path d="M44,588 A14,14 0 0 1 58,574" fill="none" stroke="#9a8f63" stroke-width="2"/><path d="M44,588 A22,22 0 0 1 66,566" fill="none" stroke="#9a8f63" stroke-width="2"/><circle cx="44" cy="588" r="3" fill="#9a8f63"/>
+    <text x="78" y="579" font-size="10" fill="#1e293b">lead distance &amp; relative</text>
+    <text x="78" y="593" font-size="10" fill="#1e293b">velocity @ 20 Hz → <tspan font-family="monospace">radard.py</tspan></text>
+    <text x="36" y="616" font-size="10" fill="#334155">Kalman filter fuses radar with vision</text>
+    <rect x="36" y="654" width="288" height="30" rx="6" fill="#f3edda" stroke="#9a8f63"/>
+    <text x="180" y="673" text-anchor="middle" font-size="10" font-weight="700" fill="#6b5f31">&#128214; Part 3 (§2–3) &amp; Part 1 (Topic 4) →</text>
+  </a>
+
+  <!-- ===================== RIGHT CARDS ===================== -->
+  <!-- TR: Panda firewall -->
+  <a href="volvo_v40_c1_cs_study_guide.html">
+    <rect class="cardbox" x="780" y="70" width="320" height="188" rx="10" fill="#ffffff" stroke="#1d5c56" stroke-width="1.4"/>
+    <rect x="780" y="70" width="320" height="26" rx="10" fill="#1d5c56"/>
+    <text x="794" y="88" font-size="12.5" font-weight="800" fill="#fff">Panda Safety Firewall (STM32 C)</text>
+    <text x="796" y="116" font-size="10.5" fill="#334155">Bare-metal C “double logic” @ 100 Hz (10 ms):</text>
+    <!-- mini icon: shield -->
+    <path d="M806,134 L820,130 L834,134 L834,146 Q820,156 806,146 Z" fill="none" stroke="#1d5c56" stroke-width="2"/><path d="M813,140 l5,5 l8,-9" fill="none" stroke="#1d5c56" stroke-width="2"/>
+    <text x="846" y="137" font-size="10" fill="#1e293b">Python <tspan font-family="monospace">carcontroller.py</tspan></text>
+    <text x="846" y="151" font-size="10" fill="#1e293b">proposes → C <tspan font-family="monospace">volvo_c1.h</tspan> verifies</text>
+    <text x="796" y="176" font-size="10" fill="#334155">checksums, heartbeats &amp; angle limits before TX</text>
+    <rect x="796" y="214" width="288" height="30" rx="6" fill="#e4efec" stroke="#1d5c56"/>
+    <text x="940" y="233" text-anchor="middle" font-size="10" font-weight="700" fill="#143f3a">&#128214; Part 1 (Topics 2, 3, 5, 8) →</text>
+  </a>
+
+  <!-- MR: PSCM steering -->
+  <a href="volvo_v40_c1_control_math_e2e_part3.html">
+    <rect class="cardbox" x="780" y="290" width="320" height="188" rx="10" fill="#ffffff" stroke="#1d5c56" stroke-width="1.4"/>
+    <rect x="780" y="290" width="320" height="26" rx="10" fill="#1d5c56"/>
+    <text x="794" y="308" font-size="12.5" font-weight="800" fill="#fff">Power Steering (PSCM, Bus 0)</text>
+    <text x="796" y="336" font-size="10.5" fill="#334155">Lateral actuation path:</text>
+    <!-- mini icon: steering wheel -->
+    <circle cx="812" cy="362" r="12" fill="none" stroke="#1d5c56" stroke-width="2"/><circle cx="812" cy="362" r="3" fill="#1d5c56"/><line x1="812" y1="362" x2="812" y2="350" stroke="#1d5c56" stroke-width="2"/><line x1="812" y1="362" x2="802" y2="370" stroke="#1d5c56" stroke-width="2"/><line x1="812" y1="362" x2="822" y2="370" stroke="#1d5c56" stroke-width="2"/>
+    <text x="832" y="359" font-size="10" fill="#1e293b">curvature κ → bicycle model →</text>
+    <text x="832" y="373" font-size="10" fill="#1e293b">100 Hz PID/FF → angle frames</text>
+    <text x="796" y="398" font-size="10" fill="#334155">rate-limited — driver torque override always wins</text>
+    <rect x="796" y="434" width="288" height="30" rx="6" fill="#e4efec" stroke="#1d5c56"/>
+    <text x="940" y="453" text-anchor="middle" font-size="10" font-weight="700" fill="#143f3a">&#128214; Part 3 (§1) &amp; Part 1 (Topics 6, 7, 9) →</text>
+  </a>
+
+  <!-- BR: ECM/BCM longitudinal -->
+  <a href="volvo_v40_c1_control_math_e2e_part3.html">
+    <rect class="cardbox" x="780" y="510" width="320" height="188" rx="10" fill="#ffffff" stroke="#1d5c56" stroke-width="1.4"/>
+    <rect x="780" y="510" width="320" height="26" rx="10" fill="#1d5c56"/>
+    <text x="794" y="528" font-size="12.5" font-weight="800" fill="#fff">Engine &amp; Brakes (ECM / BCM, Bus 0)</text>
+    <text x="796" y="556" font-size="10.5" fill="#334155">Longitudinal control &amp; stop-and-go:</text>
+    <!-- mini icon: gauge -->
+    <path d="M800,580 A14,14 0 0 1 828,580" fill="none" stroke="#1d5c56" stroke-width="2"/><line x1="814" y1="580" x2="822" y2="572" stroke="#1d5c56" stroke-width="2"/><circle cx="814" cy="580" r="2.5" fill="#1d5c56"/>
+    <text x="840" y="574" font-size="10" fill="#1e293b">RPM, wheel speed, gear,</text>
+    <text x="840" y="588" font-size="10" fill="#1e293b">brake pedal telemetry in</text>
+    <text x="796" y="612" font-size="10" fill="#334155">Auto Brake Hold · <tspan font-family="monospace">!cam_target</tspan> solo-stop</text>
+    <text x="796" y="628" font-size="10" fill="#334155">· Green-Light Auto-Resume transitions</text>
+    <rect x="796" y="654" width="288" height="30" rx="6" fill="#e4efec" stroke="#1d5c56"/>
+    <text x="940" y="673" text-anchor="middle" font-size="10" font-weight="700" fill="#143f3a">&#128214; Part 3 (§2, 5) &amp; Part 1 (Topics 1, 2, 6) →</text>
+  </a>
+
+  <!-- ===================== LEGEND STRIP ===================== -->
+  <rect x="20" y="730" width="1080" height="72" rx="10" fill="#ffffff" stroke="#e6e2d8"/>
+  <text x="40" y="752" font-size="11" font-weight="800" fill="#1e293b">LEGEND</text>
+  <!-- bus 0 -->
+  <line x1="110" y1="748" x2="146" y2="748" stroke="#1d5c56" stroke-width="3"/><text x="154" y="752" font-size="10.5" fill="#334155">Bus 0 — Powertrain, 500 kbps</text>
+  <!-- bus 1 -->
+  <line x1="360" y1="748" x2="396" y2="748" stroke="#9a8f63" stroke-width="3"/><text x="404" y="752" font-size="10.5" fill="#334155">Bus 1 — Radar, 500 kbps</text>
+  <!-- bus 2 -->
+  <line x1="600" y1="748" x2="636" y2="748" stroke="#2c6e9a" stroke-width="3"/><text x="644" y="752" font-size="10.5" fill="#334155">Bus 2 — FSM Camera (relayed)</text>
+  <!-- usb -->
+  <line x1="880" y1="748" x2="916" y2="748" stroke="#7a5aa6" stroke-width="3" stroke-dasharray="4 3"/><text x="924" y="752" font-size="10.5" fill="#334155">USB — zero-copy msgq</text>
+  <!-- part links row -->
+  <text x="40" y="784" font-size="11" font-weight="800" fill="#1e293b">READ:</text>
+  <a href="volvo_v40_c1_executive_quickstart_part4.html"><text x="110" y="784" font-size="10.5" font-weight="700" fill="#1d5c56" text-decoration="underline">&#9654; Part 4 · Quick-Start</text></a>
+  <a href="volvo_v40_c1_cs_study_guide.html"><text x="300" y="784" font-size="10.5" font-weight="700" fill="#1d5c56" text-decoration="underline">&#9654; Part 1 · Core CS</text></a>
+  <a href="volvo_v40_c1_engineering_lifecycle_part2.html"><text x="470" y="784" font-size="10.5" font-weight="700" fill="#1d5c56" text-decoration="underline">&#9654; Part 2 · Engineering Lifecycle</text></a>
+  <a href="volvo_v40_c1_control_math_e2e_part3.html"><text x="730" y="784" font-size="10.5" font-weight="700" fill="#1d5c56" text-decoration="underline">&#9654; Part 3 · Control Math &amp; E2E</text></a>
+  <text x="1082" y="784" text-anchor="end" font-size="9" fill="#b4ab98">read-only @ a904b9b</text>
+</svg>

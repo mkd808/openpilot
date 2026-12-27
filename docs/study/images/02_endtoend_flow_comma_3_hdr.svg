@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 150" role="img" aria-label="End-to-end flow: Comma 3 HDR camera to the E2E neural net and Kalman radar fusion, to the MPC planner, to Python carcontroller, to the STM32 Panda C firewall, out to the three CAN buses and the car's actuators.">
+      <defs><marker id="a" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#1d5c56"/></marker></defs>
+      <!-- photon -->
+      <circle cx="26" cy="62" r="7" fill="#e9c877"/><text x="26" y="86" text-anchor="middle" font-family="sans-serif" font-size="9" fill="#605c54">photon</text>
+      <line x1="35" y1="62" x2="56" y2="62" stroke="#1d5c56" stroke-width="1.6" marker-end="url(#a)"/>
+      <!-- camera -->
+      <rect x="58" y="44" width="96" height="38" rx="7" fill="#e4efec" stroke="#1d5c56"/>
+      <text x="106" y="60" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#143f3a">Comma 3</text>
+      <text x="106" y="73" text-anchor="middle" font-family="sans-serif" font-size="8" fill="#3a615b">HDR camera 20 Hz</text>
+      <line x1="154" y1="62" x2="172" y2="62" stroke="#1d5c56" stroke-width="1.6" marker-end="url(#a)"/>
+      <!-- modeld + fusion -->
+      <rect x="174" y="40" width="128" height="46" rx="7" fill="#1d5c56"/>
+      <text x="238" y="56" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#fff">modeld E2E</text>
+      <text x="238" y="68" text-anchor="middle" font-family="sans-serif" font-size="7.5" fill="#bfe0db">CNN+GRU · Kalman</text>
+      <text x="238" y="79" text-anchor="middle" font-family="sans-serif" font-size="7.5" fill="#bfe0db">radar fusion (Bus 1)</text>
+      <line x1="302" y1="62" x2="320" y2="62" stroke="#1d5c56" stroke-width="1.6" marker-end="url(#a)"/>
+      <!-- MPC -->
+      <rect x="322" y="44" width="92" height="38" rx="7" fill="#f3edda" stroke="#9a8f63"/>
+      <text x="368" y="60" text-anchor="middle" font-family="sans-serif" font-size="9.5" font-weight="700" fill="#6b5f31">MPC plan</text>
+      <text x="368" y="73" text-anchor="middle" font-family="sans-serif" font-size="8" fill="#8a7a3a">20 Hz</text>
+      <line x1="414" y1="62" x2="432" y2="62" stroke="#1d5c56" stroke-width="1.6" marker-end="url(#a)"/>
+      <!-- carcontroller -->
+      <rect x="434" y="44" width="110" height="38" rx="7" fill="#e4efec" stroke="#1d5c56"/>
+      <text x="489" y="60" text-anchor="middle" font-family="sans-serif" font-size="9" font-weight="700" fill="#143f3a">carcontroller.py</text>
+      <text x="489" y="73" text-anchor="middle" font-family="sans-serif" font-size="8" fill="#3a615b">100 Hz PID/FF</text>
+      <line x1="544" y1="62" x2="562" y2="62" stroke="#1d5c56" stroke-width="1.6" marker-end="url(#a)"/>
+      <!-- firewall -->
+      <rect x="564" y="40" width="120" height="46" rx="7" fill="#1d5c56"/>
+      <text x="624" y="56" text-anchor="middle" font-family="sans-serif" font-size="9" font-weight="700" fill="#fff">volvo_c1.h</text>
+      <text x="624" y="68" text-anchor="middle" font-family="sans-serif" font-size="7.5" fill="#bfe0db">STM32 C firewall</text>
+      <text x="624" y="79" text-anchor="middle" font-family="sans-serif" font-size="7.5" fill="#bfe0db">double-logic verify</text>
+      <line x1="684" y1="62" x2="702" y2="62" stroke="#1d5c56" stroke-width="1.6" marker-end="url(#a)"/>
+      <!-- car -->
+      <rect x="704" y="40" width="96" height="46" rx="7" fill="#fff" stroke="#c9c2b2"/>
+      <text x="752" y="55" text-anchor="middle" font-family="sans-serif" font-size="8.5" font-weight="700" fill="#1c1b19">PSCM steer</text>
+      <text x="752" y="67" text-anchor="middle" font-family="sans-serif" font-size="8.5" font-weight="700" fill="#1c1b19">ECM accel</text>
+      <text x="752" y="79" text-anchor="middle" font-family="sans-serif" font-size="7.5" fill="#605c54">Bus 0 / 1 / 2</text>
+      <!-- rails labels -->
+      <text x="238" y="112" text-anchor="middle" font-family="sans-serif" font-size="8.5" fill="#8a857b">perceive &amp; plan (20 Hz)</text>
+      <text x="556" y="112" text-anchor="middle" font-family="sans-serif" font-size="8.5" fill="#8a857b">actuate &amp; verify (100 Hz)</text>
+      <line x1="60" y1="122" x2="760" y2="122" stroke="#e6e2d8" stroke-width="1"/>
+      <text x="410" y="140" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#8a857b">photons in → steering &amp; throttle out</text>
+    </svg>

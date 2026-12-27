@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 300" role="img" aria-label="Sequence diagram of a single 100 Hz control frame flowing from the car through the Panda to Python and back, validated by the C safety hook.">
+        <!-- lifelines -->
+        <g font-family="sans-serif" font-size="10.5" font-weight="700" fill="#143f3a" text-anchor="middle">
+          <text x="80" y="22">Car buses</text>
+          <text x="250" y="22">Panda (C)</text>
+          <text x="430" y="22">msgq / cereal</text>
+          <text x="620" y="22">Python</text>
+        </g>
+        <g stroke="#c9c2b2" stroke-width="1.2" stroke-dasharray="3 3">
+          <line x1="80" y1="30" x2="80" y2="284"/><line x1="250" y1="30" x2="250" y2="284"/>
+          <line x1="430" y1="30" x2="430" y2="284"/><line x1="620" y1="30" x2="620" y2="284"/>
+        </g>
+        <defs><marker id="sq" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#1d5c56"/></marker></defs>
+        <g font-family="sans-serif" font-size="9.5" fill="#605c54">
+          <!-- RX up -->
+          <line x1="80" y1="52" x2="250" y2="52" stroke="#1d5c56" stroke-width="1.6" marker-end="url(#sq)"/>
+          <text x="165" y="46" text-anchor="middle">CAN frames (speed, angle, camera)</text>
+          <line x1="250" y1="80" x2="430" y2="80" stroke="#1d5c56" stroke-width="1.6" marker-end="url(#sq)"/>
+          <text x="340" y="74" text-anchor="middle">rx_hook checks + publish</text>
+          <line x1="430" y1="108" x2="620" y2="108" stroke="#1d5c56" stroke-width="1.6" marker-end="url(#sq)"/>
+          <text x="525" y="102" text-anchor="middle">CarState.update() reads (CANParser)</text>
+          <!-- python decides -->
+          <rect x="590" y="120" width="130" height="40" rx="6" fill="#e4efec" stroke="#1d5c56"/>
+          <text x="655" y="136" text-anchor="middle" font-size="9" fill="#143f3a">CarController.update()</text>
+          <text x="655" y="150" text-anchor="middle" font-size="8.5" fill="#3a615b">rate-limit, !cam_target gate</text>
+          <!-- TX down -->
+          <line x1="620" y1="180" x2="430" y2="180" stroke="#1d5c56" stroke-width="1.6" marker-end="url(#sq)"/>
+          <text x="525" y="174" text-anchor="middle">CANPacker builds frame + checksum</text>
+          <line x1="430" y1="208" x2="250" y2="208" stroke="#1d5c56" stroke-width="1.6" marker-end="url(#sq)"/>
+          <text x="340" y="202" text-anchor="middle">candidate frame → Panda</text>
+          <!-- validate -->
+          <rect x="196" y="220" width="108" height="34" rx="6" fill="#1d5c56"/>
+          <text x="250" y="235" text-anchor="middle" font-size="9" font-weight="700" fill="#fff">tx_hook validates</text>
+          <text x="250" y="248" text-anchor="middle" font-size="8" fill="#bfe0db">re-checks limits + checksum</text>
+          <line x1="250" y1="268" x2="80" y2="268" stroke="#1d5c56" stroke-width="1.6" marker-end="url(#sq)"/>
+          <text x="165" y="262" text-anchor="middle">validated frame onto the car</text>
+        </g>
+        <text x="740" y="292" text-anchor="end" font-family="monospace" font-size="9" fill="#8a857b">… repeats every 10 ms (100 Hz)</text>
+      </svg>
