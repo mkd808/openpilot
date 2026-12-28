@@ -15,6 +15,7 @@ Browser-readable Markdown versions of the V40 (C1) openpilot study guides. Diagr
 | 5 | V40 C1 Control Math & E2E | [Markdown](5.%20V40%20C1%20Control%20Math%20%26%20E2E.md) |
 | 6 | Volvo V40 C1 Field Guide | [Markdown](6.%20Volvo%20V40%20C1%20Field%20Guide.md) |
 | 7 | Volvo V40 C1 Tuning & Dynamics — Part 7 | [Markdown](7.%20Volvo%20V40%20C1%20Tuning%20%26%20Dynamics%20%E2%80%94%20Part%207.md) |
+| 8 | V40 C1 Road Validation & Telemetry Audit | [Markdown](8.%20V40%20C1%20Road%20Validation%20%26%20Telemetry%20Audit.md) |
 
 ## Diagrams
 
