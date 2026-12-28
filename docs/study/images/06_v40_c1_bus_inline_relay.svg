@@ -29,7 +29,7 @@
     <rect x="620" y="40" width="210" height="66" rx="8" fill="#edf7f1" stroke="#0a7c54"/>
     <text x="725" y="64" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica,Arial,sans-serif" font-size="13" font-weight="700" fill="#0a7c54">Delphi ESR 2.5</text>
     <text x="725" y="84" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#5a6472">BUS 1 · 0x500–0x53F · 20 Hz</text>
-    <text x="725" y="99" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#5a6472">read-only</text>
+    <text x="725" y="99" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#5a6472">read-only · FSM C1:9/10 FLR CAN</text>
     <!-- edges -->
     <line x1="180" y1="73" x2="326" y2="73" stroke="#1551b5" stroke-width="2" marker-end="url(#arrb)"/>
     <text x="250" y="66" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#1551b5">cam frames</text>
