@@ -66,6 +66,33 @@ def driver_attentive(dms) -> bool:
   return bool(vision.faceDetected and not vision.isDistracted)
 
 
+EYE_BLINK_GRACE_S = 0.45  # a normal human blink is 150-400 ms; only a longer eye-only distraction counts as inattentive
+
+
+class BlinkAttention:
+  """Debounce the green-light attention gate against normal blinks. driver_attentive() reads driverMonitoringState a frame
+  at a time, so a single blink (distractedTypes == ['eye'] with the face still detected, route aa t=194.14-194.54 s) vetoed
+  the green-light Resume. Here an eye-only distraction with the face still seen must persist >= EYE_BLINK_GRACE_S before it
+  counts as inattentive; a missing/hidden face, phone, head-away pose, sleep, or a sustained eye closure still block at once."""
+  def __init__(self):
+    self.eye_since: float | None = None  # when the current continuous eye-only distraction began
+
+  def attentive(self, t: float, dms) -> bool:
+    if driver_attentive(dms):  # a face seen and not distracted
+      self.eye_since = None
+      return True
+    vision = dms.visionPolicyState
+    types = vision.distractedTypes
+    eye_only = bool(vision.faceDetected and vision.isDistracted and
+                    types.eye and not (types.pose or types.phone or types.sleep))
+    if not eye_only:  # missing face, phone, head-away pose or sleep: never debounced
+      self.eye_since = None
+      return False
+    if self.eye_since is None:
+      self.eye_since = t
+    return t - self.eye_since < EYE_BLINK_GRACE_S  # a blink stays attentive until it lasts too long to be one
+
+
 def _rel(t: float | None, since: float | None) -> float | None:
   return None if t is None or since is None else round(t - since, 2)
 
