@@ -33,7 +33,7 @@ from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.lateral_controller_factory import create_lateral_controller
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
 from openpilot.selfdrive.controls.lib.volvo_resume_shadow import RESUME_ASSIST_ENABLED, ResumeAssistFlag, VolvoResumeShadow
-from openpilot.selfdrive.controls.lib.volvo_pullaway_shadow import GreenResumeFile, StopSignGuard, VolvoPullawayShadow, driver_attentive
+from openpilot.selfdrive.controls.lib.volvo_pullaway_shadow import BlinkAttention, GreenResumeFile, StopSignGuard, VolvoPullawayShadow, driver_attentive
 from openpilot.selfdrive.modeld.constants import LAT_SMOOTH_SECONDS
 from openpilot.selfdrive.locationd.helpers import CalibratedAttitude, PoseCalibrator
 from openpilot.starpilot.car.hyundai.lateral_fault import LateralFaultLatch
@@ -203,6 +203,7 @@ class Controls:
                                                      alpha_long=volvo_v40 and self.CP.openpilotLongitudinalControl)
     # Green-light pull-away shadow (see volvo_pullaway_shadow.py): when an automatic pull-away would go, logged only
     self.volvo_pullaway_shadow = VolvoPullawayShadow() if volvo_v40 else None
+    self.volvo_attention = BlinkAttention() if volvo_v40 else None  # blink debounce for the green-light attention gate
     # Green-light virtual Resume (C1_GREEN_RESUME_FLAG: Alpha Longitudinal core, handoff 0.61): the shadow's planner_would_go with nothing blocking
     # and no lead becomes Resume Assist's Resume request; the car side sends it only in the pull-away's PREP
     self.volvo_green_resume_flag = ResumeAssistFlag(VolvoCCP.C1_GREEN_RESUME_FLAG, alpha_long=volvo_v40 and self.CP.openpilotLongitudinalControl)
@@ -1032,11 +1033,12 @@ class Controls:
       lead = self.sm['radarState'].leadOne if self.sm.seen['radarState'] else None
       lead_present = bool(lead is not None and lead.present)
       dms = self.sm['driverMonitoringState']
+      now = time.monotonic()
       resume_pressed = any(be.type == car.CarState.ButtonEvent.Type.resumeCruise and be.pressed for be in CS.buttonEvents)
-      for event in self.volvo_pullaway_shadow.update(time.monotonic(), bool(CS.standstill and CS.cruiseState.enabled),
+      for event in self.volvo_pullaway_shadow.update(now, bool(CS.standstill and CS.cruiseState.enabled),
                                                      bool(fresh and self.sm[name].departureAlertKind == 1), lead_present,
                                                      float(lead.dRel) if lead_present else 0., bool(CS.brakePressed),
-                                                     bool(CS.gasPressed), driver_attentive(dms), resume_pressed,
+                                                     bool(CS.gasPressed), self.volvo_attention.attentive(now, dms), resume_pressed,
                                                      bool(CS.cruiseState.enabled),
                                                      model_stop=not self.sm.all_checks(['modelV2', 'longitudinalPlan']) or
                                                                 bool(self.sm['modelV2'].action.shouldStop),
@@ -1072,7 +1074,7 @@ class Controls:
       lead = self.sm['radarState'].leadOne if self.sm.seen['radarState'] else None
       go, events = self.volvo_pullaway_shadow.green_resume(now, bool(lead is not None and lead.present), bool(CS.brakePressed),
                                                            bool(CS.gasPressed),
-                                                           driver_attentive(self.sm['driverMonitoringState']),
+                                                           self.volvo_attention.attentive(now, self.sm['driverMonitoringState']),
                                                            guard.blocks(now))
       for event in events:
         cloudlog.info("volvo_pullaway_shadow " + json.dumps(event))

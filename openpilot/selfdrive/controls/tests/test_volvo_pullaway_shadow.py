@@ -77,11 +77,15 @@ def test_acc_off_ends_the_hold():
   assert by(events, "hold_end")[0]["outcome"] == "acc_off" and not shadow.would_go
 
 
-def _dms(face, distracted):
+def _dms(face, distracted, eye=False, pose=False, phone=False, sleep=False):
   from openpilot.cereal import log
   dms = log.DriverMonitoringState.new_message()
   dms.visionPolicyState.faceDetected = face
   dms.visionPolicyState.isDistracted = distracted
+  dms.visionPolicyState.distractedTypes.eye = eye
+  dms.visionPolicyState.distractedTypes.pose = pose
+  dms.visionPolicyState.distractedTypes.phone = phone
+  dms.visionPolicyState.distractedTypes.sleep = sleep
   return dms
 
 
@@ -91,6 +95,40 @@ def test_driver_attentive_reads_the_real_schema():
   assert driver_attentive(_dms(True, False))
   assert not driver_attentive(_dms(True, True))
   assert not driver_attentive(_dms(False, False))  # no face: isDistracted stays False, but that isn't attentive
+
+
+def test_blink_under_grace_stays_attentive():
+  # a normal eye blink (eye-only distraction, face still seen) under EYE_BLINK_GRACE_S must not read as inattentive
+  from openpilot.selfdrive.controls.lib.volvo_pullaway_shadow import BlinkAttention, EYE_BLINK_GRACE_S
+  deb = BlinkAttention()
+  t = 0.
+  assert deb.attentive(t, _dms(True, False))  # attentive before
+  blink = _dms(True, True, eye=True)
+  while t < EYE_BLINK_GRACE_S - 2 * DT:  # 400 ms blink, under the 0.45 s grace
+    t += DT
+    assert deb.attentive(t, blink), f"blocked mid-blink at {t:.2f}s"
+  assert deb.attentive(t + DT, _dms(True, False))  # eyes open again
+
+
+def test_sustained_eye_distraction_blocks_after_grace():
+  from openpilot.selfdrive.controls.lib.volvo_pullaway_shadow import BlinkAttention, EYE_BLINK_GRACE_S
+  deb = BlinkAttention()
+  blink = _dms(True, True, eye=True)
+  assert deb.attentive(0., blink)  # grace starts
+  assert deb.attentive(EYE_BLINK_GRACE_S - DT, blink)  # still within grace
+  assert not deb.attentive(EYE_BLINK_GRACE_S + DT, blink)  # eyes closed too long -> inattentive
+
+
+def test_pose_phone_sleep_and_missing_face_block_immediately():
+  from openpilot.selfdrive.controls.lib.volvo_pullaway_shadow import BlinkAttention
+  assert not BlinkAttention().attentive(0., _dms(True, True, pose=True))   # head-away gaze
+  assert not BlinkAttention().attentive(0., _dms(True, True, eye=True, phone=True))  # phone (not eye-only)
+  assert not BlinkAttention().attentive(0., _dms(True, True, sleep=True))  # sustained eye closure / sleep
+  assert not BlinkAttention().attentive(0., _dms(False, False))  # no face
+  # a blink that is interrupted by a head-away frame restarts the grace, and the head-away blocks at once
+  deb = BlinkAttention()
+  assert deb.attentive(0., _dms(True, True, eye=True))
+  assert not deb.attentive(0.1, _dms(True, True, pose=True))
 
 
 def test_model_release_logged_even_when_the_driver_resumes_first():
