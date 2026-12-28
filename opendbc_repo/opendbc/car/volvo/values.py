@@ -573,7 +573,7 @@ class CarControllerParams:
   # Deeper braking, to C1_OP_BRAKE_DEEP_MIN (tested in 2c stage 1, "firm"), for the rest of that braking once a stop
   # needs more than C1_OP_STOP_DEEP_FROM (route 00000030 at 283 s: seen 61 m out at 40 km/h) or the planner wants more
   # than C1_OP_BRAKE_DEEP_MIN (route 00000030 at 378 s: -2.6 wanted).
-  C1_OP_BRAKE_DEEP_MIN = -2.0  # m/s^2
+  C1_OP_BRAKE_DEEP_MIN = -3.0  # m/s^2  # feat/v40-noaeb: raised from -2.0 (UNTESTED authority; needs panda floor below)
   C1_OP_STOP_DEEP_FROM = 1.5  # m/s^2 of hudControl.stopDecel
   # Handback: the camera drops its brake flags while its request still eases up from below C1_LONG_ACCEL_MIN (engine
   # braking). If OP may brake and wants at least C1_OP_TAKEOVER_MARGIN more than that request, OP brakes at once

@@ -244,7 +244,7 @@ static uint8_t volvo_c1_aol_permission(void) {
 // a request at or below zero, down to VOLVO_C1_BRAKE_TEST_REQUEST_MIN, and still only while the camera isn't braking.
 // -16 counts (-1.28) is about -1.0 m/s^2 actual on the camera's own braking (0.084/count + 0.28, routes 12/13/16).
 // Step 2c stage 1 (v40op2c): -28 counts (-2.24), the brake table's -2.2 request for -2.0 actual, the deepest test.
-#define VOLVO_C1_BRAKE_TEST_REQUEST_MIN (-28)
+#define VOLVO_C1_BRAKE_TEST_REQUEST_MIN (-41)  // feat/v40-noaeb: -3.0 m/s^2 (was -28/-2.0, the deepest ON-CAR test; -41 is UNVALIDATED)
 #define VOLVO_C1_FULLSTOP_KPH 5.0f   // Phase C: OP's stopping bit only below this
 // the hold's request with flag B only (the standstill): the camera's own holds send -1 (route 77, 102 s, no lead) or -2 counts
 // (8e, a lead), never 0; every OP hold that sent exactly 0 was dropped by the ECM after 6-15 s (60/65/67/8f, handoff 0.31)
