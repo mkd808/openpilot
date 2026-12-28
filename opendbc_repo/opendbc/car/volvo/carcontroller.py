@@ -87,6 +87,7 @@ class CarController(CarControllerBase):
     # step 2b: OP's planner braking (C1_OP_BRAKE_FLAG), same panda permission as the brake test
     self.c1_ob_armed = False  # the flag file is on the device
     self.c1_osb_armed = False  # step 5 phase B: OP Braking for stops (its own flag file)
+    self.c1_signal_precharge_armed = False  # opt-in: pre-pressurize hydraulics during the signal ease-in
     self.c1_deepen_armed = False  # stage B: OP deepens the camera's braking (its own flag file)
     self.c1_deepen_req = None  # OP's deeper request while the camera brakes, None while it doesn't deepen
     self.c1_fs_armed = False  # Phase C: full stop (its own flag file)
@@ -849,6 +850,7 @@ class CarController(CarControllerBase):
     if self.c1_ob_check_frame is None or self.frame - self.c1_ob_check_frame >= CCP.C1_BRAKE_TEST_FLAG_CHECK_FRAMES:
       self.c1_ob_armed = self._c1_on(CCP.C1_OP_BRAKE_FLAG)
       self.c1_osb_armed = self._c1_on(CCP.C1_OP_STOP_BRAKE_FLAG)
+      self.c1_signal_precharge_armed = self._c1_on(CCP.C1_OP_SIGNAL_PRECHARGE_FLAG)
       self.c1_deepen_armed = self._c1_on(CCP.C1_OP_DEEPEN_FLAG)
       self.c1_fs_armed = self._c1_on(CCP.C1_OP_FULLSTOP_FLAG)
       self.c1_c3_armed = os.path.exists(CCP.C1_OP_C3_FLAG)
@@ -1581,6 +1583,13 @@ class CarController(CarControllerBase):
     stopped_lead = op_brake_ok and not self.c1_ob_stop and lead_decel > 0. and self.c1_want < CCP.C1_STOPPED_LEAD_PLAN
     if stopped_lead:
       op_want = min(op_want, -lead_decel)
+    # Opt-in signal pre-charge (C1_OP_SIGNAL_PRECHARGE_FLAG): while the ease-in is engaging ahead of a mapped light (OP
+    # Braking for stops on, no lead, plan already slowing), open OP's hydraulic braking gently so pressure is building
+    # before the Force Stop episode confirms the stop. It self-releases if the plan stops slowing (a green).
+    signal_precharge = (self.c1_signal_precharge_armed and self.c1_signal_ease and op_brake_ok and
+                        not self.c1_ob_stop and not stopped_lead and CS.out.vEgo > CCP.C1_OP_STOP_BRAKE_MIN_SPEED)
+    if signal_precharge:
+      op_want = min(op_want, CCP.C1_SIGNAL_PRECHARGE_ACCEL)
     # a stop on its own starts late enough to reach the line: once stopDecel reaches C1_OP_STOP_ONSET_DECEL; lead braking or
     # a commanded stop at once. Never on c1_want: while the stop waits OP doesn't brake, so the long controller winds
     # actuators.accel up against the plan and opened the onset on its own (route 8c at 41.4 s: -1.31 at stopDecel 1.08, 95 m
