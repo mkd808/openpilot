@@ -35,10 +35,10 @@
     <text x="250" y="66" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#1551b5">cam frames</text>
     <path d="M430,120 L430,250" stroke="#9a3412" stroke-width="2" marker-end="url(#arr)"/>
     <text x="500" y="200" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#9a3412">relayed / substituted</text>
-    <!-- ESR is an isolated point-to-point radar bus: read directly by the Internal Panda on Bus 1, not onto the powertrain bar -->
-    <path d="M620,80 L532,80" stroke="#0a7c54" stroke-width="2" fill="none" marker-end="url(#arrg)"/>
-    <text x="576" y="60" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9" fill="#0a7c54">Bus 1 →</text>
-    <text x="576" y="72" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9" fill="#0a7c54">Comma 3 radard.py</text>
+    <!-- ESR is an isolated point-to-point radar bus: read directly by the Comma 3 / Internal Panda on Bus 1, NOT onto the BUS 0 powertrain bar -->
+    <path d="M620,80 L528,80" stroke="#0a7c54" stroke-width="2.4" fill="none" marker-end="url(#arrg)"/>
+    <text x="578" y="59" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9" fill="#0a7c54">Bus 1 → Comma 3 /</text>
+    <text x="578" y="71" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9" fill="#0a7c54">Internal Panda (radard.py)</text>
     <!-- bus drops -->
     <g stroke="#15181d" stroke-width="1.4">
       <line x1="120" y1="280" x2="120" y2="320"/><line x1="260" y1="280" x2="260" y2="320"/>
