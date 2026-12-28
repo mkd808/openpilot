@@ -604,6 +604,13 @@ class CarControllerParams:
   C1_SIGNAL_EASE_M = 150.
   C1_SIGNAL_EASE_FROM = -0.3  # m/s^2
   C1_SIGNAL_EASE_EXIT = -0.1
+  # Opt-in ("/data/volvo_c1_signal_precharge"): during the signal ease-in, also open OP's hydraulic braking with a gentle
+  # request so the ~2-3 s brake build-up is already biting when the Force Stop episode confirms the stop (route ab Dec 29
+  # 2026: episode fired at 60 m / 48 km/h, the brakes bit 2.6 s later and the driver braked). Off by default, and gated by
+  # the same ease conditions (OP Braking for stops on, mapped light within C1_SIGNAL_EASE_M, no lead, plan already slowing),
+  # so green lights (which don't slow the plan) never pre-charge.
+  C1_OP_SIGNAL_PRECHARGE_FLAG = "/data/volvo_c1_signal_precharge"
+  C1_SIGNAL_PRECHARGE_ACCEL = -0.6  # m/s^2 (just past C1_OP_BRAKE_ENTER, so the ease-in opens OP's brake gently)
   # OP braking's overshoot limiter drops the hydraulic flags only this much past the target. Below it the request is only
   # eased: route 00000032 at 230.5 s, flags dropped at 0.36 past -1.14 vented the pressure (65 -> 0) and it took 2 s
   # to come back with OP asking -1.6 to -1.9. The LKA brake test keeps C1_BRAKE_TEST_OVERSHOOT.

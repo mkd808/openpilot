@@ -36,6 +36,40 @@ def test_locator_needs_a_good_moving_fix(tmp_path):
   assert vs.SignalLocator(str(tmp_path / "missing.json")).update(True, LAT, LON, 0., 12., 5., now=0.) == 0.
 
 
+def test_locked_signal_latches_through_low_speed(tmp_path):
+  # a light within LOCK_ACQUIRE_M is latched when moving, then dead-reckoned on GPS distance below MIN_SPEED
+  path = tmp_path / "signals.json"
+  path.write_text(json.dumps({"signals": [list(at(north_m=50))]}))
+  loc = vs.SignalLocator(str(path))
+  assert abs(loc.update(True, LAT, LON, 0., 12., 5., now=0.) - 50) < 0.5  # acquire + latch at 50 m
+  assert loc.locked is not None
+  near = at(north_m=30.)  # 20 m from the node, now too slow for a bearing
+  assert abs(loc.update(True, near[0], near[1], 0., 1.0, 5., now=1.) - 20) < 1.0  # old code would drop to 0 here
+  stopped = at(north_m=44.)  # at a standstill 6 m before the node
+  assert abs(loc.update(True, stopped[0], stopped[1], 0., 0.0, 5., now=2.) - 6) < 1.0
+  assert loc.locked is not None  # continuous down to 0 km/h, no dropout
+
+
+def test_latch_clears_after_passing_the_node(tmp_path):
+  path = tmp_path / "signals.json"
+  path.write_text(json.dumps({"signals": [list(at(north_m=50))]}))
+  loc = vs.SignalLocator(str(path))
+  loc.update(True, LAT, LON, 0., 12., 5., now=0.)  # lock at 50 m
+  near = at(north_m=48.)
+  loc.update(True, near[0], near[1], 0., 2., 5., now=1.)  # creep to 2 m before the node
+  past = at(north_m=60.)  # 10 m beyond the node
+  assert loc.update(True, past[0], past[1], 0., 8., 5., now=2.) == 0. and loc.locked is None
+
+
+def test_far_lock_is_not_latched(tmp_path):
+  # a light beyond LOCK_ACQUIRE_M is reported live but not latched, so a stop below MIN_SPEED still reads 0
+  path = tmp_path / "signals.json"
+  path.write_text(json.dumps({"signals": [list(at(north_m=120))]}))
+  loc = vs.SignalLocator(str(path))
+  assert abs(loc.update(True, LAT, LON, 0., 12., 5., now=0.) - 120) < 0.5 and loc.locked is None
+  assert loc.update(True, LAT, LON, 0., 1., 5., now=1.) == 0.  # too slow, nothing latched
+
+
 def test_signal_stop_decel_and_the_firmer_of_map_and_model():
   # 50 km/h, light 120 m ahead: 13.9^2 / 2 (120 - 8 - 13.9) = 0.98
   assert abs(signal_stop_decel(50 / 3.6, 120.) - 0.96) < 0.01  # SIGNAL_SETBACK_M 6 (was 8: 0.98)
