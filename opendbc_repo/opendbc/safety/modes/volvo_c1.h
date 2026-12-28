@@ -281,9 +281,9 @@ static bool volvo_c1_brake_test = false;
 static bool volvo_c1_takeover = false;
 static uint32_t volvo_c1_tko_ts = 0U;
 #define VOLVO_C1_TKO_MAX_US 190000000U  // from the camera's last clean active 0x30: 10 s inside VOLVO_C1_C2_MAX_US
-#define VOLVO_C1_TKO_ARM_KPH 27.0f  // the car side arms at 25 km/h (C1_SCOPED_ENTER_SPEED)
+#define VOLVO_C1_TKO_ARM_KPH 150.0f  // feat/v40-noaeb: unscoped to all speeds (was 27; AEB standby during any OP stop)
 #define VOLVO_C1_TKO_CANCEL_US 1500000U  // the camera's drop to standby within this of OP's camera-only Cancel
-#define VOLVO_C1_TKO_MAX_KPH 45.0f  // no resync by here: the takeover ends (car side gives up at C1_TKO_MAX_SPEED)
+#define VOLVO_C1_TKO_MAX_KPH 150.0f  // feat/v40-noaeb: unscoped (was 45)
 #define VOLVO_C1_RESYNC_KPH 29.0f   // eucd_p3: a Set to the camera re-engages its ACC only above this (it needs ~30 km/h)
 static bool volvo_c1_tko_cancel_sent = false;  // OP's camera-only Cancel under the takeover
 // The Resume marker (0x160 byte 0 bit 5): an active camera sets it for ~0.3 s from a Resume in its hold (route 92 #5: b0 98 -> b8

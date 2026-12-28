@@ -359,8 +359,8 @@ class CarControllerParams:
   # Scoped takeover (eucd_p3, the V60 full-stop approach): the camera is held in standby only below
   # C1_SCOPED_ENTER_SPEED while approaching a stop, so stock AEB / City Safety stays on at normal speeds. Latched from
   # that low-speed approach through the hold until the drive-off (the gas), exited above C1_SCOPED_EXIT_SPEED.
-  C1_SCOPED_ENTER_SPEED = 25 * CV.KPH_TO_MS
-  C1_SCOPED_EXIT_SPEED = 28 * CV.KPH_TO_MS
+  C1_SCOPED_ENTER_SPEED = 150 * CV.KPH_TO_MS  # feat/v40-noaeb: unscoped to all speeds (was 25; camera AEB standby during any OP stop)
+  C1_SCOPED_EXIT_SPEED = 145 * CV.KPH_TO_MS  # feat/v40-noaeb: unscoped (was 28)
   # Route 9e at 450.66 (handoff 0.54 C): a lead turning left out of the path dropped leadVisible for 108 ms (radar leadOne
   # 99 ms) at 24.7 km/h inside an e2e stop, so OP's solo stop and the takeover's camera Cancel started in that gap, with the
   # camera still tracking that car (0x30 8f). The ECM dropped ACC 1.2 s later (no alert). OP's solo stop (fullstop 0->1) now
@@ -386,8 +386,8 @@ class CarControllerParams:
   # after the camera's last clean active template (panda: VOLVO_C1_TKO_MAX_US 190 s, its replay ceiling VOLVO_C1_C2_MAX_US
   # 200 s; the V40's own service-brake hold limit is 240 s), or at this speed with no resync (panda 45 km/h)
   C1_TKO_TPL_MAX_FRAMES = int(185. / DT_CTRL)
-  C1_TKO_MAX_SPEED = 43 * CV.KPH_TO_MS
-  C1_TKO_EXIT_MAX_SPEED = 48 * CV.KPH_TO_MS  # the ECM-led exit after a takeover (panda: VOLVO_C1_TKO_MAX_KPH + 5)
+  C1_TKO_MAX_SPEED = 150 * CV.KPH_TO_MS  # feat/v40-noaeb: unscoped (was 43)
+  C1_TKO_EXIT_MAX_SPEED = 150 * CV.KPH_TO_MS  # feat/v40-noaeb: unscoped (was 48; panda: VOLVO_C1_TKO_MAX_KPH + 5)
   # OP's Resume in its own hold: the hold (stage 4) this long first, the ECM in its hold (0x145 byte 0 bit 4, b9) and the
   # brake light off this long (OP's own standstill squeeze lights it, route 86; panda VOLVO_C1_BRAKE_LIGHT_HOLD_US 0.5 s)
   C1_TKO_RESUME_MIN_FRAMES = int(1.0 / DT_CTRL)
