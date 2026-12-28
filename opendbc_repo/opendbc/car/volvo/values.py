@@ -611,6 +611,14 @@ class CarControllerParams:
   # so green lights (which don't slow the plan) never pre-charge.
   C1_OP_SIGNAL_PRECHARGE_FLAG = "/data/volvo_c1_signal_precharge"
   C1_SIGNAL_PRECHARGE_ACCEL = -0.6  # m/s^2 (just past C1_OP_BRAKE_ENTER, so the ease-in opens OP's brake gently)
+  # Early (geometry) trigger: a locked mapped light this close whose stop geometry already needs at least this decel opens
+  # the pre-charge even BEFORE the model plan dips, so the hydraulic flag (ACC_BrakeRequest) is on ~1-2 s sooner and the
+  # ~3.5 s BCM build lag is absorbed before the line (route ac: the flag came on too late, 60 m / 40 km/h, and lost the race).
+  # TRADE-OFF: the OSM map is red/green-blind, so this also gently pre-charges approaching a GREEN you're carrying speed at,
+  # until the model commits to go and it self-releases. Opt-in (flag off by default).
+  C1_SIGNAL_PRECHARGE_RANGE_M = 110.
+  C1_SIGNAL_PRECHARGE_SETBACK_M = 6.    # matches volvo_stop_braking.SIGNAL_SETBACK_M
+  C1_SIGNAL_PRECHARGE_MIN_DECEL = 0.6   # m/s^2 of geometric need before pre-charging (a real stop approach, not a far light)
   # OP braking's overshoot limiter drops the hydraulic flags only this much past the target. Below it the request is only
   # eased: route 00000032 at 230.5 s, flags dropped at 0.36 past -1.14 vented the pressure (65 -> 0) and it took 2 s
   # to come back with OP asking -1.6 to -1.9. The LKA brake test keeps C1_BRAKE_TEST_OVERSHOOT.

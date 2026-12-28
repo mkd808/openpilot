@@ -1583,11 +1583,19 @@ class CarController(CarControllerBase):
     stopped_lead = op_brake_ok and not self.c1_ob_stop and lead_decel > 0. and self.c1_want < CCP.C1_STOPPED_LEAD_PLAN
     if stopped_lead:
       op_want = min(op_want, -lead_decel)
-    # Opt-in signal pre-charge (C1_OP_SIGNAL_PRECHARGE_FLAG): while the ease-in is engaging ahead of a mapped light (OP
-    # Braking for stops on, no lead, plan already slowing), open OP's hydraulic braking gently so pressure is building
-    # before the Force Stop episode confirms the stop. It self-releases if the plan stops slowing (a green).
-    signal_precharge = (self.c1_signal_precharge_armed and self.c1_signal_ease and op_brake_ok and
-                        not self.c1_ob_stop and not stopped_lead and CS.out.vEgo > CCP.C1_OP_STOP_BRAKE_MIN_SPEED)
+    # Opt-in EARLY signal pre-charge (C1_OP_SIGNAL_PRECHARGE_FLAG): a locked mapped light within C1_SIGNAL_PRECHARGE_RANGE_M
+    # whose stop geometry already needs >= C1_SIGNAL_PRECHARGE_MIN_DECEL opens OP's hydraulic brake gently while coasting, so
+    # the ACC_BrakeRequest flag is on ~1-2 s before the Force Stop episode confirms and the ~3.5 s BCM build lag is absorbed
+    # before the line (route ac: the flag came on at 60 m / 40 km/h, too late, and lost the race to the lag). Earlier than the
+    # model-plan ease-in. No lead, OP Braking for stops armed, coasting (not accelerating). Self-releases when the stop
+    # commits (real brake takes over) or the plan goes positive (a green). It CAN gently pre-charge at greens (map is colour-blind).
+    signal_pc_m = float(self.c1_plan.signal_ahead)
+    signal_pc_need = (CS.out.vEgo ** 2 / (2. * max(signal_pc_m - CCP.C1_SIGNAL_PRECHARGE_SETBACK_M, 1.))) if signal_pc_m > 0. else 0.
+    signal_precharge = (self.c1_signal_precharge_armed and self.c1_osb_armed and op_brake_ok and
+                        not self.c1_ob_stop and not stopped_lead and not CC.hudControl.leadVisible and
+                        self.c1_want < 0.1 and CS.out.vEgo > CCP.C1_OP_STOP_BRAKE_MIN_SPEED and
+                        0. < signal_pc_m <= CCP.C1_SIGNAL_PRECHARGE_RANGE_M and
+                        signal_pc_need >= CCP.C1_SIGNAL_PRECHARGE_MIN_DECEL)
     if signal_precharge:
       op_want = min(op_want, CCP.C1_SIGNAL_PRECHARGE_ACCEL)
     # a stop on its own starts late enough to reach the line: once stopDecel reaches C1_OP_STOP_ONSET_DECEL; lead braking or
