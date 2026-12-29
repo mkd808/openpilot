@@ -1893,7 +1893,8 @@ class Car(VehicleKeepalive):
           self.CI.CC.frame % self.CI.CC.CCP.ACC_HUD_STEP == 0):
         self.CI.CC.hud_lead_distance_m = self._vw_lead_distance(CC, now_nanos)
       if getattr(self, 'volvo_plan', None) is not None:
-        self.CI.CC.c1_plan = self.volvo_plan.update(time.monotonic_ns(), CS.vEgo, CC.actuators.accel)
+        self.CI.CC.c1_plan = self.volvo_plan.update(time.monotonic_ns(), CS.vEgo, CC.actuators.accel,
+                                                    override=CS.gasPressed or CS.brakePressed)
       self.last_actuators_output, can_sends = self.CI.apply(CC, now_nanos)
       stock_slc = getattr(self, 'stock_slc', None)
       if stock_slc is not None:

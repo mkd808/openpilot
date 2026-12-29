@@ -182,6 +182,54 @@ def stopped_lead_decel(present: bool, d_rel: float, v_ego: float, v_rel: float) 
   return (v_ego ** 2 - APPROACH_V ** 2) / (2. * room)
 
 
+# A lead OP is braking behind can drop out of leadOne before the stop completes (route ad Stop #3: the stopped white Jazz
+# dropped from leadOne at 63 m / t=256.3 s and never came back; the raw ESR track stayed alive but is not plumbed to the
+# planner, so OP stopped ~2 car lengths short against the model horizon). Latch the last live distance when a slow/stopping
+# lead drops out while OP is in a stop, and dead-reckon it (d_rel -= v_ego * dt) down to 0 so the full stop can still aim a
+# fixed gap behind the real bumper. Cleared when a moving lead is reacquired (pulling away), the driver overrides, the car
+# reaches standstill, or the stop context ends. DESIRED_GAP = ~1 car length behind the stopped bumper.
+DESIRED_GAP = 3.8          # m, where the full stop aims behind a live/latched lead
+LEAD_LATCH_MAX_M = 70.     # only latch a lead that was within this (a real stop approach, not a far car)
+LEAD_LATCH_MIN_SPEED = 0.2 # m/s, below it dead-reckoning adds ~nothing and the stop is essentially done
+
+
+class LeadTracker:
+  """Keeps a stop anchor on a lead OP was braking behind even after leadOne drops it, by latching + dead-reckoning."""
+  def __init__(self):
+    self.d = 0.           # tracked distance to the lead bumper (0 = no tracked lead)
+    self.latched = False  # dead-reckoning a dropped lead (vs a live leadOne)
+    self.last_v = 0.      # last live lead absolute speed, to decide if a dropped lead was stopping
+
+  def reset(self):
+    self.d, self.latched, self.last_v = 0., False, 0.
+
+  def update(self, dt: float, v_ego: float, present: bool, d_rel: float, lead_v: float,
+             stop_context: bool, override: bool) -> float:
+    """dt (s), v_ego (m/s), leadOne present/d_rel, lead_v = absolute lead speed (v_ego + vRel). Returns tracked d (0=none)."""
+    if override or v_ego <= LEAD_LATCH_MIN_SPEED:
+      self.reset()
+      return 0.
+    if present and d_rel > 0.:
+      # reacquired a lead that is moving off and no nearer than the latch: it pulled away, stop anchoring
+      if self.latched and lead_v > STOPPED_LEAD_V and d_rel >= self.d - 1.:
+        self.reset()
+        return 0.
+      self.d, self.latched, self.last_v = d_rel, False, lead_v
+      # track every live lead (so a slowing one can be latched if it drops), but only ANCHOR a stopped/stopping one,
+      # never a fast-moving lead we are merely following
+      return self.d if lead_v <= STOPPED_LEAD_V else 0.
+    # no live lead this frame: latch + dead-reckon only a slow/stopping lead that was close, while still in a stop
+    if 0. < self.d <= LEAD_LATCH_MAX_M and (self.latched or (stop_context and self.last_v <= STOPPED_LEAD_V)):
+      self.latched = True
+      self.d = max(self.d - max(v_ego, 0.) * dt, 0.)
+      if self.d <= 0.:
+        self.reset()
+        return 0.
+      return self.d
+    self.reset()
+    return 0.
+
+
 class V40PlanInput:
   """Read the V40-only plan in Card without extending the upstream CarControl schema."""
   def __init__(self):
@@ -192,8 +240,10 @@ class V40PlanInput:
                                    'slcState', 'starpilotLongitudinalPlan'])
     self.decel = StopDecel()
     self.signals = SignalLocator()
+    self.lead_tracker = LeadTracker()
+    self.last_ns = 0
 
-  def update(self, now_ns, speed, accel):
+  def update(self, now_ns, speed, accel, override=False):
     from opendbc.car.volvo.carcontroller import C1Plan
     from openpilot.cereal import log
     from openpilot.selfdrive.modeld.constants import ModelConstants
@@ -210,15 +260,26 @@ class V40PlanInput:
       result.lead_braking = plan.longitudinalPlanSource in (source.lead0, source.lead1, source.lead2)
       result.plan_accel = float(plan.aTarget)
       result.plan_accel_ahead = plan_accel_ahead(plan.accels, ModelConstants.T_IDXS)
+    dt = (now_ns - self.last_ns) / 1e9 if self.last_ns and 0 < now_ns - self.last_ns < COMMIT_MAX_GAP_NS else 0.
+    self.last_ns = now_ns
     if fresh(sm, 'radarState', now_ns):
       lead = sm['radarState'].leadOne
       result.lead_braking |= closing_lead(lead.present, lead.vRel, accel)
       result.stopped_lead_decel = stopped_lead_decel(lead.present, lead.dRel, speed, lead.vRel)
+      # keep a stop anchor on a lead we were braking behind even after leadOne drops it (Idea #1, dead-reckon latch)
+      stop_ctx = result.stop_braking or result.lead_braking or result.stopped_lead_decel > 0.
+      result.tracked_lead_d = self.lead_tracker.update(dt, speed, lead.present, lead.dRel, speed + lead.vRel,
+                                                        stop_ctx, override)
     if sm.updated['gpsLocationExternal'] and sm.valid['gpsLocationExternal']:
       gps = sm['gpsLocationExternal']
       self.signals.locate(gps.hasFix, gps.latitude, gps.longitude, gps.bearingDeg, gps.speed, gps.horizontalAccuracy)
     if sm.alive['gpsLocationExternal'] and sm.valid['gpsLocationExternal']:
       result.signal_ahead = self.signals.value
     horizon = standstill_clear_horizon(sm['modelV2']) if fresh(sm, 'modelV2', now_ns) else None
+    # Idea #2: when a live or latched lead exists, anchor the low-speed full stop a fixed DESIRED_GAP behind the real
+    # bumper instead of only the model's standstill horizon, so a dropped lead no longer leaves OP ~2 car lengths short.
+    if result.tracked_lead_d > 0.:
+      lead_horizon = result.tracked_lead_d - DESIRED_GAP + FULL_STOP_MARGIN_M  # +margin: StopDecel subtracts it back off
+      horizon = lead_horizon if horizon is None else min(horizon, lead_horizon)
     result.stop_decel = self.decel.update(now_ns, result.stop_braking, speed, horizon, result.signal_ahead, full_stop=True)
     return result

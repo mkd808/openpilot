@@ -34,6 +34,7 @@ class C1Plan:
   plan_accel: float | None = None
   stopped_lead_decel: float = 0.
   signal_ahead: float = 0.
+  tracked_lead_d: float = 0.
   resume_blocked: bool = False
 
 
@@ -88,6 +89,9 @@ class CarController(CarControllerBase):
     self.c1_ob_armed = False  # the flag file is on the device
     self.c1_osb_armed = False  # step 5 phase B: OP Braking for stops (its own flag file)
     self.c1_signal_precharge_armed = False  # opt-in: pre-pressurize hydraulics during the signal ease-in
+    self.c1_signal_pc_logged = False  # telemetry: logged this pre-charge window's ARMED line once
+    self.c1_signal_pc_block_logged = False  # telemetry: logged this pre-charge window's block reason once
+    self.c1_lead_latch_logged = False  # telemetry: logged this dropped-lead track once
     self.c1_deepen_armed = False  # stage B: OP deepens the camera's braking (its own flag file)
     self.c1_deepen_req = None  # OP's deeper request while the camera brakes, None while it doesn't deepen
     self.c1_fs_armed = False  # Phase C: full stop (its own flag file)
@@ -1591,13 +1595,44 @@ class CarController(CarControllerBase):
     # commits (real brake takes over) or the plan goes positive (a green). It CAN gently pre-charge at greens (map is colour-blind).
     signal_pc_m = float(self.c1_plan.signal_ahead)
     signal_pc_need = (CS.out.vEgo ** 2 / (2. * max(signal_pc_m - CCP.C1_SIGNAL_PRECHARGE_SETBACK_M, 1.))) if signal_pc_m > 0. else 0.
-    signal_precharge = (self.c1_signal_precharge_armed and self.c1_osb_armed and op_brake_ok and
-                        not self.c1_ob_stop and not stopped_lead and not CC.hudControl.leadVisible and
-                        self.c1_want < 0.1 and CS.out.vEgo > CCP.C1_OP_STOP_BRAKE_MIN_SPEED and
-                        0. < signal_pc_m <= CCP.C1_SIGNAL_PRECHARGE_RANGE_M and
-                        signal_pc_need >= CCP.C1_SIGNAL_PRECHARGE_MIN_DECEL)
+    signal_pc_geo = 0. < signal_pc_m <= CCP.C1_SIGNAL_PRECHARGE_RANGE_M and signal_pc_need >= CCP.C1_SIGNAL_PRECHARGE_MIN_DECEL
+    # Gate on the MAP signal (as the signal ease-in does), NOT op_brake_ok: op_brake_ok needs a confirmed stop
+    # (plan.stop_braking) or a lead, so with no lead it stays False until the Force Stop confirms ~60 m out, and the
+    # pre-charge could never precede it (route ad Stop #1: pcGeo was satisfied at 104 m / 49 km/h but op_brake_ok blocked
+    # it; the flag asserted only at 58 m and lost the race to the ~2.7 s BCM build lag). Keep every other gate so it still
+    # self-releases: already op-braking, a confirmed stop (ob_stop), a stopped-lead brake, a visible lead, the plan going
+    # positive (a green), below the min speed, or the driver/camera taking over.
+    signal_pc_block = ("incapable" if not self.c1_bt_capable else "inactive" if not CC.longActive else
+                       "gas" if CS.out.gasPressed else "brake" if CS.out.brakePressed else "cam" if cam_brakes else
+                       "braketest" if brake_test else "osb" if not self.c1_osb_armed else
+                       "ob_active" if self.c1_ob_active else "ob_stop" if self.c1_ob_stop else
+                       "stopped_lead" if stopped_lead else "lead" if CC.hudControl.leadVisible else
+                       "want" if self.c1_want >= 0.1 else "minspeed" if CS.out.vEgo <= CCP.C1_OP_STOP_BRAKE_MIN_SPEED else None)
+    signal_precharge = self.c1_signal_precharge_armed and signal_pc_geo and signal_pc_block is None
     if signal_precharge:
       op_want = min(op_want, CCP.C1_SIGNAL_PRECHARGE_ACCEL)
+    # Telemetry (carlog): one ARMED line when it fires, one block line (with the reason) when the geometry is met but a
+    # gate stops it. One-shot per pre-charge window, reset once the signal leaves range, so a stop logs at most two lines.
+    if self.c1_signal_precharge_armed and signal_pc_geo:
+      if signal_precharge and not self.c1_signal_pc_logged:
+        carlog.warning(f"volvo_c1_signal_precharge ARMED at {CS.out.vEgo * 3.6:.1f} km/h, light {signal_pc_m:.0f} m, "
+                       f"need {signal_pc_need:.2f}")
+        self.c1_signal_pc_logged = True
+      elif signal_pc_block is not None and not self.c1_signal_pc_block_logged:
+        carlog.warning(f"volvo_c1_signal_precharge blocked ({signal_pc_block}) at {CS.out.vEgo * 3.6:.1f} km/h, "
+                       f"light {signal_pc_m:.0f} m, need {signal_pc_need:.2f}")
+        self.c1_signal_pc_block_logged = True
+    else:
+      self.c1_signal_pc_logged = self.c1_signal_pc_block_logged = False
+    # Telemetry: tracking a stopped lead that dropped out of leadOne (Idea #1 dead-reckon latch), so the stop can still
+    # aim DESIRED_GAP behind the real bumper. One line per latch (carlog, for precharge_check.py's lead-latch gap).
+    tracked_lead_d = float(self.c1_plan.tracked_lead_d)
+    if tracked_lead_d > 0. and not CC.hudControl.leadVisible:
+      if not self.c1_lead_latch_logged:
+        carlog.warning(f"volvo_c1_lead_latch tracking dropped lead at {tracked_lead_d:.1f} m, {CS.out.vEgo * 3.6:.1f} km/h")
+        self.c1_lead_latch_logged = True
+    else:
+      self.c1_lead_latch_logged = False
     # a stop on its own starts late enough to reach the line: once stopDecel reaches C1_OP_STOP_ONSET_DECEL; lead braking or
     # a commanded stop at once. Never on c1_want: while the stop waits OP doesn't brake, so the long controller winds
     # actuators.accel up against the plan and opened the onset on its own (route 8c at 41.4 s: -1.31 at stopDecel 1.08, 95 m

@@ -192,3 +192,50 @@ def test_v40_card_plan(monkeypatch, model_stop, planner_stop, valid, blocked):
     result = inputs.update(time.monotonic_ns(), 10., -1.)
     assert result.resume_blocked == blocked
     assert result.lead_braking and result.plan_accel == -1.25
+
+
+def test_desired_gap_is_one_car_length():
+  assert sb.DESIRED_GAP == 3.8
+
+
+def test_lead_tracker_anchors_only_a_stopped_live_lead():
+  lt = sb.LeadTracker()
+  assert lt.update(0.05, 13., True, 60., 0.0, True, False) == 60.      # stopped lead -> anchored
+  lt2 = sb.LeadTracker()
+  assert lt2.update(0.05, 20., True, 40., 15., True, False) == 0.      # fast lead we follow -> not anchored
+
+
+def test_lead_tracker_latches_and_dead_reckons_a_dropped_lead():
+  lt = sb.LeadTracker()
+  lt.update(0.05, 13., True, 60., 0.0, True, False)                    # live stopped lead at 60 m
+  assert abs(lt.update(0.05, 13., False, 0., 0., True, False) - (60. - 13. * 0.05)) < 1e-6  # dropped -> dead-reckon
+  for _ in range(10):
+    d = lt.update(0.05, 10., False, 0., 0., True, False)
+  assert abs(d - (60. - 13. * 0.05 - 10. * 0.05 * 10)) < 1e-6
+  assert lt.latched
+
+
+def test_lead_tracker_clears_on_override_standstill_and_pullaway():
+  lt = sb.LeadTracker()
+  lt.update(0.05, 13., True, 60., 0.0, True, False)
+  assert lt.update(0.05, 13., False, 0., 0., True, True) == 0.         # driver override
+  lt.update(0.05, 13., True, 60., 0.0, True, False)
+  assert lt.update(0.05, 0.0, False, 0., 0., True, False) == 0.        # v_ego == 0 completes
+  # a fast lead is never latched even if it drops (last_v too high)
+  lt2 = sb.LeadTracker()
+  lt2.update(0.05, 20., True, 40., 15., True, False)
+  assert lt2.update(0.05, 20., False, 0., 0., True, False) == 0.
+  # a latched lead that reacquires a moving one pulling away clears
+  lt3 = sb.LeadTracker()
+  lt3.update(0.05, 10., True, 20., 0.0, True, False)
+  lt3.update(0.05, 10., False, 0., 0., True, False)                    # latch at ~19.5 m
+  assert lt3.update(0.05, 10., True, 25., 8.0, True, False) == 0.      # moving lead 25 m away -> pulled away
+
+
+def test_full_stop_anchor_targets_desired_gap_behind_the_lead():
+  # horizon fed to StopDecel so that the full stop (which subtracts FULL_STOP_MARGIN_M) lands DESIRED_GAP behind the bumper
+  d, v = 8.0, 2.0  # m, m/s (below COMMIT_V)
+  lead_horizon = d - sb.DESIRED_GAP + sb.FULL_STOP_MARGIN_M
+  sd = sb.StopDecel()
+  sd.update(1, True, v, lead_horizon, 0., full_stop=True)
+  assert abs(sd.commit_m - (d - sb.DESIRED_GAP - v * sb.COMMIT_BRAKE_DELAY_S)) < 1e-6
