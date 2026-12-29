@@ -198,37 +198,55 @@ def test_desired_gap_is_one_car_length():
   assert sb.DESIRED_GAP == 3.8
 
 
-def test_lead_tracker_anchors_only_a_stopped_live_lead():
+def _confirm_stopped(lt, d, v_ego=13., n=None):
+  """feed n (default LATCH_CONFIRM_FRAMES) frames of a confirmed-stopped live lead at distance d; returns last tracked."""
+  out = 0.
+  for _ in range(n or sb.LATCH_CONFIRM_FRAMES):
+    out = lt.update(0.05, v_ego, True, d, 0.0, True, False)
+  return out
+
+
+def test_lead_tracker_needs_vlead_confirmation_before_anchoring():
   lt = sb.LeadTracker()
-  assert lt.update(0.05, 13., True, 60., 0.0, True, False) == 60.      # stopped lead -> anchored
+  for _ in range(sb.LATCH_CONFIRM_FRAMES - 1):
+    assert lt.update(0.05, 13., True, 60., 0.0, True, False) == 0.     # not yet confirmed (< 5 frames)
+  assert lt.update(0.05, 13., True, 60., 0.0, True, False) == 60.      # 5th confirmed-stopped frame -> anchored
   lt2 = sb.LeadTracker()
-  assert lt2.update(0.05, 20., True, 40., 15., True, False) == 0.      # fast lead we follow -> not anchored
-
-
-def test_lead_tracker_latches_and_dead_reckons_a_dropped_lead():
-  lt = sb.LeadTracker()
-  lt.update(0.05, 13., True, 60., 0.0, True, False)                    # live stopped lead at 60 m
-  assert abs(lt.update(0.05, 13., False, 0., 0., True, False) - (60. - 13. * 0.05)) < 1e-6  # dropped -> dead-reckon
   for _ in range(10):
-    d = lt.update(0.05, 10., False, 0., 0., True, False)
-  assert abs(d - (60. - 13. * 0.05 - 10. * 0.05 * 10)) < 1e-6
+    assert lt2.update(0.05, 20., True, 40., 15., True, False) == 0.    # a rolling lead is never anchored
+
+
+def test_lead_tracker_latches_only_a_confirmed_stopped_dropped_lead():
+  lt = sb.LeadTracker()
+  _confirm_stopped(lt, 60.)                                            # confirm stopped at 60 m
+  assert abs(lt.update(0.05, 13., False, 0., 0., True, False) - (60. - 13. * 0.05)) < 1e-6  # drops -> dead-reckon
   assert lt.latched
+  # a lead still rolling when it drops is NOT dead-reckoned (this is the Stop #3 fix)
+  lt2 = sb.LeadTracker()
+  for _ in range(10):
+    lt2.update(0.05, 12., True, 50., 3.0, True, False)                 # rolling at 3 m/s -> never confirmed
+  assert lt2.update(0.05, 12., False, 0., 0., True, False) == 0.
+
+
+def test_lead_tracker_floors_dead_reckon_at_5m():
+  lt = sb.LeadTracker()
+  _confirm_stopped(lt, 8.)                                             # confirmed stopped at 8 m
+  d = 8.
+  for _ in range(400):                                                 # dead-reckon well past 5 m
+    d = lt.update(0.05, 2.0, False, 0., 0., True, False)
+  assert d == sb.LEAD_FLOOR_M                                          # never below the 5 m floor
 
 
 def test_lead_tracker_clears_on_override_standstill_and_pullaway():
   lt = sb.LeadTracker()
-  lt.update(0.05, 13., True, 60., 0.0, True, False)
+  _confirm_stopped(lt, 60.)
   assert lt.update(0.05, 13., False, 0., 0., True, True) == 0.         # driver override
-  lt.update(0.05, 13., True, 60., 0.0, True, False)
-  assert lt.update(0.05, 0.0, False, 0., 0., True, False) == 0.        # v_ego == 0 completes
-  # a fast lead is never latched even if it drops (last_v too high)
   lt2 = sb.LeadTracker()
-  lt2.update(0.05, 20., True, 40., 15., True, False)
-  assert lt2.update(0.05, 20., False, 0., 0., True, False) == 0.
-  # a latched lead that reacquires a moving one pulling away clears
+  _confirm_stopped(lt2, 60.)
+  assert lt2.update(0.05, 0.0, False, 0., 0., True, False) == 0.       # v_ego ~ 0 completes
   lt3 = sb.LeadTracker()
-  lt3.update(0.05, 10., True, 20., 0.0, True, False)
-  lt3.update(0.05, 10., False, 0., 0., True, False)                    # latch at ~19.5 m
+  _confirm_stopped(lt3, 20.)
+  lt3.update(0.05, 10., False, 0., 0., True, False)                    # latch
   assert lt3.update(0.05, 10., True, 25., 8.0, True, False) == 0.      # moving lead 25 m away -> pulled away
 
 

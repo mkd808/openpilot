@@ -191,17 +191,25 @@ def stopped_lead_decel(present: bool, d_rel: float, v_ego: float, v_rel: float) 
 DESIRED_GAP = 3.8          # m, where the full stop aims behind a live/latched lead
 LEAD_LATCH_MAX_M = 70.     # only latch a lead that was within this (a real stop approach, not a far car)
 LEAD_LATCH_MIN_SPEED = 0.2 # m/s, below it dead-reckoning adds ~nothing and the stop is essentially done
+# Conservative dead-reckon bias (route ad Stop #3: leadOne dropped at 63 m while the Jazz was still ROLLING to its stop,
+# so a stationary dead-reckon over-closed the gap by ~5 m). Only latch a lead CONFIRMED stopped (vLead <= LATCH_CONFIRM_SPEED
+# for LATCH_CONFIRM_FRAMES in a row); a lead still creeping at 5-15 km/h never triggers a stationary dead-reckon. And floor
+# the dead-reckoned distance at LEAD_FLOOR_M so any residual creep errs toward a slightly LARGER (safe) gap, never closer.
+LATCH_CONFIRM_SPEED = 0.5  # m/s (~1.8 km/h): at or below this the lead counts as truly stopped
+LATCH_CONFIRM_FRAMES = 5   # consecutive confirmed-stopped frames (~0.25 s at 20 Hz) before a dropout may be dead-reckoned
+LEAD_FLOOR_M = 5.0         # m: never dead-reckon a dropped lead below this
 
 
 class LeadTracker:
-  """Keeps a stop anchor on a lead OP was braking behind even after leadOne drops it, by latching + dead-reckoning."""
+  """Keeps a stop anchor on a lead OP was braking behind even after leadOne drops it, by latching + dead-reckoning.
+  Only a lead confirmed stopped (vLead <= LATCH_CONFIRM_SPEED for LATCH_CONFIRM_FRAMES) is anchored or dead-reckoned."""
   def __init__(self):
-    self.d = 0.           # tracked distance to the lead bumper (0 = no tracked lead)
-    self.latched = False  # dead-reckoning a dropped lead (vs a live leadOne)
-    self.last_v = 0.      # last live lead absolute speed, to decide if a dropped lead was stopping
+    self.d = 0.            # tracked distance to the lead bumper (0 = no tracked lead)
+    self.latched = False   # dead-reckoning a dropped lead (vs a live leadOne)
+    self.slow_frames = 0   # consecutive frames the live lead was confirmed stopped (vLead <= LATCH_CONFIRM_SPEED)
 
   def reset(self):
-    self.d, self.latched, self.last_v = 0., False, 0.
+    self.d, self.latched, self.slow_frames = 0., False, 0
 
   def update(self, dt: float, v_ego: float, present: bool, d_rel: float, lead_v: float,
              stop_context: bool, override: bool) -> float:
@@ -214,17 +222,15 @@ class LeadTracker:
       if self.latched and lead_v > STOPPED_LEAD_V and d_rel >= self.d - 1.:
         self.reset()
         return 0.
-      self.d, self.latched, self.last_v = d_rel, False, lead_v
-      # track every live lead (so a slowing one can be latched if it drops), but only ANCHOR a stopped/stopping one,
-      # never a fast-moving lead we are merely following
-      return self.d if lead_v <= STOPPED_LEAD_V else 0.
-    # no live lead this frame: latch + dead-reckon only a slow/stopping lead that was close, while still in a stop
-    if 0. < self.d <= LEAD_LATCH_MAX_M and (self.latched or (stop_context and self.last_v <= STOPPED_LEAD_V)):
+      self.slow_frames = self.slow_frames + 1 if lead_v <= LATCH_CONFIRM_SPEED else 0
+      self.d, self.latched = d_rel, False
+      # anchor a live lead only once it is CONFIRMED stopped (never a rolling one), on its measured distance
+      return self.d if self.slow_frames >= LATCH_CONFIRM_FRAMES else 0.
+    # no live lead this frame: dead-reckon only a lead that was confirmed stopped before it dropped, while still in a stop
+    if 0. < self.d <= LEAD_LATCH_MAX_M and (self.latched or (stop_context and self.slow_frames >= LATCH_CONFIRM_FRAMES)):
       self.latched = True
-      self.d = max(self.d - max(v_ego, 0.) * dt, 0.)
-      if self.d <= 0.:
-        self.reset()
-        return 0.
+      # floor at LEAD_FLOOR_M so residual creep errs toward a larger (safe) gap; standstill/override clears the latch
+      self.d = max(self.d - max(v_ego, 0.) * dt, LEAD_FLOOR_M)
       return self.d
     self.reset()
     return 0.
