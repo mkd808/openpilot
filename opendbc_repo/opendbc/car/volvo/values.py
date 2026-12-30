@@ -116,8 +116,13 @@ class CarControllerParams:
   # 205.6-207.1 s). Until the missing piece is found, OP never sends brake mode or the flags. Whenever the camera
   # brakes, or the car is at a standstill, its frames go out unchanged. volvo_c1.h allows -0.56 to +2.0.
   C1_LONG_ACCEL_MIN = -0.48  # m/s^2; below it the camera's frames go out unchanged
-  C1_LONG_ACCEL_MAX = 1.0
-  C1_LONG_JERK_UP = 2.0  # m/s^3
+  # Launch ramp (feat/v40-launch-ramp): raised 1.0 -> 1.6 for a brisker 5-35 km/h takeoff. 0x280 traction is
+  # round(C1_TRACTION_GAIN(93) * accel) = 149 at +1.6, well under the panda's VOLVO_C1_LONG_TRACTION_MAX (186 / +2.0),
+  # so this stays Python-only with zero panda flash (factory AEB intact). The 0-5 km/h pull-away burst is unchanged
+  # (panda-capped at C1_PA_REQ_MAX=12 / +0.96). Verified on-car launches sat pinned at +1.04 / traction 93 (the old
+  # 1.0 clamp) while delivered aEgo decayed to +0.6-0.9 by 10-20 km/h; the car already delivered +1.98 off the line.
+  C1_LONG_ACCEL_MAX = 1.6
+  C1_LONG_JERK_UP = 2.5  # m/s^3 (1.0->1.6 launch tune: reaches +1.6 in 0.64 s, smooth for the TG-81SC, no lurch)
   C1_LONG_JERK_DOWN = 4.0
   # First drives: never more accel than the camera's own request, so OP can only be gentler than stock ACC
   C1_LONG_CAMERA_CAP = True
@@ -610,7 +615,12 @@ class CarControllerParams:
   # the same ease conditions (OP Braking for stops on, mapped light within C1_SIGNAL_EASE_M, no lead, plan already slowing),
   # so green lights (which don't slow the plan) never pre-charge.
   C1_OP_SIGNAL_PRECHARGE_FLAG = "/data/volvo_c1_signal_precharge"
-  C1_SIGNAL_PRECHARGE_ACCEL = -0.6  # m/s^2 (just past C1_OP_BRAKE_ENTER, so the ease-in opens OP's brake gently)
+  # feat/v40-launch-ramp: -0.6 -> -1.0. On Dec 31 cold-boot stops the -0.6 pre-charge never woke the Mark 25E1/MK60 BCM
+  # (flag->BrakePress0 lag 2-3 s, p0~=2 at the line); the benchmark's clean 0.77 s wake came from a firmer (~-1.44) request.
+  # -1.0 builds BrakePress0 INSIDE the 110->60 m pre-charge window instead of waiting for ob_stop. Stays strictly inside
+  # C1_OP_BRAKE_DEEP_MIN (-2.0), so it's Python-only (no panda flash, factory AEB intact). The MIN_DECEL gate (0.6) and the
+  # green-plan self-release still apply; map is colour-blind, so a green carried at speed now gets a gentle but feelable dab.
+  C1_SIGNAL_PRECHARGE_ACCEL = -1.0  # m/s^2 (opens OP's brake firmly enough to pre-pressurise the BCM before the line)
   # Early (geometry) trigger: a locked mapped light this close whose stop geometry already needs at least this decel opens
   # the pre-charge even BEFORE the model plan dips, so the hydraulic flag (ACC_BrakeRequest) is on ~1-2 s sooner and the
   # ~3.5 s BCM build lag is absorbed before the line (route ac: the flag came on too late, 60 m / 40 km/h, and lost the race).
