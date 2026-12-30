@@ -36,6 +36,7 @@ class C1Plan:
   signal_ahead: float = 0.
   tracked_lead_d: float = 0.
   resume_blocked: bool = False
+  setback_m: float = 6.  # the live "Signal Setback (m)" slider used for the signal stop (volvo_stop_braking.SIGNAL_SETBACK_M default)
 
 
 class CarController(CarControllerBase):
@@ -1613,14 +1614,15 @@ class CarController(CarControllerBase):
       op_want = min(op_want, CCP.C1_SIGNAL_PRECHARGE_ACCEL)
     # Telemetry (carlog): one ARMED line when it fires, one block line (with the reason) when the geometry is met but a
     # gate stops it. One-shot per pre-charge window, reset once the signal leaves range, so a stop logs at most two lines.
+    setback_m = float(self.c1_plan.setback_m)  # the live "Signal Setback (m)" slider, recorded per stop for precharge_check.py
     if self.c1_signal_precharge_armed and signal_pc_geo:
       if signal_precharge and not self.c1_signal_pc_logged:
         carlog.warning(f"volvo_c1_signal_precharge ARMED at {CS.out.vEgo * 3.6:.1f} km/h, light {signal_pc_m:.0f} m, "
-                       f"need {signal_pc_need:.2f}")
+                       f"need {signal_pc_need:.2f}, setback {setback_m:.1f} m")
         self.c1_signal_pc_logged = True
       elif signal_pc_block is not None and not self.c1_signal_pc_block_logged:
         carlog.warning(f"volvo_c1_signal_precharge blocked ({signal_pc_block}) at {CS.out.vEgo * 3.6:.1f} km/h, "
-                       f"light {signal_pc_m:.0f} m, need {signal_pc_need:.2f}")
+                       f"light {signal_pc_m:.0f} m, need {signal_pc_need:.2f}, setback {setback_m:.1f} m")
         self.c1_signal_pc_block_logged = True
     else:
       self.c1_signal_pc_logged = self.c1_signal_pc_block_logged = False

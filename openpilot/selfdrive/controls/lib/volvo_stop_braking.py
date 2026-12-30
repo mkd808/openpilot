@@ -8,6 +8,8 @@ for a stop. Two Starpilot signals count, each only while fresh:
   - Force Stop (Enhanced Stops) is forcing a stop (a confirmed stop sign or light): its episode is running
 """
 
+import math
+
 import numpy as np
 
 FRESH_NS = 500_000_000
@@ -73,11 +75,53 @@ SIGNAL_SETBACK_M = 6.
 SIGNAL_STOP_MAX_M = 200.
 SIGNAL_DECEL_MAX = 2.0  # m/s^2, = COMMIT_MAX
 
+# Live "Signal Setback (m)" slider (Volvo V40 vehicle tab, signal_setback_settings): the setback the stop uses is read from
+# SETBACK_PATH, a plain-text float on the device (no C++ Params key, so no on-car binary rebuild), and clamped to
+# [SETBACK_MIN_M, SETBACK_MAX_M]. An unset / unreadable / out-of-range / non-finite file falls back cleanly to the
+# SIGNAL_SETBACK_M default (6.0 m), so every existing SIGNAL_SETBACK_M == 6.0 path is unchanged. Read once per plan cycle
+# (throttled, SETBACK_RELOAD_S) and passed into signal_stop_decel / StopDecel.update; carcontroller logs the active value.
+SETBACK_PATH = "/data/volvo_c1_setback_m"
+SETBACK_MIN_M = 2.0
+SETBACK_MAX_M = 8.0
+SETBACK_RELOAD_S = 2.0
 
-def signal_stop_decel(v_ego: float, signal_m: float) -> float:
+
+def clamp_setback(value: float) -> float:
+  """The slider value clamped into [SETBACK_MIN_M, SETBACK_MAX_M]; the 6.0 m default for a non-finite reading."""
+  if not math.isfinite(value):
+    return SIGNAL_SETBACK_M
+  return min(SETBACK_MAX_M, max(SETBACK_MIN_M, value))
+
+
+def read_setback(path: str = SETBACK_PATH) -> float:
+  """The active signal setback (m). Defaults cleanly to SIGNAL_SETBACK_M (6.0 m) when unset / unreadable / malformed."""
+  try:
+    with open(path) as f:
+      return clamp_setback(float(f.read().strip()))
+  except (OSError, ValueError, TypeError):
+    return SIGNAL_SETBACK_M
+
+
+class SetbackReader:
+  """Throttled reader of the live setback file, so the plan cycle does not stat/open it every frame."""
+  def __init__(self, path: str = SETBACK_PATH):
+    self.path = path
+    self.value = SIGNAL_SETBACK_M
+    self.checked = -SETBACK_RELOAD_S
+
+  def update(self, now: float | None = None) -> float:
+    import time
+    t = time.monotonic() if now is None else now
+    if t - self.checked >= SETBACK_RELOAD_S:
+      self.checked = t
+      self.value = read_setback(self.path)
+    return self.value
+
+
+def signal_stop_decel(v_ego: float, signal_m: float, setback_m: float = SIGNAL_SETBACK_M) -> float:
   if signal_m <= 0. or signal_m > SIGNAL_STOP_MAX_M or v_ego <= 0.:
     return 0.
-  return min(v_ego ** 2 / (2. * max(signal_m - SIGNAL_SETBACK_M - v_ego * BRAKE_DELAY_S, MIN_STOP_DISTANCE_M)),
+  return min(v_ego ** 2 / (2. * max(signal_m - setback_m - v_ego * BRAKE_DELAY_S, MIN_STOP_DISTANCE_M)),
              SIGNAL_DECEL_MAX)
 
 
@@ -108,12 +152,12 @@ class StopDecel:
     self.commit_ns = 0
 
   def update(self, now_ns: int, stop_braking: bool, v_ego: float, horizon_m: float | None, signal_m: float = 0.,
-             full_stop: bool = False) -> float:
+             full_stop: bool = False, setback_m: float = SIGNAL_SETBACK_M) -> float:
     if not stop_braking:
       self.value, self.at_ns, self.commit_m = 0., 0, None
       return 0.
     margin = FULL_STOP_MARGIN_M if full_stop else STOP_LINE_MARGIN_M
-    decel = max(stop_decel(v_ego, horizon_m, margin), signal_stop_decel(v_ego, signal_m))
+    decel = max(stop_decel(v_ego, horizon_m, margin), signal_stop_decel(v_ego, signal_m, setback_m))
     if full_stop and v_ego < COMMIT_V:
       room = None if horizon_m is None else horizon_m - margin - max(v_ego, 0.) * COMMIT_BRAKE_DELAY_S
       if self.commit_m is None:
@@ -247,6 +291,7 @@ class V40PlanInput:
     self.decel = StopDecel()
     self.signals = SignalLocator()
     self.lead_tracker = LeadTracker()
+    self.setback = SetbackReader()
     self.last_ns = 0
 
   def update(self, now_ns, speed, accel, override=False):
@@ -287,5 +332,8 @@ class V40PlanInput:
     if result.tracked_lead_d > 0.:
       lead_horizon = result.tracked_lead_d - DESIRED_GAP + FULL_STOP_MARGIN_M  # +margin: StopDecel subtracts it back off
       horizon = lead_horizon if horizon is None else min(horizon, lead_horizon)
-    result.stop_decel = self.decel.update(now_ns, result.stop_braking, speed, horizon, result.signal_ahead, full_stop=True)
+    # the live "Signal Setback (m)" slider; logged by the carcontroller so precharge_check records the setting used per stop
+    result.setback_m = self.setback.update(now_ns / 1e9)
+    result.stop_decel = self.decel.update(now_ns, result.stop_braking, speed, horizon, result.signal_ahead,
+                                          full_stop=True, setback_m=result.setback_m)
     return result

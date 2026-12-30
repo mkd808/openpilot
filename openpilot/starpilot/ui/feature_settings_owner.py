@@ -1536,7 +1536,7 @@ class FeatureSettingsOwner:
       return stock_slc_settings.apply(self, request)
     if key == "SubaruRedneckCruise":
       return subaru_software_cruise.apply(self, request)
-    if key in volvo_vehicle_settings.KEYS:
+    if key in volvo_vehicle_settings.APPLY_KEYS:
       return volvo_vehicle_settings.apply(self, request)
     if key in ("VoltSNG", "GMAutoHold", "VoltOnePedalMode"):
       return self._apply_gm_stop(request)

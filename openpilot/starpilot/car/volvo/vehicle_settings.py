@@ -6,13 +6,23 @@ Handoff 0.61: the validated longitudinal / stop-and-go behavior has no rows of i
 core (CarControllerParams.C1_ALPHA_LONG_CORE), explained by ALPHA_LONG_WARNING on the Alpha Longitudinal toggle. What is left
 here is the standalone Auto Brake Hold."""
 
-from openpilot.starpilot.car.volvo import auto_hold_settings
+from openpilot.starpilot.car.volvo import auto_hold_settings, signal_setback_settings
 
+# On/Off preferences (a confirmation dialog, in vehicle_bool.VEHICLE_BOOL_KEYS).
 MODULES = (
   auto_hold_settings,
 )
 BY_KEY = {module.KEY: module for module in MODULES}
 KEYS = frozenset(BY_KEY)
+
+# Numeric sliders (stepped like Stop Distance Adjustment, applied without a confirmation dialog): deliberately kept out of
+# KEYS / VEHICLE_BOOL_KEYS so a 0.5 m step is not a confirm prompt. The owner's apply dispatch uses APPLY_KEYS (KEYS | these).
+SLIDERS = (
+  signal_setback_settings,
+)
+SLIDER_BY_KEY = {module.KEY: module for module in SLIDERS}
+SLIDER_KEYS = frozenset(SLIDER_BY_KEY)
+APPLY_KEYS = KEYS | SLIDER_KEYS
 
 # What Alpha Longitudinal turns on for the V40 (C1_ALPHA_LONG_CORE + the param-114 safety mode chosen at car start)
 ALPHA_LONG_WARNING = (
@@ -38,7 +48,7 @@ def is_v40(fingerprint) -> bool:
 
 def rows(owner, parked: bool) -> list:
   out = []
-  for module in MODULES:
+  for module in (*MODULES, *SLIDERS):
     cap = module.capability(owner)
     if cap is not None:
       out.append(module.row(owner, parked, cap))
@@ -46,7 +56,7 @@ def rows(owner, parked: bool) -> list:
 
 
 def apply(owner, request) -> bool:
-  module = BY_KEY.get(request.key)
+  module = BY_KEY.get(request.key) or SLIDER_BY_KEY.get(request.key)
   return module is not None and module.apply(owner, request)
 
 
