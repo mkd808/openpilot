@@ -46,14 +46,24 @@ def test_long_stop_lead_leaves_driver_presses_resume():
 
 
 def test_would_resume_waits_for_stock_grace():
-  ev = run(held(3.0) + leaving(0.7) + moving())  # lead confirmed at ~0.55 s, would_resume due ~0.95 s
+  # the lead moves (confirmed ~0.55 s) but the hold ends inside the grace window before a Resume is due: stock resumed
+  ev = run(held(3.0) + leaving(0.65) + moving())
   assert "would_resume" not in kinds(ev)
   assert ev[-1][1]["outcome"] == "acc_auto_resume"
   assert not ev[-1][1]["would_resume"]
 
 
+def test_would_resume_fires_within_a_tight_grace():
+  # pullaway latency: once the lead is confirmed leaving, Resume is due within ~STOCK_GRACE_S, not the old 0.4 s stock wait
+  ev = run(held(3.0) + leaving(STOCK_GRACE_S + 1.0) + moving())
+  would = [e for _, e in ev if e["ev"] == "would_resume"]
+  assert would, "Resume must fire once the lead is confirmed leaving"
+  assert would[0]["since_lead_moved_s"] <= STOCK_GRACE_S + 2 * DT   # no stale stock-grace dead time
+  assert STOCK_GRACE_S <= 0.15                                      # keep the pullaway trigger tight
+
+
 def test_short_stop_acc_resumes_itself():
-  ev = run(held(2.0) + leaving(0.7) + moving())
+  ev = run(held(2.0) + leaving(0.65) + moving())
   assert kinds(ev) == ["baseline", "lead_moved", "stop_end"]
   assert ev[-1][1]["outcome"] == "acc_auto_resume"
 

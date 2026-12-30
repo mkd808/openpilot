@@ -29,7 +29,12 @@ BASELINE_LEAD_SPEED = 0.3  # m/s, lead counts as stopped below this
 LEAD_GAP_GROW_M = 0.4     # lead gap growth over the baseline that counts as pulling away
 LEAD_MIN_SPEED = 1.0      # m/s, lead speed that counts as pulling away (a creep of ~0.6 m/s is not a departure)
 LEAD_MOVED_CONFIRM_S = 0.2
-STOCK_GRACE_S = 0.4       # time stock ACC gets to resume by itself before a sender would act
+# Grace after lead_moved before a sender fires, nominally the window stock ACC gets to resume by itself. On the V40 C1 that
+# self-resume does not come from a settled lead-stop: route 000000b0 (hold 28.8 s) the stock ACC released its BrakeHold on the
+# Resume burst but never launched, so the old 0.4 s only added dead time before the driver pre-empted with gas (would_resume
+# landed 0.40 s after lead_moved, gap already 12.8 m). Keep a short confirm so it never races a creep, but no longer wait out a
+# self-resume that does not happen: lead_moved already took LEAD_MOVED_CONFIRM_S of sustained gap growth + vLead > LEAD_MIN_SPEED.
+STOCK_GRACE_S = 0.15      # ~2-3 radar frames after confirmed lead movement
 # Only the radar track that was stopped ahead at the baseline can leave: a vision-only lead (no track) or another track never
 # counts. Routes 9a/9b: a car crossing the intersection became leadOne as a new track (3535 -> 3638, 2133 -> 2368) and its
 # speed read as the lead pulling away, so Resume Assist sent Resume at a red light (the ECM ignored it, handoff 0.49 F1).

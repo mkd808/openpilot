@@ -65,7 +65,7 @@ def test_vision_only_lead_is_never_a_baseline():
 
 def test_a_vanished_lead_is_never_a_departure():
   # the same track pulls away, then drops out of view before the stock grace is over: no Resume (9b's target-dropout case)
-  ev, req = run(hold(3.) + leave(0.8) + hold(2., lead=False))  # moved at ~0.5 s, gone before the 0.4 s grace
+  ev, req = run(hold(3.) + leave(0.65) + hold(2., lead=False))  # moved at ~0.55 s, gone before the grace is over
   assert "lead_moved" in kinds(ev) and "would_resume" not in kinds(ev) and not req
   assert any(e["ev"] == "resume_blocked" and e["blocked"] == ["lead_lost"] for e in ev)
 
