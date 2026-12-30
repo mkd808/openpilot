@@ -61,7 +61,7 @@ def capability(owner):
 
 def row(owner, parked: bool, cap) -> FeatureRow:
   path, low, high, default, clamp = _spec()
-  allowed = owner.authority('vehicle')
+  allowed = owner.authority('parked_preferences')  # car-agnostic "parked + settings" gate ('vehicle' is Toyota-only)
   return FeatureRow(KEY, LABEL, display_value(path, default, clamp), read_raw(path),
                     step=STEP_M, minimum=low, maximum=high, unit='m',
                     available=allowed, default_value=f"{default:.1f}", capability=cap,
@@ -75,7 +75,7 @@ def apply(owner, request, path: str | None = None) -> bool:
   spec_path, low, high, _default, _clamp = _spec()
   path = spec_path if path is None else path
   if (request.capability is None or request.capability != capability(owner) or
-      request.vehicle_fingerprint != owner.vehicle_fingerprint() or not owner.authority('vehicle')):
+      request.vehicle_fingerprint != owner.vehicle_fingerprint() or not owner.authority('parked_preferences')):
     return False
   if request.expected != read_raw(path):
     return False

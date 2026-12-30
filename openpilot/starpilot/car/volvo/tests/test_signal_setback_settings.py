@@ -28,7 +28,8 @@ class Owner:
     return str(self.cp.carFingerprint)
 
   def authority(self, name):
-    return name in ('vehicle', 'parked_preferences') and self.parked
+    # the V40 is editable under the car-agnostic parked gate; 'vehicle' is Toyota-only (always False here), as on-car
+    return name == 'parked_preferences' and self.parked
 
 
 @dataclass
