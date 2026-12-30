@@ -81,8 +81,8 @@ SIGNAL_DECEL_MAX = 2.0  # m/s^2, = COMMIT_MAX
 # SIGNAL_SETBACK_M default (6.0 m), so every existing SIGNAL_SETBACK_M == 6.0 path is unchanged. Read once per plan cycle
 # (throttled, SETBACK_RELOAD_S) and passed into signal_stop_decel / StopDecel.update; carcontroller logs the active value.
 SETBACK_PATH = "/data/volvo_c1_setback_m"
-SETBACK_MIN_M = 2.0
-SETBACK_MAX_M = 8.0
+SETBACK_MIN_M = 0.0
+SETBACK_MAX_M = 10.0
 SETBACK_RELOAD_S = 2.0
 
 

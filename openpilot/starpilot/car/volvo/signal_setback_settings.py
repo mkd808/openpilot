@@ -1,12 +1,12 @@
 """Volvo V40 "Signal Setback (m)" slider on the vehicle settings page: how far before a mapped traffic-light node OP aims to
-stop (volvo_stop_braking.signal_stop_decel). A live tuning slider for the testing branch, 2.0 m - 8.0 m in 0.5 m steps,
+stop (volvo_stop_braking.signal_stop_decel). A live tuning slider for the testing branch, 0.0 m - 10.0 m in 0.5 m steps,
 default 6.0 m.
 
 It is NOT an On/Off preference, so it is registered as a SLIDER (not in vehicle_settings.KEYS / VEHICLE_BOOL_KEYS): a numeric
 FeatureRow stepped like the Stop Distance Adjustment slider, applied straight through without a per-step confirmation dialog.
 
 Its value lives in a plain-text float on the device (SETBACK_PATH, shared with volvo_stop_braking), NOT a C++-registered Params
-key, so the slider needs no on-car binary rebuild. The controls side reads the same file and clamps it to [2.0, 8.0], falling
+key, so the slider needs no on-car binary rebuild. The controls side reads the same file and clamps it to [0.0, 10.0], falling
 back to 6.0 m when unset, so leaving the slider alone keeps the validated default behavior."""
 
 import math

@@ -260,9 +260,9 @@ def test_full_stop_anchor_targets_desired_gap_behind_the_lead():
 
 
 # Live "Signal Setback (m)" slider (volvo_stop_braking + signal_setback_settings): the stop uses the slider's value, read from
-# SETBACK_PATH and clamped to [2.0, 8.0], defaulting cleanly to SIGNAL_SETBACK_M (6.0 m) so every existing path is unchanged.
+# SETBACK_PATH and clamped to [0.0, 10.0], defaulting cleanly to SIGNAL_SETBACK_M (6.0 m) so every existing path is unchanged.
 def test_setback_default_is_unchanged():
-  assert sb.SIGNAL_SETBACK_M == 6.0 and (sb.SETBACK_MIN_M, sb.SETBACK_MAX_M) == (2.0, 8.0)
+  assert sb.SIGNAL_SETBACK_M == 6.0 and (sb.SETBACK_MIN_M, sb.SETBACK_MAX_M) == (0.0, 10.0)
   # the default-signature call (every existing caller) uses 6.0 m: 50 km/h, light 120 m -> 0.96 (the baseline assertion)
   assert abs(sb.signal_stop_decel(50 / 3.6, 120.) - 0.96) < 0.01
   assert sb.signal_stop_decel(50 / 3.6, 120.) == sb.signal_stop_decel(50 / 3.6, 120., sb.SIGNAL_SETBACK_M)
@@ -271,10 +271,10 @@ def test_setback_default_is_unchanged():
 def test_read_setback_defaults_clamps_and_reads(tmp_path):
   path = str(tmp_path / "setback")
   assert sb.read_setback(path) == 6.0            # unset -> default
-  for raw, expect in (("2.0", 2.0), ("3.5", 3.5), ("8.0", 8.0), ("6", 6.0), ("4.5\n", 4.5)):
+  for raw, expect in (("0.0", 0.0), ("2.0", 2.0), ("3.5", 3.5), ("6", 6.0), ("8.0", 8.0), ("10.0", 10.0), ("4.5\n", 4.5)):
     (tmp_path / "setback").write_text(raw)
     assert sb.read_setback(path) == expect
-  for raw, expect in (("1.0", 2.0), ("10.0", 8.0), ("garbage", 6.0), ("nan", 6.0)):
+  for raw, expect in (("-1.0", 0.0), ("11.0", 10.0), ("garbage", 6.0), ("nan", 6.0)):
     # below floor -> clamp up, above ceiling -> clamp down, malformed / non-finite -> default
     (tmp_path / "setback").write_text(raw)
     assert sb.read_setback(path) == expect
@@ -282,30 +282,31 @@ def test_read_setback_defaults_clamps_and_reads(tmp_path):
 
 def test_clamp_setback():
   assert sb.clamp_setback(6.0) == 6.0 and sb.clamp_setback(2.5) == 2.5
-  assert sb.clamp_setback(0.0) == 2.0 and sb.clamp_setback(100.0) == 8.0
+  assert sb.clamp_setback(0.0) == 0.0 and sb.clamp_setback(10.0) == 10.0
+  assert sb.clamp_setback(-5.0) == 0.0 and sb.clamp_setback(100.0) == 10.0
   assert sb.clamp_setback(float("inf")) == 6.0 and sb.clamp_setback(float("nan")) == 6.0
 
 
-@pytest.mark.parametrize('setback_m', [2.0, 3.5, 6.0, 8.0])
+@pytest.mark.parametrize('setback_m', [0.0, 2.0, 6.0, 10.0])
 def test_signal_stop_decel_honors_the_slider(setback_m):
   # a tighter setback leaves more distance to the node -> a gentler steady decel to the line (and vice versa)
   v, m = 50 / 3.6, 120.
   expected = (v ** 2) / (2. * (m - setback_m - v * sb.BRAKE_DELAY_S))
   assert abs(sb.signal_stop_decel(v, m, setback_m) - expected) < 1e-6
   # smaller setback -> stops nearer the node -> larger remaining room -> smaller decel
-  assert sb.signal_stop_decel(v, m, 2.0) < sb.signal_stop_decel(v, m, 8.0)
+  assert sb.signal_stop_decel(v, m, 0.0) < sb.signal_stop_decel(v, m, 10.0)
 
 
 def test_stop_decel_threads_the_setback_through():
   # the map term in StopDecel.update picks up the slider; the model horizon (200 m) is easy here so the map's decel wins.
   # light 120 m (not 60 m, where both setbacks hit the SIGNAL_DECEL_MAX cap) so the setback difference is visible
-  sd2 = sb.StopDecel()
-  sd8 = sb.StopDecel()
-  got2 = sd2.update(1, True, 50 / 3.6, 200., 120., setback_m=2.0)
-  got8 = sd8.update(1, True, 50 / 3.6, 200., 120., setback_m=8.0)
-  assert abs(got2 - sb.signal_stop_decel(50 / 3.6, 120., 2.0)) < 1e-6
-  assert abs(got8 - sb.signal_stop_decel(50 / 3.6, 120., 8.0)) < 1e-6
-  assert 0. < got2 < got8 < sb.SIGNAL_DECEL_MAX  # a farther stop target with the smaller setback is gentler
+  sd0 = sb.StopDecel()
+  sd10 = sb.StopDecel()
+  got0 = sd0.update(1, True, 50 / 3.6, 200., 120., setback_m=0.0)
+  got10 = sd10.update(1, True, 50 / 3.6, 200., 120., setback_m=10.0)
+  assert abs(got0 - sb.signal_stop_decel(50 / 3.6, 120., 0.0)) < 1e-6
+  assert abs(got10 - sb.signal_stop_decel(50 / 3.6, 120., 10.0)) < 1e-6
+  assert 0. < got0 < got10 < sb.SIGNAL_DECEL_MAX  # a farther stop target with the smaller setback is gentler
 
 
 def test_setback_reader_throttles_and_tracks(tmp_path):

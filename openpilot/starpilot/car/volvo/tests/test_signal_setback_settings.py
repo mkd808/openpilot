@@ -6,7 +6,7 @@ import pytest
 
 from opendbc.car.volvo.interface import CarInterface
 from opendbc.car.volvo.values import CAR
-from openpilot.selfdrive.controls.lib.volvo_stop_braking import clamp_setback
+from openpilot.selfdrive.controls.lib.volvo_stop_braking import clamp_setback, SETBACK_MIN_M, SETBACK_MAX_M
 from openpilot.starpilot.car.volvo import signal_setback_settings as ss, vehicle_settings
 from openpilot.starpilot.ui.vehicle_bool import VEHICLE_BOOL_KEYS
 
@@ -47,7 +47,7 @@ class Request:
 def tmp_setback(monkeypatch, tmp_path):
   path = str(tmp_path / 'volvo_c1_setback_m')
   monkeypatch.setattr(ss, 'read_selection', lambda params: __import__('types').SimpleNamespace(readable=True, valid=True, raw=b'v40'))
-  monkeypatch.setattr(ss, '_spec', lambda: (path, 2.0, 8.0, 6.0, clamp_setback))
+  monkeypatch.setattr(ss, '_spec', lambda: (path, SETBACK_MIN_M, SETBACK_MAX_M, 6.0, clamp_setback))
   return path
 
 
@@ -66,12 +66,12 @@ def test_row_defaults_to_six_metres_and_is_a_stepper(tmp_setback):
   o = Owner(v40_params(alpha=True))
   row = ss.row(o, True, ss.capability(o))
   assert row.available and row.value == '6.0' and row.unit == 'm'
-  assert (row.minimum, row.maximum, row.step) == (2.0, 8.0, 0.5)
+  assert (row.minimum, row.maximum, row.step) == (0.0, 10.0, 0.5)
   assert row.default_value == '6.0' and '6.0 m' in row.reason
   assert row.source is None  # unset file
 
 
-@pytest.mark.parametrize('value', ['2.0', '3.5', '6.0', '8.0'])
+@pytest.mark.parametrize('value', ['0.0', '2.0', '6.0', '10.0'])
 def test_apply_round_trips_valid_slider_values(tmp_setback, value):
   o = Owner(v40_params(alpha=True))
   assert set_to(o, value, expected=None)
@@ -84,8 +84,8 @@ def test_apply_round_trips_valid_slider_values(tmp_setback, value):
 
 def test_apply_rejects_out_of_range_and_off_step(tmp_setback):
   o = Owner(v40_params(alpha=True))
-  assert not set_to(o, '1.5')   # below the floor
-  assert not set_to(o, '8.5')   # above the ceiling
+  assert not set_to(o, '-0.5')  # below the floor
+  assert not set_to(o, '10.5')  # above the ceiling
   assert not set_to(o, '4.3')   # not on a 0.5 m step
   assert not set_to(o, 'nan')
   assert not set_to(o, 'words')
