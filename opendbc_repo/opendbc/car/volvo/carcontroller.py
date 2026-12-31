@@ -112,6 +112,8 @@ class CarController(CarControllerBase):
     self.c1_signal_pc_latch_frame = None    # feat/v40-precharge-prime: frame the ARM latch started (None = not latched)
     self.c1_signal_pc_block_frame = None    # frame a soft want/lead/cam blip started (None = clear)
     self.c1_signal_pc_prime_logged = False  # one PRIMING carlog line per coasting prime pulse (bench telemetry)
+    self.c1_force_prime_start = None   # BENCH (bench/v40-force-prime): frame the /data flag's forced prime began (None = idle)
+    self.c1_force_prime_done = False   # BENCH: forced prime already spent its one-shot 3 s window (stays off until the flag is gone)
     self.c1_signal_pc_logged = False  # telemetry: logged this pre-charge window's ARMED line once
     self.c1_signal_pc_block_logged = False  # telemetry: logged this pre-charge window's block reason once
     self.c1_lead_latch_logged = False  # telemetry: logged this dropped-lead track once
@@ -1656,6 +1658,25 @@ class CarController(CarControllerBase):
       self.c1_signal_pc_latch_frame = self.c1_signal_pc_block_frame = None
     signal_precharge = (self.c1_signal_pc_latch_frame is not None and
                         self.frame - self.c1_signal_pc_latch_frame < CCP.C1_SIGNAL_PRECHARGE_LATCH_S / DT_CTRL)
+    # BENCH ONLY (bench/v40-force-prime, parktest.sh --driveway): a /data flag forces one prime pulse on a slow driveway
+    # creep with no mapped light, so actuation can be graded on home Wi-Fi. It bypasses ONLY the geometry/min-speed/want
+    # gates (the reason a driveway can't arm); every genuine safety gate below must still hold, so the panda sees exactly
+    # the same frame it does on a real coasting stop. One-shot, hard-capped to 3.0 s, only in a 0.1-3.3 m/s (<~12 km/h)
+    # creep band. Completely inert without the flag file; clean 5a1b45a275 does not contain this block at all.
+    if self._c1_on("/data/volvo_c1_force_prime"):
+      force_gates_ok = (self.c1_bt_capable and CC.longActive and not CS.out.gasPressed and not CS.out.brakePressed and
+                        not cam_brakes and not brake_test and self.c1_osb_armed and not self.c1_ob_active and
+                        not self.c1_ob_stop and not pc_gps_coarse and not stopped_lead and not pc_lead)
+      if force_gates_ok and not self.c1_force_prime_done and (0.1 < CS.out.vEgo < 3.3):
+        if self.c1_force_prime_start is None:
+          self.c1_force_prime_start = self.frame
+          carlog.warning(f"volvo_c1_signal_precharge FORCE-PRIME (bench flag) at {CS.out.vEgo * 3.6:.1f} km/h")
+        if (self.frame - self.c1_force_prime_start) * DT_CTRL < 3.0:
+          signal_precharge = True
+        else:
+          self.c1_force_prime_done = True  # one-shot spent; stays off until the flag is removed
+    else:
+      self.c1_force_prime_start, self.c1_force_prime_done = None, False
     prime = False  # feat/v40-precharge-prime: set True only in the coasting output branch (c1_ob_active False there)
     if signal_precharge:
       op_want = min(op_want, CCP.C1_SIGNAL_PRECHARGE_ACCEL)
