@@ -645,6 +645,14 @@ class CarControllerParams:
   # and time-boxed, so a settled fix later in the drive is unaffected.)
   C1_SIGNAL_PRECHARGE_GPS_ACC_M = 8.0    # m horizontal accuracy
   C1_SIGNAL_PRECHARGE_GPS_WARMUP_S = 120.  # s after boot the stricter guard applies
+  # feat/v40-precharge-prime (bench test): keep an ARM latched through a brief 0.1-1.4 s want/lead/cam blip so a
+  # transient self-release does not cancel the BCM pressure build, and drive a gentle hydraulic priming pulse during
+  # coasting without waiting for a confirmed stop/lead (op_brake_ok / c1_ob_active). A soft block that persists past
+  # *_BLIP_S drops the latch (a sustained `want` is a green, not a red approach); *_LATCH_S caps the whole window.
+  # The priming request is the existing C1_SIGNAL_PRECHARGE_ACCEL (-1.0), inside C1_OP_BRAKE_DEEP_MIN (-2.0) -> still
+  # Python-only, no panda flash, factory AEB intact. Verify panda acceptance + BrakePress on a parked bench first.
+  C1_SIGNAL_PRECHARGE_LATCH_S = 6.0   # max latched priming window
+  C1_SIGNAL_PRECHARGE_BLIP_S = 1.5    # tolerate a soft want/lead/cam block only this long before dropping the latch
   # OP braking's overshoot limiter drops the hydraulic flags only this much past the target. Below it the request is only
   # eased: route 00000032 at 230.5 s, flags dropped at 0.36 past -1.14 vented the pressure (65 -> 0) and it took 2 s
   # to come back with OP asking -1.6 to -1.9. The LKA brake test keeps C1_BRAKE_TEST_OVERSHOOT.

@@ -109,6 +109,9 @@ class CarController(CarControllerBase):
     self.c1_ob_armed = False  # the flag file is on the device
     self.c1_osb_armed = False  # step 5 phase B: OP Braking for stops (its own flag file)
     self.c1_signal_precharge_armed = False  # opt-in: pre-pressurize hydraulics during the signal ease-in
+    self.c1_signal_pc_latch_frame = None    # feat/v40-precharge-prime: frame the ARM latch started (None = not latched)
+    self.c1_signal_pc_block_frame = None    # frame a soft want/lead/cam blip started (None = clear)
+    self.c1_signal_pc_prime_logged = False  # one PRIMING carlog line per coasting prime pulse (bench telemetry)
     self.c1_signal_pc_logged = False  # telemetry: logged this pre-charge window's ARMED line once
     self.c1_signal_pc_block_logged = False  # telemetry: logged this pre-charge window's block reason once
     self.c1_lead_latch_logged = False  # telemetry: logged this dropped-lead track once
@@ -1634,7 +1637,26 @@ class CarController(CarControllerBase):
                        "gps_converging" if pc_gps_coarse else
                        "stopped_lead" if stopped_lead else "lead" if pc_lead else
                        "want" if self.c1_want >= 0.1 else "minspeed" if CS.out.vEgo <= CCP.C1_OP_STOP_BRAKE_MIN_SPEED else None)
-    signal_precharge = self.c1_signal_precharge_armed and signal_pc_geo and signal_pc_block is None
+    # feat/v40-precharge-prime: latch the ARM through a transient want/lead/cam blip (0.1-1.4 s) so it is not cancelled
+    # before the BCM pressure builds. signal_pc_block returns the first reason in the chain; a soft blip is only
+    # want/lead/cam (any hard driver/camera/osb/min-speed/geometry release is returned before them and drops the latch
+    # at once). A soft block that persists past C1_SIGNAL_PRECHARGE_BLIP_S also drops it (a sustained `want` is a green).
+    clear = self.c1_signal_precharge_armed and signal_pc_geo and signal_pc_block is None
+    soft = self.c1_signal_precharge_armed and signal_pc_geo and signal_pc_block in ("want", "lead", "cam")
+    if clear:
+      self.c1_signal_pc_block_frame = None
+      if self.c1_signal_pc_latch_frame is None:
+        self.c1_signal_pc_latch_frame = self.frame
+    elif soft and self.c1_signal_pc_latch_frame is not None:
+      if self.c1_signal_pc_block_frame is None:
+        self.c1_signal_pc_block_frame = self.frame
+      if self.frame - self.c1_signal_pc_block_frame >= CCP.C1_SIGNAL_PRECHARGE_BLIP_S / DT_CTRL:
+        self.c1_signal_pc_latch_frame = self.c1_signal_pc_block_frame = None
+    else:
+      self.c1_signal_pc_latch_frame = self.c1_signal_pc_block_frame = None
+    signal_precharge = (self.c1_signal_pc_latch_frame is not None and
+                        self.frame - self.c1_signal_pc_latch_frame < CCP.C1_SIGNAL_PRECHARGE_LATCH_S / DT_CTRL)
+    prime = False  # feat/v40-precharge-prime: set True only in the coasting output branch (c1_ob_active False there)
     if signal_precharge:
       op_want = min(op_want, CCP.C1_SIGNAL_PRECHARGE_ACCEL)
     # Telemetry (carlog): one ARMED line when it fires, one block line (with the reason) when the geometry is met but a
@@ -1798,18 +1820,27 @@ class CarController(CarControllerBase):
         accel = CCP.C1_LONG_ACCEL_MIN
       if CCP.C1_LONG_CAMERA_CAP and not tko_standby:  # in the takeover the camera's request is a frozen template's
         accel = min(accel, max(self.c1_cam_accel, CCP.C1_LONG_ACCEL_MIN))
+      prime = signal_precharge and not brake_test  # coast path => c1_ob_active is False here by construction
+      if prime:  # feat/v40-precharge-prime: gentle hydraulic priming while coasting (jerk-limited by the ramp below)
+        accel = min(accel, CCP.C1_SIGNAL_PRECHARGE_ACCEL)
+        if not self.c1_signal_pc_prime_logged:  # bench telemetry: one line per prime pulse (parktest.sh parses it)
+          carlog.warning(f"volvo_c1_signal_precharge PRIMING at {CS.out.vEgo * 3.6:.1f} km/h, accel {accel:+.2f}")
+          self.c1_signal_pc_prime_logged = True
+      if not prime:
+        self.c1_signal_pc_prime_logged = False
       # ramp from the last request, within OP's range: after the camera's braking that is OP's floor
       last = min(max(self.c1_accel, CCP.C1_LONG_ACCEL_MIN), CCP.C1_LONG_ACCEL_MAX)
       accel = min(max(accel, last - CCP.C1_LONG_JERK_DOWN * DT_CTRL), last + CCP.C1_LONG_JERK_UP * DT_CTRL)
       self.c1_accel = accel
       mode = c1_next_long_mode(self.c1_long_mode, accel)
       self.c1_long_mode = LongMode.COAST if mode == LongMode.BRAKE else mode
-      if self.c1_ease_in and accel < 0.:
-        self.c1_long_mode = LongMode.BRAKE  # engine braking in brake mode, without the hydraulic flags
+      if (self.c1_ease_in or prime) and accel < 0.:
+        self.c1_long_mode = LongMode.BRAKE  # ease_in: engine braking, no hydraulic flags. prime: flags go out via c1_bt_flags.
 
     test_flags = brake_test and not self.c1_bt_release
     op_flags = self.c1_ob_active and not self.c1_ob_release and not cam_releasing
-    self.c1_bt_flags = (test_flags or op_flags) and not cam_owns and self.c1_long_mode == LongMode.BRAKE and self.c1_accel < 0.
+    self.c1_bt_flags = ((test_flags or op_flags or prime) and not cam_owns and
+                        self.c1_long_mode == LongMode.BRAKE and self.c1_accel < 0.)
     sends = []
     if (self.c1_fs_stage == 5 and self.c1_c2_failed) or self.c1_c2_end is not None:
       return []  # the hold ended after the camera's standby: the panda has dropped the controls
