@@ -37,6 +37,25 @@ class C1Plan:
   tracked_lead_d: float = 0.
   resume_blocked: bool = False
   setback_m: float = 6.  # the live "Signal Setback (m)" slider used for the signal stop (volvo_stop_braking.SIGNAL_SETBACK_M default)
+  lead_present: bool = False  # radarState.leadOne present (for the signal pre-charge close-moving-lead gate)
+  lead_d_rel: float = 0.      # leadOne dRel (m)
+  lead_v: float = 0.          # absolute lead speed = vEgo + leadOne vRel (m/s)
+  gps_accuracy_m: float = 0.  # gpsLocationExternal horizontalAccuracy (m), for the cold-boot pre-charge guard
+
+
+def signal_precharge_lead_blocks(present: bool, d_rel: float, lead_v: float) -> bool:
+  """True when a CLOSE, MOVING lead is actively pacing the car, so the signal pre-charge must wait. A far or stopped
+  lead (e.g. a car stopped well up the queue at the red) returns False, so the pre-charge still arms (Dec 31 R1/R2
+  audit: this removed the >6 m early-stall that any-leadVisible used to cause)."""
+  return bool(present and d_rel < CarControllerParams.C1_SIGNAL_PRECHARGE_LEAD_NEAR_M
+              and lead_v > CarControllerParams.C1_SIGNAL_PRECHARGE_LEAD_MOVE_V)
+
+
+def signal_precharge_gps_blocks(accuracy_m: float, elapsed_s: float) -> bool:
+  """True when GPS is still coarse (hAcc above the limit) inside the cold-boot warm-up window, so the mapped-node
+  distance is not yet trusted for the pre-charge (R1/R2: full 3D lock took 37-46 s)."""
+  return bool(accuracy_m > CarControllerParams.C1_SIGNAL_PRECHARGE_GPS_ACC_M
+              and elapsed_s < CarControllerParams.C1_SIGNAL_PRECHARGE_GPS_WARMUP_S)
 
 
 class CarController(CarControllerBase):
@@ -1603,11 +1622,17 @@ class CarController(CarControllerBase):
     # it; the flag asserted only at 58 m and lost the race to the ~2.7 s BCM build lag). Keep every other gate so it still
     # self-releases: already op-braking, a confirmed stop (ob_stop), a stopped-lead brake, a visible lead, the plan going
     # positive (a green), below the min speed, or the driver/camera taking over.
+    # Narrowed lead gate + cold-boot GPS guard (Dec 31 R1/R2 audit): only a CLOSE, MOVING lead actively pacing the car
+    # blocks the pre-charge (a far/stopped car at the red no longer does); and a coarse fix early after boot blocks it
+    # with a clear reason instead of firing on an un-converged node distance.
+    pc_lead = signal_precharge_lead_blocks(self.c1_plan.lead_present, self.c1_plan.lead_d_rel, self.c1_plan.lead_v)
+    pc_gps_coarse = signal_precharge_gps_blocks(self.c1_plan.gps_accuracy_m, self.frame * DT_CTRL)
     signal_pc_block = ("incapable" if not self.c1_bt_capable else "inactive" if not CC.longActive else
                        "gas" if CS.out.gasPressed else "brake" if CS.out.brakePressed else "cam" if cam_brakes else
                        "braketest" if brake_test else "osb" if not self.c1_osb_armed else
                        "ob_active" if self.c1_ob_active else "ob_stop" if self.c1_ob_stop else
-                       "stopped_lead" if stopped_lead else "lead" if CC.hudControl.leadVisible else
+                       "gps_converging" if pc_gps_coarse else
+                       "stopped_lead" if stopped_lead else "lead" if pc_lead else
                        "want" if self.c1_want >= 0.1 else "minspeed" if CS.out.vEgo <= CCP.C1_OP_STOP_BRAKE_MIN_SPEED else None)
     signal_precharge = self.c1_signal_precharge_armed and signal_pc_geo and signal_pc_block is None
     if signal_precharge:

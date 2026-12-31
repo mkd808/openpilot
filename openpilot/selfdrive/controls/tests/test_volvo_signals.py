@@ -25,6 +25,22 @@ def test_lights_behind_beside_or_far_dont_count():
   assert vs.ahead_m(LAT, LON, 90., [at(north_m=100)]) == 0.  # on the cross road
 
 
+def test_long_range_scan_sees_lights_to_250m():
+  # the widened pre-charge scan relies on SignalLocator reporting aligned lights out to AHEAD_M (250 m)
+  assert abs(vs.ahead_m(LAT, LON, 0., [at(north_m=240)]) - 240) < 0.5   # aligned, 240 m ahead
+  assert vs.ahead_m(LAT, LON, 0., [at(north_m=300)]) == 0.              # still nothing beyond 250 m
+
+
+def test_long_range_side_street_rejected():
+  # at 200-250 m a perpendicular or parallel side-street light must NOT be reported (no early pre-charge for it)
+  assert vs.ahead_m(LAT, LON, 0., [at(east_m=250)]) == 0.               # 90deg off: light on the cross road 250 m east
+  assert vs.ahead_m(LAT, LON, 0., [at(north_m=250, east_m=50)]) == 0.   # parallel road: 250 m ahead, 50 m to the side
+  # the along/cross corridor is ~+-8.5deg (12 m lane floor) beyond 80 m: ~36 m lateral at 240 m is in, ~45 m is out.
+  # ahead_m returns the along-track distance (~240), not the straight-line to the node.
+  assert abs(vs.ahead_m(LAT, LON, 0., [at(north_m=240, east_m=30)]) - 240) < 1.0   # 30 m lateral at 240 m: accepted
+  assert vs.ahead_m(LAT, LON, 0., [at(north_m=240, east_m=45)]) == 0.              # 45 m lateral at 240 m: rejected
+
+
 def test_locator_needs_a_good_moving_fix(tmp_path):
   path = tmp_path / "signals.json"
   path.write_text(json.dumps({"signals": [list(at(north_m=120))]}))

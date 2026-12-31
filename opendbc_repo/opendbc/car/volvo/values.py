@@ -626,9 +626,25 @@ class CarControllerParams:
   # ~3.5 s BCM build lag is absorbed before the line (route ac: the flag came on too late, 60 m / 40 km/h, and lost the race).
   # TRADE-OFF: the OSM map is red/green-blind, so this also gently pre-charges approaching a GREEN you're carrying speed at,
   # until the model commits to go and it self-releases. Opt-in (flag off by default).
-  C1_SIGNAL_PRECHARGE_RANGE_M = 110.
+  # Widened 110 -> 250 m (matches SignalLocator AHEAD_M) so the pre-charge can wake the Mark 25E1 / MK60 BCM pump up to
+  # ~11-15 s out at 60-80 km/h. The MIN_DECEL (0.6) gate still scales the actual arm point with speed (a 250 m light only
+  # needs >= 0.6 above ~62 km/h; slower approaches arm closer), and SignalLocator's along/cross corridor (<= +-8.5 deg
+  # beyond 80 m, +-12 m lane floor) rejects perpendicular and parallel side-street lights at this range.
+  C1_SIGNAL_PRECHARGE_RANGE_M = 250.
   C1_SIGNAL_PRECHARGE_SETBACK_M = 6.    # matches volvo_stop_braking.SIGNAL_SETBACK_M
   C1_SIGNAL_PRECHARGE_MIN_DECEL = 0.6   # m/s^2 of geometric need before pre-charging (a real stop approach, not a far light)
+  # Lead gate (Dec 31 2026 R1/R2 audit): a far or STOPPED car ahead at the red must not block the signal pre-charge. On
+  # route b8 one blocked(lead) fired at 104 m / 49 km/h behind a car stopped far up the queue, and route b7 a
+  # blocked(stopped_lead) at 67 m, leaving the >6 m early-stall. Only a CLOSE, MOVING lead actively pacing the car (nearer
+  # than *_NEAR_M and moving faster than *_MOVE_V) should block it; a stopped/far lead lets the pre-charge arm as normal.
+  C1_SIGNAL_PRECHARGE_LEAD_NEAR_M = 45.  # m: a lead nearer than this ...
+  C1_SIGNAL_PRECHARGE_LEAD_MOVE_V = 2.0  # m/s: ... AND faster than this is actively pacing -> block the pre-charge
+  # Cold-boot GPS guard (R1/R2: full 3D lock took 37-46 s): a coarse fix (hAcc above *_GPS_ACC_M) inside the first
+  # *_GPS_WARMUP_S after boot is not trusted for the pre-charge node distance. Log blocked(gps_converging) instead of
+  # firing on an un-converged position. (SignalLocator already needs hAcc <= 15 m to emit a distance; this is stricter
+  # and time-boxed, so a settled fix later in the drive is unaffected.)
+  C1_SIGNAL_PRECHARGE_GPS_ACC_M = 8.0    # m horizontal accuracy
+  C1_SIGNAL_PRECHARGE_GPS_WARMUP_S = 120.  # s after boot the stricter guard applies
   # OP braking's overshoot limiter drops the hydraulic flags only this much past the target. Below it the request is only
   # eased: route 00000032 at 230.5 s, flags dropped at 0.36 past -1.14 vented the pressure (65 -> 0) and it took 2 s
   # to come back with OP asking -1.6 to -1.9. The LKA brake test keeps C1_BRAKE_TEST_OVERSHOOT.

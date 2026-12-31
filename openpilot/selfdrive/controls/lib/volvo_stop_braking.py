@@ -72,7 +72,10 @@ def stop_decel(v_ego: float, horizon_m: float | None, margin_m: float = STOP_LIN
 # before it). Never firmer than SIGNAL_DECEL_MAX: near the node the 5 m floor asked 5.6 m/s^2 (9a at 114.6 s), which the
 # brake module (still building below 25 km/h) only turns into a shorter stop.
 SIGNAL_SETBACK_M = 6.
-SIGNAL_STOP_MAX_M = 200.
+SIGNAL_STOP_MAX_M = 200.  # kept at 200: this caps the StopDecel SIGNAL term, not the pre-charge scan. Raising it to 260
+# was requested alongside the 250 m scan, but it would extend the proven stop curve's reach (a new <=~0.7 m/s^2 at
+# 200-250 m) and change StopDecel, which we are keeping unchanged. The 250 m early scan is delivered by the pre-charge
+# range (C1_SIGNAL_PRECHARGE_RANGE_M = 250) alone; StopDecel's proven curve + terminal creep stay bit-identical.
 SIGNAL_DECEL_MAX = 2.0  # m/s^2, = COMMIT_MAX
 
 # Live "Signal Setback (m)" slider (Volvo V40 vehicle tab, signal_setback_settings): the setback the stop uses is read from
@@ -315,6 +318,7 @@ class V40PlanInput:
     self.last_ns = now_ns
     if fresh(sm, 'radarState', now_ns):
       lead = sm['radarState'].leadOne
+      result.lead_present, result.lead_d_rel, result.lead_v = bool(lead.present), float(lead.dRel), float(speed + lead.vRel)
       result.lead_braking |= closing_lead(lead.present, lead.vRel, accel)
       result.stopped_lead_decel = stopped_lead_decel(lead.present, lead.dRel, speed, lead.vRel)
       # keep a stop anchor on a lead we were braking behind even after leadOne drops it (Idea #1, dead-reckon latch)
@@ -326,6 +330,7 @@ class V40PlanInput:
       self.signals.locate(gps.hasFix, gps.latitude, gps.longitude, gps.bearingDeg, gps.speed, gps.horizontalAccuracy)
     if sm.alive['gpsLocationExternal'] and sm.valid['gpsLocationExternal']:
       result.signal_ahead = self.signals.value
+      result.gps_accuracy_m = float(sm['gpsLocationExternal'].horizontalAccuracy)
     horizon = standstill_clear_horizon(sm['modelV2']) if fresh(sm, 'modelV2', now_ns) else None
     # Idea #2: when a live or latched lead exists, anchor the low-speed full stop a fixed DESIRED_GAP behind the real
     # bumper instead of only the model's standstill horizon, so a dropped lead no longer leaves OP ~2 car lengths short.
