@@ -323,6 +323,11 @@ PROFILES['large']['widgets'][CEM_GAUGE_WIDGET] = _widget('CEM road gauge', CEM_G
 for _profile, _geometry in {"large": (112, 70, 165, 294), "compact": (45, 28, 220, 12)}.items():
   PROFILES[_profile]["widgets"]["rear_fog"] = _widget("Rear fog indicator", "rear_fog", *_geometry)
 
+# feat/v40-telemetry-panel: a full-height developer telemetry sidebar (large profile, user-toggleable).
+TELEMETRY_PANEL_WIDGET = "telemetry_panel"
+PROFILES['large']['widgets'][TELEMETRY_PANEL_WIDGET] = _widget('Telemetry panel', TELEMETRY_PANEL_WIDGET, 300, 820, 30, 150)
+PROFILES['large']['widgets'][TELEMETRY_PANEL_WIDGET]['default']['enabled'] = False  # off by default; opt in from the widget toggles
+
 ROAD_BASE_WIDTH = 1860
 SIDEBAR_EXTRA = 300
 ANCHOR_SHIFT = {"steering_wheel": 1.0, "pip_right": 1.0, NAV_CARD_WIDGET: 1.0, NAV_MAP_WIDGET: 1.0,

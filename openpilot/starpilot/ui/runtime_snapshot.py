@@ -1020,7 +1020,15 @@ class RuntimeSnapshotAdapter:
       0 < drive_id == display_force_stop.driveStartMonoTime < display_force_stop.modelMonoTime ==
       getattr(display_plan, 'modelMonoTime', None) <= display_force_stop.sourcePlanMonoTime ==
       sm.logMonoTime['longitudinalPlan'] == sm.logMonoTime['starpilotLongitudinalPlan'])
+    _tp_act = getattr(getattr(display_control, 'actuators', None), 'accel', None) if display_control is not None else None
     onroad = OnroadState(weather_location=weather_location, developer_metrics=developer_metrics, stop_sign_observed_ns=stop_observed_ns,
+                         tp_accel_mps2=(float(display_car.aEgo) if display_car_valid else None),
+                         tp_accel_cmd_mps2=(float(_tp_act) if _tp_act is not None else None),
+                         tp_gas_frac=((float(getattr(display_car, 'gas')) if hasattr(display_car, 'gas')
+                                       else (1.0 if getattr(display_car, 'gasPressed', False) else 0.0)) if display_car_valid else 0.),
+                         tp_brake_frac=(float(getattr(display_car, 'brake', 0.) or 0.) if display_car_valid else 0.),
+                         tp_gear=(str(getattr(display_car, 'gearShifter', '')).split('.')[-1].lower() if display_car_valid else ''),
+                         tp_long_source=(str(getattr(display_plan, 'longitudinalPlanSource', '')).split('.')[-1] if display_plan is not None else ''),
                          engaged=display_lat_active or display_long_active or longitudinal_overridden, camera_available=started,
                          speed_mps=raw_speed, cruise_kph=cruise, resume_kph=resume_kph, speed_limit=observation,
                          speed_display_offset_percent=self._customization_value.get("speedDisplayOffset", 0.),

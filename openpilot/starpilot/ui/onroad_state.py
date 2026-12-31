@@ -245,6 +245,13 @@ class OnroadState:
   observed_ns: int = 0
   viewport_width: float = 2160.0
   developer_metrics: tuple[DeveloperMetric, ...] = ()
+  # telemetry_panel widget inputs (feat/v40-telemetry-panel)
+  tp_accel_mps2: float | None = None
+  tp_accel_cmd_mps2: float | None = None
+  tp_gas_frac: float = 0.0
+  tp_brake_frac: float = 0.0
+  tp_gear: str = ''
+  tp_long_source: str = ''
   slc_prompt_open: bool = False
   quick_select_open: bool = False
   slc_wheel_confirmation_available: bool = False
