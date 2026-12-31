@@ -234,6 +234,8 @@ struct StarPilotCarState @0xf35cc4560bbf6ec2 {
   toyotaRadarBrakeHold @42 :Bool;  # paired carState is in the brake-only Prius radar hold
   preapRadarStatus @43 :UInt8;  # Tesla pre-AP radar: 0 = leads available, 1 = points withheld, 2 = radar silent
   preapFollowDial @44 :UInt8;  # Tesla pre-AP cruise-stalk distance dial: 1..7, 0 = not reported
+  c1BrakePress0 @45 :UInt16;  # Volvo V40 C1: raw 0x1B0 BrakePress0 (BCM hydraulic pressure counts), 0 = none/unavailable
+  c1SignalPrecharge @46 :Bool;  # feat/v40-precharge-prime: signal pre-charge ARM latch active (prior control cycle)
 
   struct ToyotaCruise {
     version @0 :UInt16;

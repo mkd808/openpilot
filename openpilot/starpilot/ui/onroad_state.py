@@ -252,6 +252,8 @@ class OnroadState:
   tp_brake_frac: float = 0.0
   tp_gear: str = ''
   tp_long_source: str = ''
+  tp_brake_press0: int = 0       # Volvo V40 C1: raw 0x1B0 BrakePress0 (BCM hydraulic pressure counts)
+  tp_precharge: bool = False     # feat/v40-precharge-prime: signal pre-charge ARM latch active
   slc_prompt_open: bool = False
   quick_select_open: bool = False
   slc_wheel_confirmation_available: bool = False

@@ -1029,6 +1029,8 @@ class RuntimeSnapshotAdapter:
                          tp_brake_frac=(float(getattr(display_car, 'brake', 0.) or 0.) if display_car_valid else 0.),
                          tp_gear=(str(getattr(display_car, 'gearShifter', '')).split('.')[-1].lower() if display_car_valid else ''),
                          tp_long_source=(str(getattr(display_plan, 'longitudinalPlanSource', '')).split('.')[-1] if display_plan is not None else ''),
+                         tp_brake_press0=(int(getattr(drive_mode_source, 'c1BrakePress0', 0)) if drive_mode_source is not None else 0),
+                         tp_precharge=bool(getattr(drive_mode_source, 'c1SignalPrecharge', False)) if drive_mode_source is not None else False,
                          engaged=display_lat_active or display_long_active or longitudinal_overridden, camera_available=started,
                          speed_mps=raw_speed, cruise_kph=cruise, resume_kph=resume_kph, speed_limit=observation,
                          speed_display_offset_percent=self._customization_value.get("speedDisplayOffset", 0.),

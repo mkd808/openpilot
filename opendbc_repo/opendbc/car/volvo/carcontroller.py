@@ -110,6 +110,7 @@ class CarController(CarControllerBase):
     self.c1_osb_armed = False  # step 5 phase B: OP Braking for stops (its own flag file)
     self.c1_signal_precharge_armed = False  # opt-in: pre-pressurize hydraulics during the signal ease-in
     self.c1_signal_pc_latch_frame = None    # feat/v40-precharge-prime: frame the ARM latch started (None = not latched)
+    self.c1_signal_precharge_active = False  # UI telemetry: latched AND within LATCH_S cap (card.py -> starpilotCarState)
     self.c1_signal_pc_block_frame = None    # frame a soft want/lead/cam blip started (None = clear)
     self.c1_signal_pc_prime_logged = False  # one PRIMING carlog line per coasting prime pulse (bench telemetry)
     self.c1_signal_pc_logged = False  # telemetry: logged this pre-charge window's ARMED line once
@@ -1656,6 +1657,7 @@ class CarController(CarControllerBase):
       self.c1_signal_pc_latch_frame = self.c1_signal_pc_block_frame = None
     signal_precharge = (self.c1_signal_pc_latch_frame is not None and
                         self.frame - self.c1_signal_pc_latch_frame < CCP.C1_SIGNAL_PRECHARGE_LATCH_S / DT_CTRL)
+    self.c1_signal_precharge_active = bool(signal_precharge)  # UI telemetry (read next cycle by card.py)
     prime = False  # feat/v40-precharge-prime: set True only in the coasting output branch (c1_ob_active False there)
     if signal_precharge:
       op_want = min(op_want, CCP.C1_SIGNAL_PRECHARGE_ACCEL)

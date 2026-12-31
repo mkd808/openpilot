@@ -343,6 +343,8 @@ class TelemetryPanelWidget:
     cmd = state.tp_accel_cmd_mps2 if state.tp_accel_cmd_mps2 is not None else 0.0
     if state.force_stop:
       return 'STOP / HOLD', self.AMBER
+    if state.tp_precharge:  # pre-charge precedes the real brake path; show it ahead of OP BRAKE/LEAD/CRUISE
+      return 'PRECHARGE', self.AMBER
     if not (state.longitudinal_active or state.cruise_active or state.engaged):
       return 'STANDBY', self.DIM
     if 'lead' in src or state.lead_detected:
@@ -413,6 +415,13 @@ class TelemetryPanelWidget:
       if frac * cw > 1:
         rl.draw_rectangle_rounded(rl.Rectangle(cx, cur, frac * cw, 18), 0.5, 8, color)
       cur += 32
+
+    # Volvo V40 C1 BCM hydraulic pressure (0x1B0 BrakePress0) — the real pre-charge feedback
+    p0 = int(state.tp_brake_press0 or 0)
+    if p0 > 0 or state.tp_precharge:
+      self._text('BCM 0x1B0', 14, cx, cur, self.DIM, role=FontRole.NORMAL)
+      self._text(str(p0), 16, cx, cur, self.AMBER if state.tp_precharge else self.DIM, role=FontRole.MEDIUM, right_w=cw)
+      cur += 30
 
     # gear P R N D L
     self._text('GEAR', 18, cx, cur, self.DIM)

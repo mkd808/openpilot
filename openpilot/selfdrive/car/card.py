@@ -1326,6 +1326,18 @@ class Car(VehicleKeepalive):
         except (UnknownKeyName, OSError):
           cloudlog.warning("Could not save brake light detection")
         self.pending_lamp_update = None
+    if self.CP.brand == 'volvo' and CS.canValid and not CS.canTimeout:
+      # feat/v40-road-test: surface V40 C1 BrakePress0 + signal pre-charge latch to the telemetry panel.
+      # c1_signal_precharge_active is from the prior control cycle's apply (CC runs after carState publish); ~1 frame lag.
+      c1_bp = getattr(self.CI.CS, 'c1_brake_pressure', None)
+      c1_pc = getattr(self.CI.CC, 'c1_signal_precharge_active', None) if self.CI.CC is not None else None
+      if c1_bp is not None or c1_pc is not None:
+        if companion is None:
+          companion = messaging.new_message('starpilotCarState', valid=bool(cs_send.valid), logMonoTime=car_state_ns)
+        companion.starpilotCarState.sourceCarStateMonoTime = car_state_ns
+        if c1_bp is not None:
+          companion.starpilotCarState.c1BrakePress0 = max(0, min(65535, int(c1_bp)))
+        companion.starpilotCarState.c1SignalPrecharge = bool(c1_pc)
     self.car_gps_publisher.update(self.CI.CS, self.pm, companion)
     self.pm.send('carState', cs_send)
     if getattr(self, 'learning_stamp_observer', None) is not None:
