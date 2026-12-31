@@ -254,6 +254,8 @@ class OnroadState:
   tp_long_source: str = ''
   tp_brake_press0: int = 0       # Volvo V40 C1: raw 0x1B0 BrakePress0 (BCM hydraulic pressure counts)
   tp_precharge: bool = False     # feat/v40-precharge-prime: signal pre-charge ARM latch active
+  tp_guardian_primary: str = ''  # AU Road Guardian: 'SCHOOL 40' / 'CAM <n>' / '' (enforcement/camera pill)
+  tp_guardian_dd: bool = False   # AU Road Guardian: NSW double-demerit window active (passive red pill)
   slc_prompt_open: bool = False
   quick_select_open: bool = False
   slc_wheel_confirmation_available: bool = False

@@ -1,0 +1,13 @@
+{
+  "v": 1,
+  "state": "NSW",
+  "source": "synthetic-rooty-hill-demo",
+  "cameras": [
+    { "id": "cam-rootyhill-rd", "name": "Rooty Hill Rd / Woodstock Ave",
+      "way_id": 200001, "lat": -33.7705, "lon": 150.8470,
+      "limit_kph": 60, "type": "red_light_speed", "bidir": false, "approach_bearing": 90 },
+    { "id": "cam-m4-eastern-creek", "name": "M4 Motorway (Eastern Creek)",
+      "way_id": 200002, "lat": -33.7590, "lon": 150.8650,
+      "limit_kph": 100, "type": "fixed_speed", "bidir": true }
+  ]
+}

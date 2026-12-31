@@ -1,0 +1,13 @@
+{
+  "v": 1,
+  "state": "NSW",
+  "source": "synthetic-rooty-hill-demo",
+  "zones": [
+    { "id": "nsw-rootyhill-ps", "name": "Rooty Hill Public School",
+      "way_id": 100001, "lat": -33.7716, "lon": 150.8405, "radius_m": 190,
+      "base_kph": 50, "school_kph": 40, "schedule": "standard", "bidir": true },
+    { "id": "nsw-mtdruitt-ps", "name": "Dawson Public School (Mount Druitt)",
+      "way_id": 100002, "lat": -33.7667, "lon": 150.8206, "radius_m": 170,
+      "base_kph": 50, "school_kph": 40, "schedule": "standard", "bidir": true }
+  ]
+}

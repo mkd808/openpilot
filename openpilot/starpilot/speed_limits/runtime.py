@@ -9,6 +9,7 @@ import openpilot.cereal.messaging as messaging
 from openpilot.cereal.services import SERVICE_LIST
 from openpilot.selfdrive.car.cruise import V_CRUISE_MIN, V_CRUISE_MAX
 from openpilot.starpilot.aol.runtime import current_axis
+from openpilot.starpilot.au_road_guardian import integration as au_guardian
 from openpilot.starpilot.controllers.wheel_actions import LIFETIME_NS as WHEEL_ACTION_MAX_AGE_NS
 from openpilot.starpilot.speed_limits import acceptance as acc
 from openpilot.starpilot.speed_limits import action_arbitration as arb
@@ -379,6 +380,8 @@ class Runtime:
         self.map_source.reset()
         values[sel.Source.MAP] = acc.Observation(acc.ObservationKind.STALE)
     # Vision still requires its independent source-specific qualification.
+    # AU Road Guardian (native port): inject school-zone 40 / suppress off-hours stray 40. Fails open.
+    values = au_guardian.apply_observations(sm, values)
     return values
 
   def _offer_policy(self, observations: dict[sel.Source, acc.Observation]) -> sel.SelectionPolicy:

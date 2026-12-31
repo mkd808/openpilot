@@ -859,6 +859,22 @@ class RuntimeSnapshotAdapter:
         if fix is not None and int(sm.recv_frame.get(carrier, 0)) > after:
           weather_location = (fix[1].latitude, fix[1].longitude)
           break
+    # AU Road Guardian badge: double-demerits is time-based (reliable without a fix); SCHOOL/CAM need a location.
+    tp_guardian_primary, tp_guardian_dd = '', False
+    if started:
+      try:
+        from openpilot.starpilot.au_road_guardian import integration as au_guardian
+        from openpilot.starpilot.gps.source import GPS_SOURCES, SOURCE_SERVICES, observation as gps_observation
+        g_lat = g_lon = g_head = None
+        for service in GPS_SOURCES:
+          carrier = SOURCE_SERVICES.get(service, service)
+          fix = gps_observation(sm, service, now_ns)
+          if fix is not None and int(sm.recv_frame.get(carrier, 0)) > after:
+            g_lat, g_lon, g_head = fix[1].latitude, fix[1].longitude, getattr(fix[1], 'bearingDeg', None)
+            break
+        tp_guardian_primary, tp_guardian_dd = au_guardian.headline_state(g_lat, g_lon, g_head)
+      except Exception:
+        tp_guardian_primary, tp_guardian_dd = '', False
     aol_latched = (display_aol_latch(sm, now_ns, after_frame=after)
                    if started and getattr(ui, "aol_runtime", False) and not legacy_2025_lateral_off else None)
     # Keep the AOL entry sweep visible while the driver finishes handing over steering.
@@ -1031,6 +1047,7 @@ class RuntimeSnapshotAdapter:
                          tp_long_source=(str(getattr(display_plan, 'longitudinalPlanSource', '')).split('.')[-1] if display_plan is not None else ''),
                          tp_brake_press0=(int(getattr(drive_mode_source, 'c1BrakePress0', 0)) if drive_mode_source is not None else 0),
                          tp_precharge=bool(getattr(drive_mode_source, 'c1SignalPrecharge', False)) if drive_mode_source is not None else False,
+                         tp_guardian_primary=tp_guardian_primary, tp_guardian_dd=tp_guardian_dd,
                          engaged=display_lat_active or display_long_active or longitudinal_overridden, camera_available=started,
                          speed_mps=raw_speed, cruise_kph=cruise, resume_kph=resume_kph, speed_limit=observation,
                          speed_display_offset_percent=self._customization_value.get("speedDisplayOffset", 0.),

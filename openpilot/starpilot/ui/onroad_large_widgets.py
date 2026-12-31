@@ -441,3 +441,20 @@ class TelemetryPanelWidget:
     rl.draw_rectangle_rounded(box, 0.4, 8, rl.Color(mcolor.r, mcolor.g, mcolor.b, 56))
     rl.draw_rectangle_rounded_lines_ex(box, 0.4, 8, 2.0, mcolor)
     self._text(mode, 26, cx, cur + 11, mcolor, center_w=cw)
+    cur += 60
+
+    # AU Road Guardian pills: SCHOOL 40 / CAM <n> (amber enforcement) + 2x DEMERITS (red, passive).
+    pills = []
+    if state.tp_guardian_primary:
+      pills.append((state.tp_guardian_primary, self.AMBER))
+    if state.tp_guardian_dd:
+      pills.append(('2x DEMERITS', self.RED))
+    if pills:
+      gap = 8.0
+      pwid = (cw - gap * (len(pills) - 1)) / len(pills)
+      for i, (txt, col) in enumerate(pills):
+        px = cx + i * (pwid + gap)
+        pbox = rl.Rectangle(px, cur, pwid, 34)
+        rl.draw_rectangle_rounded(pbox, 0.4, 8, rl.Color(col.r, col.g, col.b, 56))
+        rl.draw_rectangle_rounded_lines_ex(pbox, 0.4, 8, 2.0, col)
+        self._text(txt, 20 if len(pills) == 1 else 17, px, cur + 6, col, center_w=pwid)

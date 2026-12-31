@@ -34,7 +34,8 @@ class SavedSlcLifecycle:
     self.command_sock = messaging.pub_sock('slcCruiseCommand') if tesla_set_speed_selected(cp) else None
 
   def source_services(self):
-    services = ['slcDashboardObservation', 'slcVisionObservation', 'mapdOut']
+    # gpsLocationExternal: AU Road Guardian's GPS point-in-zone fallback when mapdOut has no wayId (V40).
+    services = ['slcDashboardObservation', 'slcVisionObservation', 'mapdOut', 'gpsLocationExternal']
     if feature_enabled(self.params, self.cp, 'aol', self.environment):
       services.append('aolAxisState')
     return services

@@ -6,6 +6,7 @@ from enum import Enum
 
 from openpilot.common.constants import CV
 from openpilot.selfdrive.car.cruise import V_CRUISE_MIN, V_CRUISE_MAX, slc_target_kph
+from openpilot.starpilot.au_road_guardian import integration as au_guardian
 from openpilot.starpilot.speed_limits import acceptance as acc
 
 
@@ -134,7 +135,9 @@ def adjusted_limit(speed_mps: float, schedule: OffsetSchedule, *, minimum_target
   value = speed_mps + offset
   if offset < 0 and value <= minimum_target_mps:
     value = speed_mps
-  return min(max(value, V_CRUISE_MIN / 3.6), V_CRUISE_MAX / 3.6) if acc.number(value, positive=True) else None
+  result = min(max(value, V_CRUISE_MIN / 3.6), V_CRUISE_MAX / 3.6) if acc.number(value, positive=True) else None
+  # AU Road Guardian (native port): zero a positive offset during NSW double-demerit windows. Fails open.
+  return au_guardian.clamp_offset(result, speed_mps)
 
 
 def set_speed_matches(target_mps: float, raw_kph: float, cluster_kph: float | None, is_metric: bool | None) -> bool:
