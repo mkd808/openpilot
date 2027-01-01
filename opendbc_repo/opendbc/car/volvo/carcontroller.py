@@ -1638,29 +1638,40 @@ class CarController(CarControllerBase):
                        "gps_converging" if pc_gps_coarse else
                        "stopped_lead" if stopped_lead else "lead" if pc_lead else
                        "want" if self.c1_want >= 0.1 else "minspeed" if CS.out.vEgo <= CCP.C1_OP_STOP_BRAKE_MIN_SPEED else None)
-    # feat/v40-precharge-prime: latch the ARM through a transient want/lead/cam blip (0.1-1.4 s) so it is not cancelled
-    # before the BCM pressure builds. signal_pc_block returns the first reason in the chain; a soft blip is only
-    # want/lead/cam (any hard driver/camera/osb/min-speed/geometry release is returned before them and drops the latch
-    # at once). A soft block that persists past C1_SIGNAL_PRECHARGE_BLIP_S also drops it (a sustained `want` is a green).
-    clear = self.c1_signal_precharge_armed and signal_pc_geo and signal_pc_block is None
-    soft = self.c1_signal_precharge_armed and signal_pc_geo and signal_pc_block in ("want", "lead", "cam")
-    if clear:
-      self.c1_signal_pc_block_frame = None
-      if self.c1_signal_pc_latch_frame is None:
+    # feat/v40-road-test HOLD-ONCE-ARMED: ARM needs the full geometry (need >= MIN_DECEL) + no block, as before. Once
+    # latched it is HELD until a hard cancel, a sustained soft block (green/camera) past BLIP_S, the mapped signal leaving
+    # range (geometry cleared), or the LATCH_S safety cap -- critically NOT dropped just because signal_pc_need dips below
+    # MIN_DECEL after the prime slows the car (that self-release + re-arm was the BrakePress0 96->1 surge/release spike,
+    # NYD route bf t203-207). signal_present is the colour-blind map node still in range; the need-dip leaves block None
+    # (no other gate), which the HOLD keeps. pc_lead (close moving traffic) is now a HARD cancel per spec.
+    signal_present = 0. < signal_pc_m <= CCP.C1_SIGNAL_PRECHARGE_RANGE_M
+    hard_cancel = signal_pc_block in ("incapable", "inactive", "gas", "brake", "braketest", "osb",
+                                      "ob_active", "ob_stop", "gps_converging", "stopped_lead", "lead", "minspeed")
+    if self.c1_signal_pc_latch_frame is None:
+      # ARM: first latch only for a real, clear stop approach (unchanged gate)
+      if self.c1_signal_precharge_armed and signal_pc_geo and signal_pc_block is None:
         self.c1_signal_pc_latch_frame = self.frame
-    elif soft and self.c1_signal_pc_latch_frame is not None:
+        self.c1_signal_pc_block_frame = None
+    elif not self.c1_signal_precharge_armed or not signal_present or hard_cancel:
+      self.c1_signal_pc_latch_frame = self.c1_signal_pc_block_frame = None
+    elif signal_pc_block in ("want", "cam"):  # a possible green / camera takeover: tolerate a blip, sustained => drop
       if self.c1_signal_pc_block_frame is None:
         self.c1_signal_pc_block_frame = self.frame
       if self.frame - self.c1_signal_pc_block_frame >= CCP.C1_SIGNAL_PRECHARGE_BLIP_S / DT_CTRL:
         self.c1_signal_pc_latch_frame = self.c1_signal_pc_block_frame = None
     else:
-      self.c1_signal_pc_latch_frame = self.c1_signal_pc_block_frame = None
+      self.c1_signal_pc_block_frame = None  # held: clear, or only the need dipped below MIN_DECEL (prime working)
     signal_precharge = (self.c1_signal_pc_latch_frame is not None and
                         self.frame - self.c1_signal_pc_latch_frame < CCP.C1_SIGNAL_PRECHARGE_LATCH_S / DT_CTRL)
     self.c1_signal_precharge_active = bool(signal_precharge)  # UI telemetry (read next cycle by card.py)
+    # Ramp the prime 0 -> C1_SIGNAL_PRECHARGE_ACCEL over RAMP_S from the latch start: a gentle held pre-pressure, no step-bite.
+    signal_precharge_accel = 0.
+    if signal_precharge:
+      pc_ramp = min(1.0, max(0., (self.frame - self.c1_signal_pc_latch_frame) * DT_CTRL / CCP.C1_SIGNAL_PRECHARGE_RAMP_S))
+      signal_precharge_accel = CCP.C1_SIGNAL_PRECHARGE_ACCEL * pc_ramp
     prime = False  # feat/v40-precharge-prime: set True only in the coasting output branch (c1_ob_active False there)
     if signal_precharge:
-      op_want = min(op_want, CCP.C1_SIGNAL_PRECHARGE_ACCEL)
+      op_want = min(op_want, signal_precharge_accel)
     # Telemetry (carlog): one ARMED line when it fires, one block line (with the reason) when the geometry is met but a
     # gate stops it. One-shot per pre-charge window, reset once the signal leaves range, so a stop logs at most two lines.
     setback_m = float(self.c1_plan.setback_m)  # the live "Signal Setback (m)" slider, recorded per stop for precharge_check.py
@@ -1808,7 +1819,10 @@ class CarController(CarControllerBase):
       else:
         goal = target
         self.c1_ob_release = False
-      self.c1_accel = min(max(goal, self.c1_accel - self._c1_brake_ramp() * DT_CTRL), self.c1_accel + CCP.C1_LONG_JERK_UP * DT_CTRL)
+      # limo-stop terminal taper: gentler release jerk in the full-stop creep phase so the decel eases into the floor
+      jerk_up = (CCP.C1_LONG_JERK_UP_CREEP if (self.c1_ob_stop and CS.out.vEgo < CCP.C1_FULLSTOP_COMMIT_SPEED)
+                 else CCP.C1_LONG_JERK_UP)
+      self.c1_accel = min(max(goal, self.c1_accel - self._c1_brake_ramp() * DT_CTRL), self.c1_accel + jerk_up * DT_CTRL)
       self.c1_long_mode = c1_next_long_mode(self.c1_long_mode, self.c1_accel)
       if onset and self.c1_accel < 0.:
         self.c1_long_mode = LongMode.BRAKE  # brake mode from the first frame, as in the LKA brake tests
@@ -1823,8 +1837,8 @@ class CarController(CarControllerBase):
       if CCP.C1_LONG_CAMERA_CAP and not tko_standby:  # in the takeover the camera's request is a frozen template's
         accel = min(accel, max(self.c1_cam_accel, CCP.C1_LONG_ACCEL_MIN))
       prime = signal_precharge and not brake_test  # coast path => c1_ob_active is False here by construction
-      if prime:  # feat/v40-precharge-prime: gentle hydraulic priming while coasting (jerk-limited by the ramp below)
-        accel = min(accel, CCP.C1_SIGNAL_PRECHARGE_ACCEL)
+      if prime:  # feat/v40-precharge-prime: gentle hydraulic priming while coasting (ramped above, jerk-limited below)
+        accel = min(accel, signal_precharge_accel)
         if not self.c1_signal_pc_prime_logged:  # bench telemetry: one line per prime pulse (parktest.sh parses it)
           carlog.warning(f"volvo_c1_signal_precharge PRIMING at {CS.out.vEgo * 3.6:.1f} km/h, accel {accel:+.2f}")
           self.c1_signal_pc_prime_logged = True

@@ -124,6 +124,10 @@ class CarControllerParams:
   C1_LONG_ACCEL_MAX = 1.6
   C1_LONG_JERK_UP = 2.5  # m/s^3 (1.0->1.6 launch tune: reaches +1.6 in 0.64 s, smooth for the TG-81SC, no lurch)
   C1_LONG_JERK_DOWN = 4.0
+  # feat/v40-road-test limo-stop: a gentler brake-release jerk in the full-stop terminal phase (vEgo < COMMIT_SPEED),
+  # so the decel tapers smoothly into the idle-creep floor instead of snapping up. Release-only (braking onset is
+  # unchanged), so it is conservative (the car eases off later, never brakes less).
+  C1_LONG_JERK_UP_CREEP = 1.2  # m/s^3
   # First drives: never more accel than the camera's own request, so OP can only be gentler than stock ACC
   C1_LONG_CAMERA_CAP = True
   # Stop handoff: OP never finishes a stop the camera isn't making. If OP brought the car to a standstill while the
@@ -620,7 +624,14 @@ class CarControllerParams:
   # -1.0 builds BrakePress0 INSIDE the 110->60 m pre-charge window instead of waiting for ob_stop. Stays strictly inside
   # C1_OP_BRAKE_DEEP_MIN (-2.0), so it's Python-only (no panda flash, factory AEB intact). The MIN_DECEL gate (0.6) and the
   # green-plan self-release still apply; map is colour-blind, so a green carried at speed now gets a gentle but feelable dab.
-  C1_SIGNAL_PRECHARGE_ACCEL = -1.0  # m/s^2 (opens OP's brake firmly enough to pre-pressurise the BCM before the line)
+  # feat/v40-road-test limo-stop: softened -1.0 -> -0.5 and ramped in over C1_SIGNAL_PRECHARGE_RAMP_S. The old -1.0 STEP
+  # gave a strong -1.5..-2.0 aEgo bite, and (NYD route bf t203-207) slowed the car enough that signal_pc_need fell below
+  # MIN_DECEL, geo went False, the latch dropped and BrakePress0 dumped 96->1 -> the orange surge/release spikes. Now the
+  # prime is a gentle, HELD pre-pressure (see hold-once-armed below), so it only needs to keep the BCM touched, not bite.
+  # NOTE: this sits only 0.02 below C1_LONG_ACCEL_MIN (-0.48) -> on-car, confirm it actually holds ~30-55 BrakePress0
+  # counts; if BP0 stays ~0, nudge toward -0.6/-0.7 (still gentle, comfortably below the coast floor, inside -2.0).
+  C1_SIGNAL_PRECHARGE_ACCEL = -0.5  # m/s^2 (gentle HELD pre-pressure; ramped in, not a step)
+  C1_SIGNAL_PRECHARGE_RAMP_S = 0.5  # s to ramp the prime 0 -> C1_SIGNAL_PRECHARGE_ACCEL (kills the step-bite transient)
   # Early (geometry) trigger: a locked mapped light this close whose stop geometry already needs at least this decel opens
   # the pre-charge even BEFORE the model plan dips, so the hydraulic flag (ACC_BrakeRequest) is on ~1-2 s sooner and the
   # ~3.5 s BCM build lag is absorbed before the line (route ac: the flag came on too late, 60 m / 40 km/h, and lost the race).
@@ -651,8 +662,14 @@ class CarControllerParams:
   # *_BLIP_S drops the latch (a sustained `want` is a green, not a red approach); *_LATCH_S caps the whole window.
   # The priming request is the existing C1_SIGNAL_PRECHARGE_ACCEL (-1.0), inside C1_OP_BRAKE_DEEP_MIN (-2.0) -> still
   # Python-only, no panda flash, factory AEB intact. Verify panda acceptance + BrakePress on a parked bench first.
-  C1_SIGNAL_PRECHARGE_LATCH_S = 6.0   # max latched priming window
-  C1_SIGNAL_PRECHARGE_BLIP_S = 1.5    # tolerate a soft want/lead/cam block only this long before dropping the latch
+  # feat/v40-road-test limo-stop HOLD-ONCE-ARMED: once the latch is established for a confirmed red-light approach it is
+  # held continuously until c1_ob_active takes over (the real stop), a HARD cancel (gas/brake pedal, close moving lead,
+  # GPS/capability/osb/ob_stop/min-speed), a sustained soft block past *_BLIP_S (a green: sustained `want`, or the camera),
+  # or the mapped signal leaving range (geometry cleared). It is NOT dropped just because signal_pc_need dips below
+  # MIN_DECEL after the prime slows the car (that self-release + re-arm was the spike). LATCH_S is now only the absolute
+  # safety cap on the whole window; raised 6 -> 22 s to cover a full 250 m / ~40 km/h approach.
+  C1_SIGNAL_PRECHARGE_LATCH_S = 22.0  # absolute max latched priming window (safety cap)
+  C1_SIGNAL_PRECHARGE_BLIP_S = 1.5    # tolerate a soft want/cam block only this long (sustained => a green => drop)
   # OP braking's overshoot limiter drops the hydraulic flags only this much past the target. Below it the request is only
   # eased: route 00000032 at 230.5 s, flags dropped at 0.36 past -1.14 vented the pressure (65 -> 0) and it took 2 s
   # to come back with OP asking -1.6 to -1.9. The LKA brake test keeps C1_BRAKE_TEST_OVERSHOOT.
