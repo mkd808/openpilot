@@ -1874,6 +1874,17 @@ class CarController(CarControllerBase):
           self.c1_signal_pc_prime_logged = True
       if not prime:
         self.c1_signal_pc_prime_logged = False
+      # Resume drive-off release: pulling away from a standstill with no lead, don't carry a residual brake/precharge
+      # floor into the launch (so the BCM dumps its hold promptly instead of re-pressurising). Clears the prime here.
+      drive_off = (CCP.C1_RESUME_RELEASE_SPEED > 0. and accel >= 0. and CS.out.vEgo < CCP.C1_RESUME_RELEASE_SPEED
+                   and not self.c1_plan.lead_present)
+      if drive_off and not prime:
+        accel = max(accel, 0.)
+        self.c1_accel = max(self.c1_accel, 0.)  # drop any lingering brake so the ramp starts from coast, not brake
+      # Launch floor: bridge the ~20-25 km/h upshift + planner-ease dip while pulling away into clear road (no lead)
+      if (CCP.C1_LAUNCH_FLOOR_ACCEL > 0. and accel > 0. and not self.c1_plan.lead_present and
+          CCP.C1_LAUNCH_FLOOR_MIN_SPEED <= CS.out.vEgo < CCP.C1_LAUNCH_FLOOR_MAX_SPEED):
+        accel = max(accel, min(CCP.C1_LAUNCH_FLOOR_ACCEL, CCP.C1_LONG_ACCEL_MAX))
       # ramp from the last request, within OP's range: after the camera's braking that is OP's floor
       last = min(max(self.c1_accel, CCP.C1_LONG_ACCEL_MIN), CCP.C1_LONG_ACCEL_MAX)
       accel = min(max(accel, last - CCP.C1_LONG_JERK_DOWN * DT_CTRL), last + CCP.C1_LONG_JERK_UP * DT_CTRL)

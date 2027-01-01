@@ -128,6 +128,20 @@ class CarControllerParams:
   # so the decel tapers smoothly into the idle-creep floor instead of snapping up. Release-only (braking onset is
   # unchanged), so it is conservative (the car eases off later, never brakes less).
   C1_LONG_JERK_UP_CREEP = 1.2  # m/s^3
+  # Launch floor (feat/v40-road-test): the 5-20 km/h pull-away is crisp (delivered aEgo +1.3..+1.6, it hits the 1.6
+  # clamp), but it stalls at ~20-25 km/h when the longitudinal planner momentarily eases its own request (to ~+0.43)
+  # and the TG-81SC's 1->2 upshift adds a brief torque hole: route bf at 615.7-619 s the delivered aEgo fell to -0.5
+  # and vEgo plateaued ~21 km/h for ~3 s until the driver gassed to break through. Bridge it: while pulling away into
+  # clear road (no lead) in this speed band, hold the drive request at least C1_LAUNCH_FLOOR_ACCEL (never above
+  # C1_LONG_ACCEL_MAX). Python-only: +1.1 is 0x280 traction ~102, well under the panda's 186; off with a lead ahead.
+  C1_LAUNCH_FLOOR_ACCEL = 1.1  # m/s^2 (0 disables)
+  C1_LAUNCH_FLOOR_MIN_SPEED = 18 * CV.KPH_TO_MS
+  C1_LAUNCH_FLOOR_MAX_SPEED = 28 * CV.KPH_TO_MS
+  # Resume drive-off release: at a standstill the BCM holds ~80 BrakePress0 counts; on green it takes ~1 s for that to
+  # bleed before the converter delivers (the launch dead-time -- sim A/B: releasing it cuts launch-lag 2.2 -> ~1.1 s
+  # and 0->30 km/h 8.0 -> 7.0 s). When the plan turns to a clear drive-off below this speed, OP must not carry any
+  # residual brake/precharge floor into the launch (so the module dumps pressure promptly rather than re-holding).
+  C1_RESUME_RELEASE_SPEED = 4 * CV.KPH_TO_MS  # applies from standstill up to here (0 disables)
   # First drives: never more accel than the camera's own request, so OP can only be gentler than stock ACC
   C1_LONG_CAMERA_CAP = True
   # Stop handoff: OP never finishes a stop the camera isn't making. If OP brought the car to a standstill while the
