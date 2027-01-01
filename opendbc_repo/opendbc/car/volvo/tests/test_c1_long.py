@@ -1506,6 +1506,29 @@ def test_signal_ease_in_before_the_stop_signal(stop_flag):
   assert drive.cc.c1_ob_active and braking(out)  # the stop braking takes over from there
 
 
+def test_signal_precharge_crossfade_holds_floor_into_ob_active(monkeypatch):
+  # feat/v40-road-test: after the pre-charge prime hands off to c1_ob_active, the handoff crossfade holds the -0.5 floor
+  # on c1_accel until the main ramp goes deeper (NYD c0 t=128.3 valley: the request eased, BrakePress0 bled 72->0 and the
+  # car coasted at ~22 km/h within 11 m of the line). Arms BOTH the stop-brake and the signal-precharge flags.
+  import opendbc.car.volvo.carcontroller as carcontroller
+  P = CarControllerParams
+  monkeypatch.setattr(carcontroller.os.path, "exists",
+                      lambda p: p in (P.C1_OP_STOP_BRAKE_FLAG, P.C1_OP_SIGNAL_PRECHARGE_FLAG))
+  drive = Drive(param=50)
+  # coast to a mapped light in range (90 m @ 48 km/h -> need ~1.06 >= 0.95), plan slowing, no lead -> pre-charge primes
+  stop_brake(drive, 60, accel=-0.2, v_ego=48 / 3.6, stop_braking=False, signal_ahead=90., plan_ahead=-0.4)
+  assert drive.cc.c1_signal_precharge_active and not drive.cc.c1_ob_active
+  assert drive.cc.c1_accel <= P.C1_SIGNAL_PRECHARGE_ACCEL + 1e-6   # primed to ~-0.5 while coasting
+  # the stop confirms -> c1_ob_active takes over; the crossfade arms and floors c1_accel at the prime depth
+  stop_brake(drive, 3, accel=-0.4, v_ego=44 / 3.6, stop_braking=True,
+             stop_decel=P.C1_OP_STOP_ONSET_DECEL + 0.01, signal_ahead=80., plan_ahead=-0.5)
+  assert drive.cc.c1_ob_active and drive.cc.c1_signal_pc_handoff
+  assert drive.cc.c1_accel <= P.C1_SIGNAL_PRECHARGE_ACCEL + 1e-6   # held at/below the prime floor through the handoff
+  # a driver brake tap clears the crossfade at once
+  drive.step(-0.4, v_ego=40 / 3.6, stop_braking=True, stop_decel=P.C1_OP_STOP_ONSET_DECEL + 0.01, brake=True)
+  assert not drive.cc.c1_signal_pc_handoff
+
+
 @pytest.mark.parametrize("kwargs", [
   dict(signal_ahead=120., plan_ahead=0.1),  # a green light: the plan doesn't slow
   dict(signal_ahead=200., plan_ahead=-0.4),  # beyond 150 m
