@@ -637,13 +637,15 @@ class CarControllerParams:
   # ~3.5 s BCM build lag is absorbed before the line (route ac: the flag came on too late, 60 m / 40 km/h, and lost the race).
   # TRADE-OFF: the OSM map is red/green-blind, so this also gently pre-charges approaching a GREEN you're carrying speed at,
   # until the model commits to go and it self-releases. Opt-in (flag off by default).
-  # Widened 110 -> 250 m (matches SignalLocator AHEAD_M) so the pre-charge can wake the Mark 25E1 / MK60 BCM pump up to
-  # ~11-15 s out at 60-80 km/h. The MIN_DECEL (0.6) gate still scales the actual arm point with speed (a 250 m light only
-  # needs >= 0.6 above ~62 km/h; slower approaches arm closer), and SignalLocator's along/cross corridor (<= +-8.5 deg
-  # beyond 80 m, +-12 m lane floor) rejects perpendicular and parallel side-street lights at this range.
-  C1_SIGNAL_PRECHARGE_RANGE_M = 250.
+  # feat/v40-road-test: halved the EFFECTIVE arm distance for passenger comfort. NYD audit (routes c0/c1) showed the old
+  # 250 m scan + MIN_DECEL 0.6 armed at ~140-166 m / ~12-17 s out at 45-50 km/h -- earlier than needed to clear the ~2 s BCM
+  # pre-fill. RANGE 250->125 and MIN_DECEL 0.6->0.95 move the arm to d = v^2/(2*0.95)+6 capped at 125 m: ~88 m @ 45 km/h
+  # (7.1 s), ~108 m @ 50 km/h (7.7 s), 125 m-cap >= 55 km/h -- roughly half the old distance, still >3x the 2 s BCM lag.
+  # MIN_DECEL is the true distance lever (it scales the arm point with speed); RANGE is the hard cap above ~54 km/h.
+  # SignalLocator.AHEAD_M stays 250 (it also feeds StopDecel's signal term); only the pre-charge scan is narrowed here.
+  C1_SIGNAL_PRECHARGE_RANGE_M = 125.
   C1_SIGNAL_PRECHARGE_SETBACK_M = 6.    # matches volvo_stop_braking.SIGNAL_SETBACK_M
-  C1_SIGNAL_PRECHARGE_MIN_DECEL = 0.6   # m/s^2 of geometric need before pre-charging (a real stop approach, not a far light)
+  C1_SIGNAL_PRECHARGE_MIN_DECEL = 0.95  # m/s^2 of geometric need before pre-charging (the true arm-distance lever)
   # Lead gate (Dec 31 2026 R1/R2 audit): a far or STOPPED car ahead at the red must not block the signal pre-charge. On
   # route b8 one blocked(lead) fired at 104 m / 49 km/h behind a car stopped far up the queue, and route b7 a
   # blocked(stopped_lead) at 67 m, leaving the >6 m early-stall. Only a CLOSE, MOVING lead actively pacing the car (nearer
@@ -670,6 +672,10 @@ class CarControllerParams:
   # safety cap on the whole window; raised 6 -> 22 s to cover a full 250 m / ~40 km/h approach.
   C1_SIGNAL_PRECHARGE_LATCH_S = 22.0  # absolute max latched priming window (safety cap)
   C1_SIGNAL_PRECHARGE_BLIP_S = 1.5    # tolerate a soft want/cam block only this long (sustained => a green => drop)
+  # feat/v40-road-test crossfade: when the prime hands off to the real stop (c1_ob_active), keep the -0.5 pre-pressure
+  # FLOOR on the brake target until the main ramp confirms pressure (c1_ob_pressure / BrakePress0) -- otherwise BP0 bled
+  # 72->0 before the ramp caught up (NYD c0 t=128.3 handoff valley). This caps how long the floor is held (safety).
+  C1_SIGNAL_PRECHARGE_HANDOFF_S = 2.5
   # OP braking's overshoot limiter drops the hydraulic flags only this much past the target. Below it the request is only
   # eased: route 00000032 at 230.5 s, flags dropped at 0.36 past -1.14 vented the pressure (65 -> 0) and it took 2 s
   # to come back with OP asking -1.6 to -1.9. The LKA brake test keeps C1_BRAKE_TEST_OVERSHOOT.

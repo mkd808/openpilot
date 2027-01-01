@@ -112,6 +112,9 @@ class CarController(CarControllerBase):
     self.c1_signal_pc_latch_frame = None    # feat/v40-precharge-prime: frame the ARM latch started (None = not latched)
     self.c1_signal_precharge_active = False  # UI telemetry: latched AND within LATCH_S cap (card.py -> starpilotCarState)
     self.c1_signal_pc_block_frame = None    # frame a soft want/lead/cam blip started (None = clear)
+    self.c1_signal_pc_handoff = False       # crossfade: hold the prime floor through the c1_ob_active takeover
+    self.c1_signal_pc_handoff_floor = 0.    # the prime floor (ramped -0.5) carried into the handoff
+    self.c1_signal_pc_handoff_frame = None  # frame the handoff started (HANDOFF_S safety timeout)
     self.c1_signal_pc_prime_logged = False  # one PRIMING carlog line per coasting prime pulse (bench telemetry)
     self.c1_signal_pc_logged = False  # telemetry: logged this pre-charge window's ARMED line once
     self.c1_signal_pc_block_logged = False  # telemetry: logged this pre-charge window's block reason once
@@ -1672,6 +1675,27 @@ class CarController(CarControllerBase):
     prime = False  # feat/v40-precharge-prime: set True only in the coasting output branch (c1_ob_active False there)
     if signal_precharge:
       op_want = min(op_want, signal_precharge_accel)
+    # feat/v40-road-test CROSSFADE: carry the prime's pre-pressure floor into the c1_ob_active takeover so BrakePress0
+    # does not bleed off (the 72->0 handoff valley) before the main stop ramp rebuilds it. Armed when the prime was
+    # holding and ob_active now owns the brake with no pressure yet; held (flooring the brake target at the prime depth,
+    # below) until the real brake confirms pressure (c1_ob_pressure) or C1_SIGNAL_PRECHARGE_HANDOFF_S elapses. Driver
+    # gas/brake, or the prime re-activating, clears it.
+    if signal_precharge:
+      self.c1_signal_pc_handoff_floor = signal_precharge_accel
+      self.c1_signal_pc_handoff = False
+      self.c1_signal_pc_handoff_frame = None
+    elif (self.c1_signal_pc_handoff_floor < 0. and self.c1_ob_active and not self.c1_ob_pressure
+          and not CS.out.gasPressed and not CS.out.brakePressed):
+      if self.c1_signal_pc_handoff_frame is None:
+        self.c1_signal_pc_handoff_frame = self.frame
+      self.c1_signal_pc_handoff = (self.frame - self.c1_signal_pc_handoff_frame
+                                   < CCP.C1_SIGNAL_PRECHARGE_HANDOFF_S / DT_CTRL)
+      if not self.c1_signal_pc_handoff:
+        self.c1_signal_pc_handoff_floor = 0.
+    else:
+      self.c1_signal_pc_handoff = False
+      self.c1_signal_pc_handoff_floor = 0.
+      self.c1_signal_pc_handoff_frame = None
     # Telemetry (carlog): one ARMED line when it fires, one block line (with the reason) when the geometry is met but a
     # gate stops it. One-shot per pre-charge window, reset once the signal leaves range, so a stop logs at most two lines.
     setback_m = float(self.c1_plan.setback_m)  # the live "Signal Setback (m)" slider, recorded per stop for precharge_check.py
@@ -1794,6 +1818,8 @@ class CarController(CarControllerBase):
                        f"stop decel {stop_decel:.2f}")
       floor = CCP.C1_OP_BRAKE_DEEP_MIN if self.c1_ob_deep else CCP.C1_OP_BRAKE_ACCEL_MIN
       target = max(op_want, floor) if braking else CCP.C1_LONG_ACCEL_MIN
+      if self.c1_signal_pc_handoff:  # crossfade: keep at least the prime pre-pressure depth until the real brake confirms
+        target = min(target, self.c1_signal_pc_handoff_floor)
       self.c1_ob_pressure |= getattr(CS, "c1_brake_pressure", 0) > CCP.C1_BRAKE_TEST_PRESSURE_SEEN
       onset = braking and not self.c1_ob_pressure
       if braking:

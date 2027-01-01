@@ -53,7 +53,7 @@ def test_gps_boundaries():
   assert signal_precharge_gps_blocks(acc + 0.1, warm - 1.) is True
 
 
-# --- 250 m scan window: geometry gate scales the arm point with speed -----
+# --- 125 m scan window: geometry gate scales the arm point with speed (feat/v40-road-test) -----
 
 def _pc_geo(signal_m, v_ego):
   """Mirror of the carcontroller pre-charge geometry gate."""
@@ -61,13 +61,17 @@ def _pc_geo(signal_m, v_ego):
   return 0. < signal_m <= CCP.C1_SIGNAL_PRECHARGE_RANGE_M and need >= CCP.C1_SIGNAL_PRECHARGE_MIN_DECEL
 
 
-def test_range_widened_to_250():
-  assert CCP.C1_SIGNAL_PRECHARGE_RANGE_M == 250.
+def test_range_halved_to_125():
+  assert CCP.C1_SIGNAL_PRECHARGE_RANGE_M == 125.
+  assert CCP.C1_SIGNAL_PRECHARGE_MIN_DECEL == 0.95
 
 
-def test_arms_far_at_highway_speed_but_not_at_250_when_slow():
-  assert _pc_geo(250., 80 / 3.6) is True       # 80 km/h, 250 m -> need ~1.01 >= 0.6: arms ~11 s out
-  assert _pc_geo(250., 70 / 3.6) is True        # 70 km/h still arms at 250 m
-  assert _pc_geo(250., 55 / 3.6) is False       # 55 km/h at 250 m -> need ~0.48 < 0.6: waits until closer
-  assert _pc_geo(237., 60 / 3.6) is True        # 60 km/h arms ~237 m (where need reaches 0.6)
-  assert _pc_geo(300., 80 / 3.6) is False       # beyond the 250 m range, never arms
+def test_effective_arm_distance_roughly_halved():
+  # RANGE 250->125 + MIN_DECEL 0.6->0.95: effective arm d = v^2/(2*0.95)+6, capped at 125 m (~88 m@45, ~108 m@50, cap>=55)
+  assert _pc_geo(125., 80 / 3.6) is True        # 80 km/h at the 125 m cap -> need ~2.07 >= 0.95: arms at the cap
+  assert _pc_geo(125., 55 / 3.6) is True         # 55 km/h at 125 m -> need ~0.98 >= 0.95: just arms at the cap
+  assert _pc_geo(125., 50 / 3.6) is False        # 50 km/h at 125 m -> need ~0.81 < 0.95: waits until ~108 m
+  assert _pc_geo(107., 50 / 3.6) is True         # 50 km/h arms ~107 m (~7.7 s out)
+  assert _pc_geo(88., 45 / 3.6) is True          # 45 km/h arms ~88 m (~7.1 s out)
+  assert _pc_geo(100., 45 / 3.6) is False        # still too far at 100 m / 45 km/h
+  assert _pc_geo(150., 80 / 3.6) is False        # beyond the 125 m range, never arms
