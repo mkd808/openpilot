@@ -1849,6 +1849,10 @@ class CarController(CarControllerBase):
       self.c1_accel = min(max(goal, self.c1_accel - self._c1_brake_ramp() * DT_CTRL), self.c1_accel + jerk_up * DT_CTRL)
       if self.c1_signal_pc_handoff:  # crossfade: don't let the request ease above the prime floor before the ramp confirms
         self.c1_accel = min(self.c1_accel, self.c1_signal_pc_handoff_floor)
+        # over-grab cap: while still far from the line and the need is not urgent, keep the primed BCM from over-responding
+        if (signal_pc_m - CCP.C1_SIGNAL_PRECHARGE_SETBACK_M > CCP.C1_SIGNAL_PRECHARGE_HANDOFF_FAR_M
+            and signal_pc_need < CCP.C1_SIGNAL_PRECHARGE_HANDOFF_URGENT):
+          self.c1_accel = max(self.c1_accel, CCP.C1_SIGNAL_PRECHARGE_HANDOFF_CAP)
       self.c1_long_mode = c1_next_long_mode(self.c1_long_mode, self.c1_accel)
       if onset and self.c1_accel < 0.:
         self.c1_long_mode = LongMode.BRAKE  # brake mode from the first frame, as in the LKA brake tests

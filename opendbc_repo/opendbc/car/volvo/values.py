@@ -676,6 +676,13 @@ class CarControllerParams:
   # FLOOR on the brake target until the main ramp confirms pressure (c1_ob_pressure / BrakePress0) -- otherwise BP0 bled
   # 72->0 before the ramp caught up (NYD c0 t=128.3 handoff valley). This caps how long the floor is held (safety).
   C1_SIGNAL_PRECHARGE_HANDOFF_S = 2.5
+  # feat/v40-road-test over-grab cap: the SYMMETRIC partner to the crossfade floor. During the handoff window, while still
+  # far from the line (> _FAR_M to the stop line) and the geometric need is not urgent (< _URGENT), cap the brake request
+  # to _CAP so a pre-charged BCM can't over-respond to a moderate -1.5 command and spike BrakePress0 to ~195 / -3.3 m/s^2
+  # 50-70 m early (NYD c0 t=214.1). Full -2.0 authority returns inside _FAR_M or once the need is urgent.
+  C1_SIGNAL_PRECHARGE_HANDOFF_CAP = -1.2    # m/s^2: gentlest-deepest brake request during the far part of the handoff
+  C1_SIGNAL_PRECHARGE_HANDOFF_FAR_M = 30.   # m to the stop line above which the cap applies
+  C1_SIGNAL_PRECHARGE_HANDOFF_URGENT = 1.8  # m/s^2 geometric need above which the cap lifts (a genuinely firm stop)
   # OP braking's overshoot limiter drops the hydraulic flags only this much past the target. Below it the request is only
   # eased: route 00000032 at 230.5 s, flags dropped at 0.36 past -1.14 vented the pressure (65 -> 0) and it took 2 s
   # to come back with OP asking -1.6 to -1.9. The LKA brake test keeps C1_BRAKE_TEST_OVERSHOOT.

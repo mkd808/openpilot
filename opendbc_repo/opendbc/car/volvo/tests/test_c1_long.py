@@ -1529,6 +1529,27 @@ def test_signal_precharge_crossfade_holds_floor_into_ob_active(monkeypatch):
   assert not drive.cc.c1_signal_pc_handoff
 
 
+def test_signal_precharge_handoff_overgrab_cap(monkeypatch):
+  # feat/v40-road-test: the symmetric partner to the crossfade floor. While still far from the line (> FAR_M) and the need
+  # is not urgent, the handoff caps the brake request to HANDOFF_CAP so a primed BCM can't over-respond to a moderate command
+  # and grab 50-70 m early (NYD c0 t=214.1: cmd -1.5 -> BP0 195 -> aEgo -3.3). Full authority returns once close / urgent.
+  import opendbc.car.volvo.carcontroller as carcontroller
+  P = CarControllerParams
+  monkeypatch.setattr(carcontroller.os.path, "exists",
+                      lambda p: p in (P.C1_OP_STOP_BRAKE_FLAG, P.C1_OP_SIGNAL_PRECHARGE_FLAG))
+  drive = Drive(param=50)
+  stop_brake(drive, 60, accel=-0.2, v_ego=48 / 3.6, stop_braking=False, signal_ahead=90., plan_ahead=-0.4)  # prime
+  assert drive.cc.c1_signal_precharge_active
+  # hand off to a DEEP stop while still far (50 m node -> 44 m to line > 30) and need ~1.4 (< urgent 1.8): request is capped
+  stop_brake(drive, 6, accel=-2.0, v_ego=40 / 3.6, stop_braking=True, stop_decel=1.6, signal_ahead=50., plan_ahead=-2.0)
+  assert drive.cc.c1_signal_pc_handoff
+  assert drive.cc.c1_accel >= P.C1_SIGNAL_PRECHARGE_HANDOFF_CAP - 1e-6   # capped, not the deep -2.0
+  # once the handoff window (HANDOFF_S) expires, the same far+deep request is uncapped: full braking authority returns
+  stop_brake(drive, 300, accel=-2.0, v_ego=40 / 3.6, stop_braking=True, stop_decel=1.6, signal_ahead=50., plan_ahead=-2.0)
+  assert not drive.cc.c1_signal_pc_handoff
+  assert drive.cc.c1_accel < P.C1_SIGNAL_PRECHARGE_HANDOFF_CAP - 0.1    # deeper than the cap once the window passes
+
+
 @pytest.mark.parametrize("kwargs", [
   dict(signal_ahead=120., plan_ahead=0.1),  # a green light: the plan doesn't slow
   dict(signal_ahead=200., plan_ahead=-0.4),  # beyond 150 m
