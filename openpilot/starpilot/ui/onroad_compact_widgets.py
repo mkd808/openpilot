@@ -15,7 +15,7 @@ from opendbc.car.structs import car
 from openpilot.starpilot.conditional_mode.policy import ModeChoice
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.selfdrive.ui.mici.onroad import confidence_colors
-from openpilot.starpilot.ui.onroad_customization import placement, rgba, widget_size
+from openpilot.starpilot.ui.onroad_customization import LIMIT_RECTS, placement, rgba, widget_size
 from openpilot.starpilot.ui.onroad_state import AlertSize, ObservationKind, OnroadState, is_lane_change_notice, manual_slc_confirmation
 from openpilot.starpilot.ui.onroad_curve import controlling as curve_controlling
 from openpilot.starpilot.ui.onroad_conditional import reason as conditional_reason, status as conditional_status, stop_active, stop_observed
@@ -65,6 +65,10 @@ def compact_wheel_warning(state: OnroadState) -> bool:
 
 class CompactHudRenderer:
   """Transient compact MAX, detached speed-limit sign and native steering wheel."""
+
+  # AU Road Guardian pill colours (match the removed large TelemetryPanelWidget).
+  GUARDIAN_AMBER = rl.Color(255, 176, 0, 255)  # SCHOOL 40 / CAM <n> enforcement
+  GUARDIAN_RED = rl.Color(235, 83, 83, 255)    # NSW double-demerit window (passive)
 
   def __init__(self, fonts: BitmapFonts, asset_directory: Path):
     self.fonts = fonts
@@ -117,6 +121,7 @@ class CompactHudRenderer:
 
   def render(self, state: OnroadState) -> None:
     self._speed_limit_sign(state)
+    self._guardian_pill(state)
     self.render_max_speed(state)
     self.render_steering_wheel(state)
 
@@ -204,6 +209,38 @@ class CompactHudRenderer:
 
   def _speed_limit_sign(self, state: OnroadState) -> None:
     self._speed_limit_widget.render(state, defer_confirmation=True)
+
+  def _guardian_pill(self, state: OnroadState) -> None:
+    """AU Road Guardian pill for Small UI: SCHOOL 40 / CAM <n> (amber enforcement) and/or
+    2x DEMERITS (red, passive double-demerit window), stacked directly under the circular
+    speed-limit sign. Reuses the additive OnroadState.tp_guardian_* fields (populated in
+    runtime_snapshot, layout-independent). Draws nothing when the guardian has nothing to say."""
+    primary = (state.tp_guardian_primary or '').strip()
+    pills = []
+    if primary:
+      pills.append((primary, self.GUARDIAN_AMBER))
+    if state.tp_guardian_dd:
+      pills.append(('2x DEMERITS', self.GUARDIAN_RED))
+    if not pills:
+      return
+
+    # Anchor under the speed-limit sign (its placement x/y + the compact sign footprint w/h).
+    pos = placement(state.customization, "compact", "speed_limit")
+    _sx, _sy, sw, sh = LIMIT_RECTS["compact"]
+    px = float(pos["x"])
+    py = float(pos["y"]) + float(sh) + 4.0
+    pw, ph, gap = float(sw), 30.0, 6.0
+    for text, color in pills:
+      box = rl.Rectangle(px, py, pw, ph)
+      rl.draw_rectangle_rounded(box, 0.45, 8, rl.Color(0, 0, 0, 160))
+      rl.draw_rectangle_rounded(box, 0.45, 8, rl.Color(color.r, color.g, color.b, 60))
+      rl.draw_rectangle_rounded_lines_ex(box, 0.45, 8, 2.0, color)
+      size = 20
+      while size > 12 and self.fonts.measure(text, FontRole.BOLD, size).width > pw - 12:
+        size -= 1
+      tw = self.fonts.measure(text, FontRole.BOLD, size).width
+      self.fonts.draw(text, FontRole.BOLD, size, round(px + (pw - tw) / 2), round(py + (ph - size) / 2), color)
+      py += ph + gap
 
 
 class RailMotion:

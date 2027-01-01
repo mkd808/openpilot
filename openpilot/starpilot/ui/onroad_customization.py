@@ -323,12 +323,10 @@ PROFILES['large']['widgets'][CEM_GAUGE_WIDGET] = _widget('CEM road gauge', CEM_G
 for _profile, _geometry in {"large": (112, 70, 165, 294), "compact": (45, 28, 220, 12)}.items():
   PROFILES[_profile]["widgets"]["rear_fog"] = _widget("Rear fog indicator", "rear_fog", *_geometry)
 
-# feat/v40-telemetry-panel: a tall developer telemetry sidebar (large profile, user-toggleable).
-# Height 640 (bottom edge y=790) keeps it clear of the bottom-left cluster: following_distance
-# (@88,804) and driver_monitor (@270,840). Full 820 overlapped both.
-TELEMETRY_PANEL_WIDGET = "telemetry_panel"
-PROFILES['large']['widgets'][TELEMETRY_PANEL_WIDGET] = _widget('Telemetry panel', TELEMETRY_PANEL_WIDGET, 300, 640, 30, 150)
-PROFILES['large']['widgets'][TELEMETRY_PANEL_WIDGET]['default']['enabled'] = False  # off by default; opt in from the widget toggles
+# feat/v40-road-test: the large-profile TelemetryPanelWidget was removed — the car runs Small UI
+# (compact), where that panel was never wired, so it never appeared. The AU Road Guardian state it
+# carried (SCHOOL 40 / CAM / 2x DEMERITS) now renders as a compact pill under the speed-limit sign
+# (CompactHudRenderer._guardian_pill in onroad_compact_widgets.py).
 
 ROAD_BASE_WIDTH = 1860
 SIDEBAR_EXTRA = 300

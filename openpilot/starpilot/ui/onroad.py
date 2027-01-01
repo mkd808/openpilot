@@ -35,7 +35,7 @@ from openpilot.starpilot.ui.onroad_curve import (GlowPhase, active_curve_curvatu
 from openpilot.starpilot.ui.onroad_conditional import BoostDisplay, boost_display_allowed, boost_displayed, stop_active
 from openpilot.starpilot.ui import horizon
 from openpilot.starpilot.ui.onroad_corner import CornerHintCache, render_corner_hint
-from openpilot.starpilot.ui.onroad_large_widgets import CurrentSpeedHud, UnifiedSpeedWidget, SteeringWheelWidget, TelemetryPanelWidget
+from openpilot.starpilot.ui.onroad_large_widgets import CurrentSpeedHud, UnifiedSpeedWidget, SteeringWheelWidget
 from openpilot.starpilot.ui.onroad_widget_style import draw_top_scrim
 from openpilot.starpilot.ui.onroad_cem_gauge import AetherGauge
 from openpilot.starpilot.ui.live_developer_sidebar import render_sidebar as render_live_sidebar
@@ -194,7 +194,6 @@ class OnroadView:
       self.personality = self.dock.personality if self.dock else PersonalityWidget(fonts)
       self.unified_speed = UnifiedSpeedWidget(fonts)
       self.current_speed = CurrentSpeedHud(fonts)
-      self.telemetry_panel = TelemetryPanelWidget(fonts)
       self.cem_gauge = AetherGauge(fonts)
       self.steering_wheel = SteeringWheelWidget(asset_directory)
       from openpilot.starpilot.ui.onroad_jetlink import JetlinkStatusWidget
@@ -432,8 +431,6 @@ class OnroadView:
       if placement(state.customization, profile, "current_speed")["enabled"]:
         speed_content = rl.Rectangle(content.x + (width - 1860) / 2, content.y, content.width, content.height)
         submit("current_speed", lambda: self.current_speed.render(speed_content, state))
-      if (panel := getattr(self, "telemetry_panel", None)) and placement(state.customization, profile, "telemetry_panel")["enabled"]:
-        submit("telemetry_panel", lambda: panel.render(content, state))
       if state.alert.size == AlertSize.NONE:
         if placement(state.customization, profile, "steering_wheel")["enabled"]:
           submit("steering_wheel", lambda: self.steering_wheel.render(content, state))

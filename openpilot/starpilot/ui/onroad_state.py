@@ -245,7 +245,8 @@ class OnroadState:
   observed_ns: int = 0
   viewport_width: float = 2160.0
   developer_metrics: tuple[DeveloperMetric, ...] = ()
-  # telemetry_panel widget inputs (feat/v40-telemetry-panel)
+  # feat/v40-road-test: tp_guardian_* feed the Small-UI guardian pill (onroad_compact_widgets);
+  # the remaining tp_* were the removed large TelemetryPanelWidget's inputs, kept as additive state.
   tp_accel_mps2: float | None = None
   tp_accel_cmd_mps2: float | None = None
   tp_gas_frac: float = 0.0
