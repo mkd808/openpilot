@@ -21,9 +21,13 @@ WHAT IS REAL vs MODELLED (be honest about fidelity):
     The full CarController.update() is NOT instantiated here (it is welded to CAN
     packers, CarState and /data flag files); the longitudinal decision path it
     runs each frame is reproduced faithfully and cites its source lines.
-  * EMPIRICAL PLANT, fitted from four archived V40 rlogs (bf/c0/c1/b8,
-    2026-12-31 .. 2027-01-01; ~31 min). See V40PlantParams for each fitted
-    number and its provenance. The plant is a single hydraulic-pressure (BP0)
+  * EMPIRICAL PLANT, fitted/anchored to a 67-route V40 corpus: the local
+    bf/c0/c1/b8 (2026-12-31..2027-01-01) plus the archived fork routes on
+    /Volumes/1TBSSD/dev_backup_2026-12-26 (routes 0x5d-0xa5). corpus_build.py
+    mines them (read-only) into CORPUS_NPZ = /Users/aka/dev/rlogs/sim_corpus.npz
+    (198 stop episodes, 600 launches, 161k brake + 239k accel delivery points);
+    corpus_anchor() prints the anchor the plant is calibrated to and the sim
+    never needs the SSD mounted. The plant is a single hydraulic-pressure (BP0)
     state: the *same* mechanism is the cold-brake onset lag AND the launch
     dead-time (residual pressure must bleed before drive delivers).
 
@@ -36,14 +40,15 @@ FIDELITY (open-loop validation: replay the real logged brake command through
     signal, so a command-only replay cannot see it. The matrix below therefore
     grades OP-owned, no-lead signal stops — the regime this branch's pre-charge
     / stop-brake code governs.
-  * Landing is CALIBRATED (task b) to the real precharge-flagged bf stops and
-    the 60-route ~6.8 m baseline at 6 m setback, via brake_delivery_eff (the
-    cold BCM consumes the brake table's ease over-request) + a terminal release/
-    idle-creep that rolls the car the last few m to the line (documented on
-    routes 7b/78/69). Solo reds now land ~7.1 m, a firm edge-of-authority stop
-    ~4.7 m. The long-approach row still reads a few m short: the sim's simplified
-    planner brakes once need > C1_OP_BRAKE_ENTER (the real MPC coasts later) —
-    treat far gentle stops as relative-between-tunes, not absolute.
+  * Landing is CALIBRATED (task b) to the corpus: brake_delivery_eff=0.78 matches
+    the corpus brake delivery (0.77x of command in the -0.6..-1.5 band), and a
+    coast-then-brake planner (PLANNER_BRAKE_ACCEL) reproduces the real coast-then-
+    firm-brake profile so solo reds AND the long/gentle approach all land ~6.5 m
+    (corpus ~6.8 m at 6 m setback), not early from far out. A terminal release/
+    idle-creep rolls the car the last few m to the line (routes 7b/78/69). Peak
+    decel stays ~1.4-1.7 m/s^2: OP-only is capped at C1_OP_BRAKE_DEEP_MIN and
+    delivers ~0.78 of it, so it cannot reach the corpus's 2.3-2.8 m/s^2 peaks --
+    those are camera/AEB-assisted braking, not in OP's command.
 
 Run it:  (from the repo root, with PYTHONPATH set to the three repos)
     python openpilot/selfdrive/controls/tests/sim_v40_closed_loop.py
@@ -104,7 +109,7 @@ class V40PlantParams:
   # real precharge-flagged bf stops: OP-owned terminal decel ~2.2 m/s^2 at BP0
   # ~142 (bf@211 s) and the 60-route ~6.8 m landing at 6 m setback ([[v40-solo-
   # red-stop-shortfall]]). Applied only to the eased portion of a braking command.
-  brake_delivery_eff: float = 0.85
+  brake_delivery_eff: float = 0.78
   # Terminal idle-creep (landing anchor, task b): a slushbox automatic creeps
   # forward at idle; in the terminal phase the brake module eases as the model
   # horizon recedes and the car rolls the last few m to the line (routes 7b/78/69:
@@ -126,8 +131,12 @@ class V40PlantParams:
   # 1->2 upshift torque hole (task c): the TG-81SC's 1->2 shift on pull-away
   # drops delivered accel briefly (route bf@615.7-619 s: aEgo +1.5 -> -0.5 while
   # the command held). A one-shot transient while accelerating through this speed.
+  # Sized to the corpus's 20-30 km/h delivery shortfall (104% at 10-20 -> 69% at
+  # 20-30 over 239k accel points / 67 routes), a ~30% hole, not the -1.4 transient
+  # of the single bf@611 event. With the +0.43 planner-ease this makes the "before"
+  # resume 0->30 ~10.8 s, in the corpus OP-launch spread (median 9.2 s).
   upshift_speed: float = 20.5 / KPH
-  upshift_dip: float = -1.4         # m/s^2 subtracted from delivered accel during the hole
+  upshift_dip: float = -0.8         # m/s^2 subtracted from delivered accel during the hole
   upshift_dip_s: float = 0.55       # duration of the torque hole
   # Resume release (task a): a clean drive-off (no residual brake) lets the BCM
   # dump its hold faster than the default bleed. Set by run_resume when modelling
@@ -352,6 +361,19 @@ class Scenario:
   plan_cruise_accel: float = CCP.C1_LONG_ACCEL_MAX   # resume: planner's drive request
 
 
+# Coast-then-brake planner (corpus-matched): real V40 stops coast, then brake
+# firmly late (peak decel 2.3-2.8 m/s^2, median eff ~0.8), not a gentle constant
+# decel from far out. OP commits to braking once the stop point is within the
+# distance needed to stop at PLANNER_BRAKE_ACCEL (times a small onset margin).
+# PBA=1.3 lands solo reds ~6.5 m and the long/gentle approach ~6.6 m (no longer
+# braking early from far out), matching the real ~6.8 m across the 198-stop
+# corpus. Peak decel stays ~1.4-1.7 m/s^2: OP-only is capped at C1_OP_BRAKE_DEEP_MIN
+# (-2.0) and delivers ~0.78 of it, so it cannot reach the corpus's 2.3-2.8 peaks --
+# those are camera/AEB-assisted braking, which is not in OP's command.
+PLANNER_BRAKE_ACCEL = 1.3   # m/s^2, the comfortable decel the planner coasts toward
+BRAKE_ONSET_MARGIN = 1.15   # start a touch before the bare comfortable distance
+
+
 def run_stop(sc: Scenario, plant_params: V40PlantParams | None = None, max_s: float = 30.0):
   plant = V40Plant(sc.v0_kph / KPH, plant_params)
   ctrl = V40Long()
@@ -359,6 +381,7 @@ def run_stop(sc: Scenario, plant_params: V40PlantParams | None = None, max_s: fl
   n = int(max_s / DT_CTRL)
   trace = {k: np.zeros(n) for k in ("t", "v", "a", "cmd", "bp0", "decel_tgt", "horizon")}
   stopped_frame = None
+  braking_latched = False
   for i in range(n):
     now_ns = int(i * DT_CTRL * 1e9)
     remaining = sc.dist_m - plant.dist          # true remaining distance to the stop line
@@ -369,20 +392,25 @@ def run_stop(sc: Scenario, plant_params: V40PlantParams | None = None, max_s: fl
       signal_m, model_horizon = remaining, None
     else:
       signal_m, model_horizon = 0.0, max(remaining, 0.01)
+    # geometric need to stop setback_m before the node / at the model horizon
+    need = SB.signal_stop_decel(plant.v, signal_m, sc.setback_m) if sc.kind == "signal" else \
+        SB.stop_decel(plant.v, model_horizon, SB.STOP_LINE_MARGIN_M)
+    # coast-then-brake commit: brake once the stop point is within comfortable braking distance
+    stop_point = remaining - (sc.setback_m if sc.kind == "signal" else SB.STOP_LINE_MARGIN_M)
+    brake_dist = plant.v ** 2 / (2. * PLANNER_BRAKE_ACCEL)
+    if need > CCP.C1_OP_BRAKE_ENTER and stop_point <= brake_dist * BRAKE_ONSET_MARGIN:
+      braking_latched = True
     full_stop = plant.v < CCP.C1_FULLSTOP_COMMIT_SPEED and remaining < 40.0
-    # REAL stop-decel law decides the decel target from the shrinking geometry
-    stop_tgt = sd.update(now_ns, stop_braking=remaining > 0.2, v_ego=plant.v,
+    # REAL stop-decel law — engaged only once OP has committed to the stop (the stop episode)
+    stop_tgt = sd.update(now_ns, stop_braking=braking_latched and remaining > 0.2, v_ego=plant.v,
                          horizon_m=model_horizon,
                          signal_m=signal_m, full_stop=full_stop, setback_m=sc.setback_m)
-    # geometric need (for the handoff over-grab cap gate)
-    need = SB.signal_stop_decel(plant.v, signal_m, sc.setback_m) if sc.kind == "signal" else stop_tgt
-    # pre-charge gating (signal stops only): armed when a real stop approach, in scan range
+    # pre-charge gating (signal stops only): primes DURING the coast, before the brake commits
     pc_armed = (sc.kind == "signal" and remaining > 0 and
                 need >= CCP.C1_SIGNAL_PRECHARGE_MIN_DECEL)
     pc_in_range = sc.kind == "signal" and 0 < signal_m <= CCP.C1_SIGNAL_PRECHARGE_RANGE_M
     pc_cancel = sc.lead  # a close moving lead hard-cancels the prime
-    # planner: coast until it wants to brake (the plan tracks the stop-decel need)
-    plan_accel = -need if need > CCP.C1_OP_BRAKE_ENTER else 0.0
+    plan_accel = -need if braking_latched else 0.0
     cmd, pc_decel = ctrl.update(plant.v, plant.a, plan_accel, stop_tgt, signal_m, need,
                                 pc_armed, pc_in_range, pc_cancel)
     plant.step(cmd, pc_decel)
@@ -463,6 +491,29 @@ def jerk_rms(trace) -> float:
   return float(np.sqrt(np.mean(np.diff(trace["a"]) ** 2)) / DT_CTRL)
 
 
+CORPUS_NPZ = "/Users/aka/dev/rlogs/sim_corpus.npz"
+
+
+def corpus_anchor():
+  """Print the real-corpus anchor the plant is calibrated to, if the local cache
+  (built from the archive + local rlogs) is present. Never needs the SSD."""
+  import os
+  if not os.path.exists(CORPUS_NPZ):
+    print("  (corpus cache absent — run build_sim_corpus.py once with the archive mounted)")
+    return
+  d = np.load(CORPUS_NPZ, allow_pickle=True)
+  stops, launch, brk = d["stop_events"], d["launch_events"], d["brake_pts"]
+  v0, dist, eff = stops[:, 0], stops[:, 1], stops[:, 2]
+  sel = (v0 >= 30) & (v0 < 60)
+  cmd, aego = brk[:, 0], brk[:, 1]
+  mid = (cmd >= -1.5) & (cmd < -0.6)
+  op = (launch[:, 6] > 0.5) & (launch[:, 5] < 0.5)
+  t30 = launch[op, 2]; t30 = t30[~np.isnan(t30)]
+  print(f"  CORPUS ANCHOR ({len(d['route_meta'])} routes, {len(stops)} stops, {len(launch)} launches):")
+  print(f"    stop eff-decel {np.median(eff[sel]):.2f} m/s^2, dist {np.median(dist[sel]):.0f} m (30-60 km/h); "
+        f"brake delivery {np.median(aego[mid] / cmd[mid]):.2f}x; OP launch 0-30 {np.median(t30):.1f} s")
+
+
 def _set_launch_fixes(on: bool):
   """Toggle the task-(a) launch improvements (for the before/after A/B)."""
   CCP.C1_LAUNCH_FLOOR_ACCEL = 1.1 if on else 0.0
@@ -481,6 +532,7 @@ def grade():
   print(f"\n  V40 CLOSED-LOOP  (CCP: ACCEL_MAX={CCP.C1_LONG_ACCEL_MAX} JERK_UP={CCP.C1_LONG_JERK_UP} "
         f"LAUNCH_FLOOR={CCP.C1_LAUNCH_FLOOR_ACCEL} PRECHARGE={CCP.C1_SIGNAL_PRECHARGE_ACCEL} "
         f"SETBACK={SB.SIGNAL_SETBACK_M}m)")
+  corpus_anchor()
 
   print("\n  STOPS  (braking path — the task-a launch tune does not touch it)")
   hdr = f"  {'scenario':<28} {'gap_m':>6} {'land':>5} {'peakDec':>7} {'peakBP0':>7} {'jerkRMS':>7}"
