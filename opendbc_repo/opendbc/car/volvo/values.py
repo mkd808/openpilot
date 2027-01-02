@@ -180,6 +180,16 @@ class CarControllerParams:
   C1_GAS_RELATCH_FLAG = "/data/volvo_c1_gas_relatch"
   C1_GAS_RELATCH_FRAMES = 30          # 0.30 s at 100 Hz (the measured camera ACC-active transient on a gas tap was ~0.13 s)
   C1_GAS_RELATCH_CHECK_FRAMES = 100   # look for the flag file once a second (as C1_BRAKE_TEST_FLAG_CHECK_FRAMES)
+  # Creep-hold (C1_CREEP_HOLD_FLAG, feat/v40-road-test): the mirror of the launch gas-relatch. OP solo reds land ~6.8 m
+  # short ([[v40-solo-red-stop-shortfall]]); the driver creeps forward to the line on the gas. That sustained low-speed gas
+  # would blow past the 0.30 s gas-relatch bridge and disengage -- losing the green auto-resume. With this flag, carstate
+  # extends the bridge to C1_CREEP_HOLD_FRAMES while the car is a LOW-SPEED creep (vEgo < C1_CREEP_HOLD_MAX_SPEED), the gas
+  # is held, the ECM still has ACC engaged and no brake. So a creep-to-line stays a clean longitudinal override; on gas
+  # release at the line OP re-holds and the green-light resume can still fire. Same guards: a brake, the ECM dropping ACC,
+  # speed above the creep cap, or the C1_CREEP_HOLD_FRAMES timeout all disengage for real (never masks a true disengage).
+  C1_CREEP_HOLD_FLAG = "/data/volvo_c1_creep_hold"
+  C1_CREEP_HOLD_MAX_SPEED = 8 * CV.KPH_TO_MS  # only a genuine low-speed creep to the line, not a pull-away
+  C1_CREEP_HOLD_FRAMES = int(20. / DT_CTRL)   # 20 s cap on a single creep override (then it disengages)
   # First drives: never more accel than the camera's own request, so OP can only be gentler than stock ACC
   C1_LONG_CAMERA_CAP = True
   # Stop handoff: OP never finishes a stop the camera isn't making. If OP brought the car to a standstill while the

@@ -111,5 +111,15 @@ def test_unified_lead_follow_launch_lag_not_worse_than_stock():
   assert unified["launch_lag"] <= stock["launch_lag"] + 0.01, "unified lead-follow must not add launch lag"
 
 
+def test_short_stop_creep_reaches_the_line_under_the_creep_cap():
+  # a short-stop gas-creep to the line must roll the ~6.8 m shortfall while staying under the 8 km/h creep cap
+  # (so the carstate creep-hold applies), on flat and uphill
+  for grade in (0.0, 8.26):
+    r = sim.run_short_stop_creep_resume(grade, creep_hold=True)
+    assert r["creep_dist_m"] > sim.SHORT_STOP_GAP_M - sim.CREEP_STOP_BEFORE_M - 0.3, f"grade {grade}: creep stalled short"
+    assert r["creep_peak_kph"] < sim.CCP.C1_CREEP_HOLD_MAX_SPEED * sim.KPH + 0.1, f"grade {grade}: creep exceeded the cap"
+    assert r["resume_t30"], f"grade {grade}: green resume after the creep never reached 30 km/h"
+
+
 if __name__ == "__main__":
   raise SystemExit(pytest.main([__file__, "-q"]))

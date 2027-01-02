@@ -83,6 +83,7 @@ class CarState(CarStateBase):
     # clean longitudinal override (see values.py). State for the debounce + a frame counter / flag-check cadence.
     self.c1_relatch_frame = 0             # local frame counter (carstate has none)
     self.c1_gas_relatch_armed = False     # the flag is set
+    self.c1_creep_hold_armed = False      # creep-hold flag: extend the bridge through a low-speed creep to the line
     self.c1_relatch_check_frame = -10 ** 9
     self.c1_relatch_bridge = 0            # consecutive frames currently bridging an ACC-active drop
     self.c1_enabled_prev = False          # last frame's FINAL cruiseState.enabled (after the bridge)
@@ -263,18 +264,24 @@ class CarState(CarStateBase):
     self.c1_relatch_frame += 1
     if self.c1_relatch_frame - self.c1_relatch_check_frame >= CarControllerParams.C1_GAS_RELATCH_CHECK_FRAMES:
       self.c1_gas_relatch_armed = os.path.exists(CarControllerParams.C1_GAS_RELATCH_FLAG)
+      self.c1_creep_hold_armed = os.path.exists(CarControllerParams.C1_CREEP_HOLD_FLAG)
       self.c1_relatch_check_frame = self.c1_relatch_frame
     ecm3 = eucd_all_frames(cp, "ECM3")
     if ecm3:  # ECM3 (0x145) is sparse vs the 100 Hz update; keep the last known state between frames
       self.c1_ecm_engaged_cs = all((int(f["Byte_7"]) & 0x3) == 0x3 for f in ecm3)
+    # Creep-hold (C1_CREEP_HOLD_FLAG): at a LOW-SPEED creep (a short stop + gas to the line) extend the bridge window to
+    # C1_CREEP_HOLD_FRAMES, so a sustained creep-to-line stays a clean override (green resume stays armed) instead of
+    # disengaging after 0.30 s. Above the creep cap it is the brief gas-relatch bridge (the launch tap). Same guards.
+    creep = (self.c1_creep_hold_armed and ret.vEgo < CarControllerParams.C1_CREEP_HOLD_MAX_SPEED)
+    max_bridge = CarControllerParams.C1_CREEP_HOLD_FRAMES if creep else CarControllerParams.C1_GAS_RELATCH_FRAMES
     enabled = raw_enabled
-    if (self.c1_gas_relatch_armed and not raw_enabled and self.c1_enabled_prev and ret.gasPressed and
-        self.c1_ecm_engaged_cs and not ret.brakePressed and
-        self.c1_relatch_bridge < CarControllerParams.C1_GAS_RELATCH_FRAMES):
-      enabled = True  # bridge the transient: stay engaged (the gas is a longitudinal override, not a disengage)
+    if ((self.c1_gas_relatch_armed or self.c1_creep_hold_armed) and not raw_enabled and self.c1_enabled_prev and
+        ret.gasPressed and self.c1_ecm_engaged_cs and not ret.brakePressed and self.c1_relatch_bridge < max_bridge):
+      enabled = True  # bridge: the gas is a longitudinal override (a launch tap, or a creep to the line), not a disengage
       self.c1_relatch_bridge += 1
       if not self.c1_relatch_logged:
-        carlog.warning(f"volvo_c1_gas_relatch bridge ACC-active transient at {ret.vEgo * 3.6:.1f} km/h (gas override)")
+        kind = "creep-hold" if creep else "gas_relatch bridge"
+        carlog.warning(f"volvo_c1_{kind} ACC-active transient at {ret.vEgo * 3.6:.1f} km/h (gas override)")
         self.c1_relatch_logged = True
     else:
       if raw_enabled:

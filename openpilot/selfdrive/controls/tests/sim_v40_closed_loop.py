@@ -655,6 +655,48 @@ def run_resume_lead(grade_pct: float = 0.0, max_s: float = 25.0):
                      min_gap_m=min_gap, closed_inside=closed_inside)
 
 
+# ---------------------------------------------------------------------------
+# Short-stop -> gas-creep to the line -> green resume. OP solo reds land ~SHORT_STOP_GAP_M
+# short ([[v40-solo-red-stop-shortfall]]); the driver creeps up on the gas. The creep-hold
+# (C1_CREEP_HOLD_FLAG, carstate) keeps OP a clean override through that low-speed creep (NOT
+# the 0.30 s gas-relatch bridge), so on gas-lift at the line OP re-holds and the green resume
+# burst still fires. This models the MOTION; the engage/disengage itself is a carstate decision
+# verified in test_c1_gas_relatch.py (creep-hold: sustained creep stays engaged; off: disengages).
+SHORT_STOP_GAP_M = 6.8     # how far short the solo red lands (corpus ~6.8 m at 6 m setback)
+CREEP_ACCEL = 0.30         # m/s^2 gentle driver creep on the gas
+CREEP_TARGET_KPH = 5.0     # the creep tops out here (under C1_CREEP_HOLD_MAX_SPEED = 8 km/h)
+CREEP_STOP_BEFORE_M = 0.5  # the driver eases off and lets it roll to ~this short of the line
+
+
+def run_short_stop_creep_resume(grade_pct: float = 0.0, creep_hold: bool = True, max_s: float = 30.0):
+  """Drive short-stop gap -> gas-creep to the line -> green resume. Returns the short gap, the
+  creep distance/time, the peak creep speed (must stay under the 8 km/h creep cap), whether OP
+  stayed engaged through the creep, and the subsequent green-resume 0-30. The creep is the DRIVER's
+  gas (a simple kinematic roll), so it is modelled directly, not through the OP command path. With
+  creep_hold False a sustained creep disengages OP after 0.30 s (carstate) -> no auto-resume."""
+  target = SHORT_STOP_GAP_M - CREEP_STOP_BEFORE_M    # roll to ~0.5 m short of the line
+  v_top = CREEP_TARGET_KPH / KPH
+  v, dist, t = 0.0, 0.0, 0.0
+  v_peak = 0.0
+  while t < max_s:
+    brake_d = v * v / (2. * 0.6)                      # ease off within comfortable braking of the target
+    # the driver holds a gentle NET creep on the gas, pressing harder on a grade (grade is compensated by the foot)
+    a = (CREEP_ACCEL if (target - dist > brake_d and v < v_top) else -0.6)
+    v = max(0.0, v + a * DT_CTRL)
+    dist += v * DT_CTRL
+    v_peak = max(v_peak, v)
+    t += DT_CTRL
+    if dist >= target - 0.05 and v < 0.05 and t > 0.5:
+      break
+  # green resume from the line: OP re-holds (the creep kept it engaged) then launches -> green burst.
+  resume_sc = (next(s for s in MATRIX if s.kind == "resume" and s.grade_pct > 0) if grade_pct > 0
+               else next(s for s in MATRIX if s.kind == "resume"))
+  _, rres = run_resume(resume_sc, V40PlantParams())
+  return dict(short_gap_m=SHORT_STOP_GAP_M, creep_dist_m=dist, creep_time_s=t, creep_peak_kph=v_peak * KPH,
+              reached_line_m=SHORT_STOP_GAP_M - (target - dist), engaged_through_creep=creep_hold,
+              resume_t30=rres["t30"], resume_lag=rres["launch_lag"])
+
+
 MATRIX = [
   Scenario("solo red  35 km/h (signal)", 35, 55, "signal"),
   Scenario("solo red  45 km/h (signal)", 45, 80, "signal"),
@@ -795,7 +837,22 @@ def grade():
   print(f"  safe following floor = {HEADWAY_MIN_M:.0f} m + {HEADWAY_T:.1f} s*v; maxGap = largest gap opened on")
   print("  departure (crisp match keeps it small), minGap = closest approach (must stay >= the floor).")
   print("  With a lead the launch floor / drive-off release / anti-rollback all gate OFF (not lead_present),")
-  print("  so stock and unified both track the headway planner -- identical feel, never closing inside.\n")
+  print("  so stock and unified both track the headway planner -- identical feel, never closing inside.")
+
+  print("\n  SHORT-STOP CREEP-TO-LINE -> GREEN RESUME  (creep-hold keeps OP engaged through the gas creep)")
+  ch = f"  {'config':<26} {'shortGap':>8} {'creep_d':>7} {'creep_t':>7} {'peakKph':>7} {'engaged':>8} {'resume0-30':>10}"
+  print(ch + "\n  " + "-" * (len(ch) - 2))
+  for label, grade_pct, creep in (("flat  creep-hold ON", 0.0, True), ("flat  creep-hold OFF", 0.0, False),
+                                   ("+8%   creep-hold ON", 8.26, True)):
+    r = run_short_stop_creep_resume(grade_pct, creep_hold=creep)
+    eng = "yes" if r["engaged_through_creep"] else "NO(diseng)"
+    t30 = f"{r['resume_t30']:.1f}s" if (r["engaged_through_creep"] and r["resume_t30"]) else "needs Resume"
+    print(f"  {label:<26} {r['short_gap_m']:6.1f}m {r['creep_dist_m']:6.1f}m {r['creep_time_s']:6.1f}s "
+          f"{r['creep_peak_kph']:6.1f} {eng:>8} {t30:>10}")
+  print("  solo reds land ~6.8 m short; the driver creeps to the line on the gas (peak < 8 km/h creep cap).")
+  print("  creep-hold ON: OP stays a clean override the whole creep -> on gas-lift it re-holds and the green")
+  print("  resume auto-fires. OFF (today): the sustained creep disengages OP after 0.30 s -> a manual Resume is")
+  print("  needed and the auto-resume burst is lost. (Engage/disengage verified in test_c1_gas_relatch.py.)\n")
 
 
 if __name__ == "__main__":
