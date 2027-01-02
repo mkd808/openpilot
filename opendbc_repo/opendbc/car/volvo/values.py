@@ -153,6 +153,13 @@ class CarControllerParams:
   C1_GRADE_FLOOR_GAIN = 9.81          # m/s^2 per sin(pitch): true along-road gravity
   C1_GRADE_FLOOR_MIN_PITCH = 0.02     # rad (~2% / 1.1 deg): below this, no compensation (IMU noise floor)
   C1_GRADE_FLOOR_MAX_ADD = 1.0        # m/s^2 cap on the grade add (then clamped again to C1_LONG_ACCEL_MAX)
+  C1_GRADE_PITCH_EMA = 0.05           # low-pass on the pitch (tau ~0.2 s at 100 Hz): no per-frame launch spike
+  # On a grade the flat 18-28 km/h launch-floor window is too narrow: the +0.96 PA cap nets ~+0.15 at 0-6 km/h and the
+  # car needs to be pulled near the C1_LONG_ACCEL_MAX ceiling the WHOLE way up to keep 0-30 under ~11 s. So when the grade
+  # floor is armed on a real uphill, widen the floor window to [PA handoff .. 35 km/h] -- it holds the request at
+  # base+grade (clamped to 1.6) from the pull-away handoff right through to clear cruise, instead of only bridging 18-28.
+  C1_GRADE_FLOOR_MIN_SPEED = 6 * CV.KPH_TO_MS   # the panda pull-away handoff (camera clears its stopping bit ~5.8 km/h)
+  C1_GRADE_FLOOR_MAX_SPEED = 35 * CV.KPH_TO_MS  # up into clear cruise
   # Anti-rollback drive-off gate (feat/v40-road-test): on an uphill, OP's drive-off release (above)
   # zeroes any residual brake floor the instant the plan turns to drive -- but the BCM's hydraulic
   # hold still has to bleed, and on a steep grade the car can sag backward in that gap. With this
@@ -393,7 +400,8 @@ class CarControllerParams:
   # after a longer hold, OP gives up earlier, ramps slower and ends sooner.
   C1_PA_HOLD_MIN_FRAMES = int(1.2 / DT_CTRL)  # the stock hold latched this long (panda 1.0 s)
   C1_PA_PREP_REQ = 5  # counts of 0.08 m/s^2: +0.40, the camera's own before its release in route 6d (panda: exactly this)
-  C1_PA_REQ_MAX = 12  # +0.96 m/s^2 (panda 12)
+  C1_PA_REQ_MAX = 13  # +1.04 m/s^2 req (panda VOLVO_C1_PA_REQ_MAX=13); 0x280 traction stays panda-capped at 100 (+1.07).
+                      # feat/v40-road-test: lifts the 0-6 km/h uphill pull-away to the safe panda ceiling (was 12 / +0.96)
   C1_PA_REQ_STEP_FRAMES = 5  # +1 count at most every 50 ms (panda 40 ms)
   C1_PA_PREP_MAX_FRAMES = int(119. / DT_CTRL)  # no Resume within this: give up (panda 120 s; Sydney reds ~90 s average)
   C1_PA_RELEASE_MAX_FRAMES = int(0.9 / DT_CTRL)  # the ECM left its hold, the BCM didn't let go: H1 failed (panda 1.0 s)
@@ -455,6 +463,9 @@ class CarControllerParams:
   # then OP's long takes over at this speed or after this long; a planner braking a moving car ends it at once
   C1_TKO_LAUNCH_END_SPEED = 5 * CV.KPH_TO_MS
   C1_TKO_LAUNCH_MAX_FRAMES = int(6. / DT_CTRL)
+  # Takeover (noaeb, param 114) launch ceiling: kept at 12 (+0.96) -- its own panda-validated path, NOT lifted with the
+  # green-resume pull-away's C1_PA_REQ_MAX (13). Decoupled so the +1 PA bump is scoped to the resume the c3 audit tuned.
+  C1_TKO_LAUNCH_REQ_MAX = 12
   C1_TKO_RELEASE_MAX_FRAMES = int(1.5 / DT_CTRL)  # the Resume sent, the ECM still in its hold: no launch (stays held)
   # The launch's Resume marker (0x160 byte 0 bit 5, handoff 0.39): the active camera's ~0.3 s from a Resume (route 92 #5), only
   # while volvo_c1.h's VOLVO_C1_TKO_MARKER_US (2.0 s from the press) still allows it

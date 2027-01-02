@@ -214,6 +214,8 @@ class CarController(CarControllerBase):
     self.c1_grade_floor_armed = False  # grade-compensated launch floor (C1_GRADE_FLOOR_FLAG)
     self.c1_antirollback_armed = False  # anti-rollback drive-off gate (C1_ANTIROLLBACK_FLAG)
     self.c1_rollback_gate = False  # the anti-rollback gate is holding OP's release this launch (until a fwd wheel tick)
+    self.c1_grade_pitch_ema = 0.  # low-passed road pitch (rad) from CC.orientationNED[1] / the IMU fallback
+    self.c1_grade_floor_logged = False  # one telemetry line per launch when the grade floor raises the request
     self.c1_early_cancel_armed = False  # early ECM hand-back after the latch (C1_OP_EARLY_CANCEL_FLAG)
     self.c1_ec_latch_frame = None  # the frame this stop's BrakeHold latched
     self.c1_ec_frame = None  # the frame OP's early Cancel began, None while it doesn't press
@@ -1879,13 +1881,15 @@ class CarController(CarControllerBase):
           self.c1_signal_pc_prime_logged = True
       if not prime:
         self.c1_signal_pc_prime_logged = False
-      # Road grade (along-road gravity accel): +uphill. From CC.orientationNED[1] (pitch), the same
-      # locationd source the EUCD slope uses; empty/degenerate -> 0 (defensively off), as in eucd_carcontroller.
-      grade_accel = 0.
+      # Road grade (along-road gravity accel): +uphill. From CC.orientationNED[1] (pitch) -- the calibrated IMU attitude
+      # (controlsd: deviceMotion via the pose calibrator, with an IMU-accelerometer fallback when the calibrated pose is
+      # not up yet). Low-passed so a noisy frame can't spike a launch; empty/degenerate -> decays to 0 (defensively off).
       if len(CC.orientationNED) == 3:
-        pitch = CC.orientationNED[1]
-        if abs(pitch) >= CCP.C1_GRADE_FLOOR_MIN_PITCH:
-          grade_accel = CCP.C1_GRADE_FLOOR_GAIN * math.sin(pitch)
+        self.c1_grade_pitch_ema += CCP.C1_GRADE_PITCH_EMA * (CC.orientationNED[1] - self.c1_grade_pitch_ema)
+      else:
+        self.c1_grade_pitch_ema += CCP.C1_GRADE_PITCH_EMA * (0. - self.c1_grade_pitch_ema)
+      pitch = self.c1_grade_pitch_ema
+      grade_accel = CCP.C1_GRADE_FLOOR_GAIN * math.sin(pitch) if abs(pitch) >= CCP.C1_GRADE_FLOOR_MIN_PITCH else 0.
       uphill = grade_accel >= CCP.C1_GRADE_FLOOR_GAIN * math.sin(CCP.C1_ANTIROLLBACK_MIN_PITCH)
       # Resume drive-off release: pulling away from a standstill with no lead, don't carry a residual brake/precharge
       # floor into the launch (so the BCM dumps its hold promptly instead of re-pressurising). Clears the prime here.
@@ -1905,15 +1909,25 @@ class CarController(CarControllerBase):
       if drive_off and not prime:
         accel = max(accel, 0.)
         self.c1_accel = max(self.c1_accel, 0.)  # drop any lingering brake so the ramp starts from coast, not brake
-      # Launch floor: bridge the ~20-25 km/h upshift + planner-ease dip while pulling away into clear road (no lead)
-      if (CCP.C1_LAUNCH_FLOOR_ACCEL > 0. and accel > 0. and not self.c1_plan.lead_present and
-          CCP.C1_LAUNCH_FLOOR_MIN_SPEED <= CS.out.vEgo < CCP.C1_LAUNCH_FLOOR_MAX_SPEED):
-        floor = CCP.C1_LAUNCH_FLOOR_ACCEL
-        # Grade-compensated launch floor (C1_GRADE_FLOOR_FLAG): add the uphill gravity accel so the NET launch matches
-        # flat ground, capped by C1_GRADE_FLOOR_MAX_ADD and then clamped to C1_LONG_ACCEL_MAX (stays under the panda's 186).
-        if self.c1_grade_floor_armed and grade_accel > 0.:
-          floor += min(grade_accel, CCP.C1_GRADE_FLOOR_MAX_ADD)
-        accel = max(accel, min(floor, CCP.C1_LONG_ACCEL_MAX))
+      # Launch floor: bridge the ~20-25 km/h upshift + planner-ease dip while pulling away into clear road (no lead).
+      # Grade-compensated (C1_GRADE_FLOOR_FLAG): on a real uphill, add the gravity accel to the floor AND widen the window
+      # to [C1_GRADE_FLOOR_MIN_SPEED .. C1_GRADE_FLOOR_MAX_SPEED] (the PA handoff through clear cruise), so the request is
+      # held near C1_LONG_ACCEL_MAX the whole climb -- no 20-25 km/h sag. Capped by C1_GRADE_FLOOR_MAX_ADD, clamped to
+      # C1_LONG_ACCEL_MAX (1.6 = traction 149 < panda 186, no flash). The 0-6 km/h pull-away stays panda-capped at +0.96.
+      grade_floor = self.c1_grade_floor_armed and grade_accel > 0.
+      lo = CCP.C1_GRADE_FLOOR_MIN_SPEED if grade_floor else CCP.C1_LAUNCH_FLOOR_MIN_SPEED
+      hi = CCP.C1_GRADE_FLOOR_MAX_SPEED if grade_floor else CCP.C1_LAUNCH_FLOOR_MAX_SPEED
+      if CCP.C1_LAUNCH_FLOOR_ACCEL > 0. and accel > 0. and not self.c1_plan.lead_present and lo <= CS.out.vEgo < hi:
+        floor = CCP.C1_LAUNCH_FLOOR_ACCEL + (min(grade_accel, CCP.C1_GRADE_FLOOR_MAX_ADD) if grade_floor else 0.)
+        floor = min(floor, CCP.C1_LONG_ACCEL_MAX)
+        if floor > accel:
+          accel = floor
+          if grade_floor and not self.c1_grade_floor_logged:
+            carlog.warning(f"volvo_c1_grade_floor +{grade_accel:.2f} m/s^2 ({math.degrees(pitch):.1f} deg uphill) "
+                           f"-> floor {floor:+.2f} at {CS.out.vEgo * 3.6:.1f} km/h")
+            self.c1_grade_floor_logged = True
+      if CS.out.vEgo >= hi or CS.out.vEgo < 0.3:
+        self.c1_grade_floor_logged = False  # re-arm the one-shot log for the next launch
       # ramp from the last request, within OP's range: after the camera's braking that is OP's floor
       last = min(max(self.c1_accel, CCP.C1_LONG_ACCEL_MIN), CCP.C1_LONG_ACCEL_MAX)
       accel = min(max(accel, last - CCP.C1_LONG_JERK_DOWN * DT_CTRL), last + CCP.C1_LONG_JERK_UP * DT_CTRL)
@@ -2374,7 +2388,7 @@ class CarController(CarControllerBase):
       self.c1_tko_launch_frame = None
       self.c1_long_was_active = True  # OP's long ramps on from the launch's request
       return None
-    if self.c1_tko_launch_req < CCP.C1_PA_REQ_MAX and self.frame - self.c1_tko_launch_inc >= CCP.C1_PA_REQ_STEP_FRAMES:
+    if self.c1_tko_launch_req < CCP.C1_TKO_LAUNCH_REQ_MAX and self.frame - self.c1_tko_launch_inc >= CCP.C1_PA_REQ_STEP_FRAMES:
       self.c1_tko_launch_req += 1
       self.c1_tko_launch_inc = self.frame
     return self.c1_tko_launch_req * 0.08

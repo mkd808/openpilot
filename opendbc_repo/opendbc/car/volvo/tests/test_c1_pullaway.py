@@ -348,6 +348,7 @@ def test_ramp_survives_late_frames(bench, stage):
   # ended the window at 2-3 km/h and the camera's stopping bit reached the rolling car (0x30 byte 3 0x08)
   b = bench(stage=stage)
   b.tx_delay_us = 1500
+  b.accel = 1.6  # command above the ceiling so the ramp exercises the full C1_PA_REQ_MAX (13) despite late frames
   b.released()
   rel = b.n
   b.run(13.)

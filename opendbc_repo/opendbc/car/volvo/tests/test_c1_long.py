@@ -2630,7 +2630,7 @@ def test_takeover_driver_resume_launches(takeover_flags, monkeypatch, stop_braki
     reqs.append((out[FSM2][7] & 0x7F) - 64)
     assert out[FSM4][6] & 0x3 == LongMode.DRIVE and not out[FSM2][2] & 0x20 and not out[FSM2][0] & 0x08
     assert cc.c1_fs_stage == 0
-  assert reqs[0] >= CCP.C1_PA_PREP_REQ and max(reqs) == CCP.C1_PA_REQ_MAX
+  assert reqs[0] >= CCP.C1_PA_PREP_REQ and max(reqs) == CCP.C1_TKO_LAUNCH_REQ_MAX
   assert not any(p == CCP.C1_PRESS_GAS_ALERT_FILE and on for p, on in files)
   assert cc.c1_pg_frame is None and lib.get_controls_allowed()
   for i in range(60):
@@ -2778,7 +2778,7 @@ def test_takeover_launch_survives_the_planners_stale_stop(takeover_flags, monkey
     reqs.append((out[FSM2][7] & 0x7F) - 64)
     assert cc.c1_tko_launch_frame is not None, logs
     assert out[FSM4][6] & 0x3 == LongMode.DRIVE and not out[FSM2][0] & 0x08
-  assert min(reqs) > 0 and max(reqs) == CarControllerParams.C1_PA_REQ_MAX
+  assert min(reqs) > 0 and max(reqs) == CarControllerParams.C1_TKO_LAUNCH_REQ_MAX
   assert not any("launch end" in m for m in logs), logs
   tko.step(cam="standby", v=1.5, accel=0.6, long_state=PID)  # 5.4 km/h, the planner in pid
   assert cc.c1_tko_launch_frame is None

@@ -677,7 +677,8 @@ static bool volvo_c1_ecm_exit_on(void) {
 #define VOLVO_C1_PA_RELEASE_MAX_US 1000000U  // ECM a1 -> BrakeHold 0 (stock: 20-42 ms)
 #define VOLVO_C1_PA_DRIVE_MAX_US 12000000U
 #define VOLVO_C1_PA_PREP_REQ 5  // +0.40 m/s^2, the camera's own in route 6d before its release
-#define VOLVO_C1_PA_REQ_MAX 12  // +0.96 m/s^2
+#define VOLVO_C1_PA_REQ_MAX 13  // +1.04 m/s^2 req; the 0x280 traction stays capped at VOLVO_C1_PA_TRACTION_MAX (100 / +1.07)
+                                // by volvo_c1_pa_mode_ok, so this lifts the 0-6 km/h uphill pull-away to the safe ceiling only
 #define VOLVO_C1_PA_REQ_STEP_US 40000U  // +1 count per 40 ms = 2.0 m/s^3
 #define VOLVO_C1_PA_TRACTION_MAX 100  // ~1.07 m/s^2 at 93 per m/s^2
 #define VOLVO_C1_PA_TAPER_KPH 28.0f

@@ -495,17 +495,18 @@ FIX_ANTIROLLBACK = False        # (3)
 ROLLBACK_V = 0.3 / KPH     # wheel-movement threshold that confirms the car is going forward
 
 
+PA_REQ_MAX_STOCK = 12   # pre-flash panda VOLVO_C1_PA_REQ_MAX (+0.96 m/s^2)
+
+
 def pullaway_req_max(v: float, grade_accel: float = 0.0) -> float:
-  """The pull-away request ceiling (m/s^2) below the handoff speed. +0.96 (panda
-  C1_PA_REQ_MAX); above PA_HANDOFF_KPH the camera drives itself and the general path
-  takes over (no PA cap). (1) would raise the ceiling to the panda's PA traction
-  headroom -- panda flash required."""
+  """The pull-away request ceiling (m/s^2) below the handoff speed. Pre-flash the panda
+  caps the request at 12 counts (+0.96); the flash (FIX_PA_CEILING_FLASH) lifts it to
+  CCP.C1_PA_REQ_MAX (13 / +1.04), still under the panda's traction cap PA_TRACTION_CEIL
+  (+1.07). Above PA_HANDOFF_KPH the camera drives itself and the general path takes over."""
   if v * KPH >= PA_HANDOFF_KPH:
     return 1e3  # handed off to the general drive path
-  cap = CCP.C1_PA_REQ_MAX * 0.08
-  if FIX_PA_CEILING_FLASH and grade_accel >= GRADE_HOLD_MIN:
-    cap = PA_TRACTION_CEIL
-  return cap
+  counts = CCP.C1_PA_REQ_MAX if FIX_PA_CEILING_FLASH else PA_REQ_MAX_STOCK
+  return min(PA_TRACTION_CEIL, counts * 0.08)  # the 0x280 traction also caps at 100/93
 
 
 def resume_plan_accel(v: float, accel_max: float) -> float:
@@ -532,27 +533,31 @@ def run_resume(sc: Scenario, plant_params: V40PlantParams | None = None, max_s: 
   ctrl = V40Long()
   n = int(max_s / DT_CTRL)
   trace = {k: np.zeros(n) for k in ("t", "v", "a", "anet", "cmd", "bp0", "env")}
-  t30 = t50 = launch_lag = None
+  t6 = t30 = t50 = launch_lag = None
   stalled = False  # net accel went <=0 inside the launch (the hill stall / rollback risk)
   for i in range(n):
     v = plant.v
     plan = resume_plan_accel(v, sc.plan_cruise_accel)   # models the 20-25 planner-ease (task c)
     # (2) grade-compensated launch floor (general drive path, after the PA window):
     #     raise the floor by the grade accel so the NET launch matches flat ground.
-    if FIX_GRADE_LAUNCH_FLOOR and CCP.C1_LAUNCH_FLOOR_ACCEL > 0.0 and \
-       CCP.C1_LAUNCH_FLOOR_MIN_SPEED <= v < CCP.C1_LAUNCH_FLOOR_MAX_SPEED:
-      # mirrors carcontroller.py: floor += min(grade_accel, C1_GRADE_FLOOR_MAX_ADD), clamped to C1_LONG_ACCEL_MAX
-      floor = CCP.C1_LAUNCH_FLOOR_ACCEL + min(max(grade_accel, 0.0), CCP.C1_GRADE_FLOOR_MAX_ADD)
+    if FIX_GRADE_LAUNCH_FLOOR and grade_accel > 0.0 and CCP.C1_LAUNCH_FLOOR_ACCEL > 0.0 and \
+       CCP.C1_GRADE_FLOOR_MIN_SPEED <= v < CCP.C1_GRADE_FLOOR_MAX_SPEED:
+      # mirrors carcontroller.py: across the wide grade window hold base+grade, clamped to C1_LONG_ACCEL_MAX
+      floor = CCP.C1_LAUNCH_FLOOR_ACCEL + min(grade_accel, CCP.C1_GRADE_FLOOR_MAX_ADD)
       plan = max(plan, min(floor, CCP.C1_LONG_ACCEL_MAX))
+    elif FIX_GRADE_LAUNCH_FLOOR and CCP.C1_LAUNCH_FLOOR_ACCEL > 0.0 and \
+       CCP.C1_LAUNCH_FLOOR_MIN_SPEED <= v < CCP.C1_LAUNCH_FLOOR_MAX_SPEED:
+      plan = max(plan, min(CCP.C1_LAUNCH_FLOOR_ACCEL, CCP.C1_LONG_ACCEL_MAX))  # flat: the base 18-28 bridge
     cmd, _ = ctrl.update(v, plant.a, plan, 0.0, 0.0, 0.0, False, False, False, lead_present=False)
     # the panda pull-away envelope caps the drive-off request until the window hands
     # the car back (~31 km/h); this is the +0.96 ceiling measured on c3.
     env = pullaway_req_max(v, grade_accel)
     if cmd > 0.0:
       cmd = min(cmd, env)
-    # (3) anti-rollback: keep a touch of holding pressure (slower bleed) until a
-    #     forward wheel tick, so a steep-grade handoff can't roll the car backward.
-    if FIX_ANTIROLLBACK and v < ROLLBACK_V and grade_accel >= GRADE_HOLD_MIN:
+    # (3) anti-rollback: keep a touch of holding pressure (slower bleed) ONLY while the car would actually sag backward
+    #     (net accel <= 0 at near-standstill on a grade) -- once drive overcomes the grade it releases, so a clean launch
+    #     carries no extra lag. The plant clamps v>=0, so this models the safety hold without a spurious timing penalty.
+    if FIX_ANTIROLLBACK and v < ROLLBACK_V and grade_accel >= GRADE_HOLD_MIN and plant.a_net <= 0.0:
       plant.p.resume_bleed_tau_s = max(plant.p.resume_bleed_tau_s, 0.35)
     elif CCP.C1_RESUME_RELEASE_SPEED > 0.0:
       plant.p.resume_bleed_tau_s = 0.22
@@ -564,6 +569,8 @@ def run_resume(sc: Scenario, plant_params: V40PlantParams | None = None, max_s: 
       trace[k][i] = val
     if launch_lag is None and plant.v > 0.3:
       launch_lag = i * DT_CTRL
+    if t6 is None and plant.v >= 6 / KPH:
+      t6 = i * DT_CTRL
     if t30 is None and plant.v >= 30 / KPH:
       t30 = i * DT_CTRL
     if t50 is None and plant.v >= 50 / KPH:
@@ -571,7 +578,81 @@ def run_resume(sc: Scenario, plant_params: V40PlantParams | None = None, max_s: 
       break
   for k in trace:
     trace[k] = trace[k][:i + 1]
-  return trace, dict(launch_lag=launch_lag, t30=t30, t50=t50, stalled=stalled)
+  return trace, dict(launch_lag=launch_lag, t6=t6, t30=t30, t50=t50, stalled=stalled)
+
+
+# ---------------------------------------------------------------------------
+# Lead-following green resume: a lead car ahead pulls away from the stop and the
+# V40 follows under the planner's headway control. The three launch fixes (grade
+# floor, anti-rollback, drive-off release) ALL gate on `not lead_present` in
+# carcontroller.py, so with a lead they yield entirely to the headway planner --
+# this harness verifies that yield (crisp match, never closing inside the gap).
+# ---------------------------------------------------------------------------
+LEAD_START_GAP_M = 5.0     # bumper gap at the stop (typical queue)
+LEAD_ACCEL = 1.3           # m/s^2 the lead pulls away with (moderate city pace)
+LEAD_CRUISE_KPH = 32.0     # the lead settles here
+HEADWAY_T = 1.6            # s desired time gap
+HEADWAY_MIN_M = 4.0        # standstill following gap (the "safe distance" floor)
+HEADWAY_K_GAP = 0.35       # 1/s  proportional on gap error
+HEADWAY_K_V = 0.9          # proportional on closing speed
+
+
+def headway_plan_accel(gap: float, v_ego: float, v_lead: float) -> float:
+  """A simple linear ACC headway law (stands in for longitudinalPlan): hold
+  HEADWAY_MIN_M + HEADWAY_T*v_ego behind the lead, matching its speed."""
+  d_des = HEADWAY_MIN_M + HEADWAY_T * v_ego
+  plan = HEADWAY_K_GAP * (gap - d_des) + HEADWAY_K_V * (v_lead - v_ego)
+  return float(np.clip(plan, CCP.C1_LONG_ACCEL_MIN, CCP.C1_LONG_ACCEL_MAX))
+
+
+def run_resume_lead(grade_pct: float = 0.0, max_s: float = 25.0):
+  """Lead-following green resume. Returns trace + dict(launch_lag, t30, max_lead_gap_m,
+  min_gap_m, closed_inside). The lead starts LEAD_START_GAP_M ahead, both at rest, and
+  pulls away at LEAD_ACCEL to LEAD_CRUISE_KPH. lead_present=True the whole time, so the
+  launch floor / drive-off release / anti-rollback all yield to the headway planner."""
+  grade_accel = grade_to_accel(grade_pct)
+  plant = V40Plant(0.0, grade_accel=grade_accel)
+  plant.bp0 = 150.0
+  if CCP.C1_RESUME_RELEASE_SPEED > 0.0:
+    plant.p.resume_bleed_tau_s = 0.22
+  ctrl = V40Long()
+  v_lead, x_lead, x_ego = 0.0, LEAD_START_GAP_M, 0.0
+  n = int(max_s / DT_CTRL)
+  trace = {k: np.zeros(n) for k in ("t", "v", "vlead", "gap", "cmd", "anet")}
+  launch_lag = t30 = None
+  max_gap = LEAD_START_GAP_M
+  min_gap = LEAD_START_GAP_M
+  for i in range(n):
+    v_lead = min(LEAD_CRUISE_KPH / KPH, v_lead + LEAD_ACCEL * DT_CTRL)
+    x_lead += v_lead * DT_CTRL
+    gap = x_lead - x_ego
+    plan = headway_plan_accel(gap, plant.v, v_lead)
+    # lead_present=True -> carcontroller gates OFF the launch floor, drive-off release and
+    # anti-rollback; the request is the headway planner's, capped only by the PA envelope 0-6.
+    cmd, _ = ctrl.update(plant.v, plant.a, plan, 0.0, 0.0, 0.0, False, False, False, lead_present=True)
+    env = pullaway_req_max(plant.v, grade_accel)
+    if cmd > 0.0:
+      cmd = min(cmd, env)
+    plant.step(cmd, 0.0)
+    x_ego += plant.v * DT_CTRL
+    gap = x_lead - x_ego
+    max_gap = max(max_gap, gap)
+    if plant.v > 0.2:  # only count the gap floor once moving (ignore the initial standstill gap)
+      min_gap = min(min_gap, gap)
+    for k, val in (("t", i * DT_CTRL), ("v", plant.v), ("vlead", v_lead), ("gap", gap),
+                   ("cmd", cmd), ("anet", plant.a_net)):
+      trace[k][i] = val
+    if launch_lag is None and plant.v > 0.3:
+      launch_lag = i * DT_CTRL
+    if t30 is None and plant.v >= 30 / KPH:
+      t30 = i * DT_CTRL
+    if v_lead >= LEAD_CRUISE_KPH / KPH - 1e-6 and abs(plant.v - v_lead) < 0.3 and i * DT_CTRL > 2:
+      break
+  for k in trace:
+    trace[k] = trace[k][:i + 1]
+  closed_inside = min_gap < HEADWAY_MIN_M - 0.5  # closed inside the safe standstill gap (with a small tolerance)
+  return trace, dict(launch_lag=launch_lag, t30=t30, max_lead_gap_m=max_gap,
+                     min_gap_m=min_gap, closed_inside=closed_inside)
 
 
 MATRIX = [
@@ -664,8 +745,8 @@ def grade():
   print(f"  land target {SETBACK_TARGET_M}+-{SETBACK_TOL_M} m before the line; calibrated to the real")
   print("  precharge-flagged bf landing (~6.8 m at 6 m setback). SHORT = stopped too far back.")
 
-  print("\n  RESUME 0->50 km/h  (launch path; PA request panda-capped at +0.96 = C1_PA_REQ_MAX)")
-  rh = f"  {'config':<26} {'launch_lag':>10} {'0-30':>6} {'0-50':>6} {'netPeakA':>8} {'stall':>6} {'jerkRMS':>7}"
+  print("\n  SOLO RESUME 0->50 km/h  (no lead; PA request panda-capped 0-6 km/h, then the drive path)")
+  rh = f"  {'config':<26} {'launch_lag':>10} {'0-6':>5} {'0-30':>6} {'0-50':>6} {'netPk':>6} {'stall':>6}"
   print(rh + "\n  " + "-" * (len(rh) - 2))
   flat_sc = MATRIX[[i for i, s in enumerate(MATRIX) if s.kind == "resume"][0]]
   hill_sc = next(s for s in MATRIX if s.kind == "resume" and s.grade_pct > 0)
@@ -673,26 +754,48 @@ def grade():
   def _row(label, sc):
     tr, res = run_resume(sc, V40PlantParams())
     ll = f"{res['launch_lag']:.2f}s" if res['launch_lag'] else "  -  "
-    t30 = f"{res['t30']:.1f}s" if res['t30'] else "STALL"
-    t50 = f"{res['t50']:.1f}s" if res['t50'] else "  -  "
-    print(f"  {label:<26} {ll:>10} {t30:>6} {t50:>6} {np.max(tr['anet']):+8.2f} "
-          f"{('YES' if res['stalled'] else 'no'):>6} {jerk_rms(tr):7.1f}")
+    fmt = lambda k, stall="  -  ": (f"{res[k]:.1f}s" if res[k] else stall)
+    print(f"  {label:<26} {ll:>10} {fmt('t6'):>5} {fmt('t30','STALL'):>6} {fmt('t50'):>6} "
+          f"{np.max(tr['anet']):+6.2f} {('YES' if res['stalled'] else 'no'):>6}")
 
   _set_launch_fixes(True); _set_grade_fixes(False)
   _row("flat  (launch fixes on)", flat_sc)
   _row("+8% hill  before", hill_sc)
   _set_grade_fixes(True, with_flash=False)
-  _row("+8% hill  after (2+3, no flash)", hill_sc)
+  _row("+8% hill  after (py #2+#3)", hill_sc)
   _set_grade_fixes(True, with_flash=True)
-  _row("+8% hill  after (+1, panda flash)", hill_sc)
+  _row("+8% hill  after +panda(#1)", hill_sc)
   _set_grade_fixes(False); _set_launch_fixes(on_by_default)  # restore
   print(f"  grade +8.26% = {grade_to_accel(8.26):+.2f} m/s^2 resist (c3 2027-01-02 uphill light).")
-  print("  before: 0-6 km/h is panda-capped at +0.96 -> net only +0.15 on the hill (the crawl the")
-  print("  driver gassed through at 6.3 km/h); then the 20-25 km/h planner-ease dips net accel again.")
-  print("  after (2+3): grade-comp launch floor holds +1.6 through 18-28 km/h (net ~+0.8) so the car")
-  print("  keeps pulling without a driver gas; anti-rollback gate guards the brake->drive handoff.")
-  print("  after (+1): also raises the 0-6 km/h PA ceiling to the panda's +1.07 headroom -- needs a")
-  print("  panda flash for only ~+0.11; the sub-6 km/h crawl stays authority-bound either way.\n")
+  print("  py #2+#3: grade floor holds the request near +1.6 from the 6 km/h handoff through 30+ km/h")
+  print("  (no 20-25 sag); anti-rollback holds the brake on the hill until a forward tick. +panda(#1):")
+  print("  PA_REQ_MAX 12->13 lifts the 0-6 km/h crawl to the +1.07 safe ceiling. Uphill 0-30 stays")
+  print("  delivery-bound (~0.95x of +1.6, minus 0.81 grade); sub-11 s needs a higher ceiling (AEB-adj).")
+
+  print("\n  LEAD-FOLLOW RESUME  (lead pulls away at +1.3 -> 32 km/h; launch fixes YIELD to headway)")
+  lh = f"  {'config':<26} {'launch_lag':>10} {'0-30':>6} {'maxGap':>7} {'minGap':>7} {'safe?':>6}"
+  print(lh + "\n  " + "-" * (len(lh) - 2))
+
+  def _lrow(label, grade_pct, stock):
+    if stock:
+      _set_launch_fixes(False); _set_grade_fixes(False)
+    else:
+      _set_launch_fixes(True); _set_grade_fixes(True, with_flash=True)
+    tr, res = run_resume_lead(grade_pct)
+    _set_launch_fixes(on_by_default); _set_grade_fixes(False)
+    ll = f"{res['launch_lag']:.2f}s" if res['launch_lag'] else "  -  "
+    t30 = f"{res['t30']:.1f}s" if res['t30'] else "  -  "
+    print(f"  {label:<26} {ll:>10} {t30:>6} {res['max_lead_gap_m']:6.1f}m {res['min_gap_m']:6.1f}m "
+          f"{('OK' if not res['closed_inside'] else 'CLOSE'):>6}")
+
+  _lrow("flat   stock baseline", 0.0, True)
+  _lrow("flat   unified tune", 0.0, False)
+  _lrow("+8%    stock baseline", 8.26, True)
+  _lrow("+8%    unified tune", 8.26, False)
+  print(f"  safe following floor = {HEADWAY_MIN_M:.0f} m + {HEADWAY_T:.1f} s*v; maxGap = largest gap opened on")
+  print("  departure (crisp match keeps it small), minGap = closest approach (must stay >= the floor).")
+  print("  With a lead the launch floor / drive-off release / anti-rollback all gate OFF (not lead_present),")
+  print("  so stock and unified both track the headway planner -- identical feel, never closing inside.\n")
 
 
 if __name__ == "__main__":

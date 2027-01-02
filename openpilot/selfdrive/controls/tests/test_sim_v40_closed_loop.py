@@ -76,5 +76,40 @@ def test_uphill_resume_fix_clears_the_stall():
   assert after["t30"] and after["t30"] <= before["t30"], "the fix must not slow the uphill 0-30"
 
 
+def test_lead_follow_resume_yields_to_headway():
+  # With a lead pulling away, the launch floor / drive-off release / anti-rollback all gate OFF
+  # (not lead_present): the V40 must track the headway planner and never close inside the safe
+  # following floor, on flat AND uphill, stock AND the unified launch tune.
+  on_default = sim.CCP.C1_LAUNCH_FLOOR_ACCEL > 0.0
+  try:
+    for grade in (0.0, 8.26):
+      for stock in (True, False):
+        if stock:
+          sim._set_launch_fixes(False); sim._set_grade_fixes(False)
+        else:
+          sim._set_launch_fixes(True); sim._set_grade_fixes(True, with_flash=True)
+        _, res = sim.run_resume_lead(grade)
+        assert not res["closed_inside"], f"grade {grade} stock={stock}: closed inside the safe gap ({res['min_gap_m']:.1f} m)"
+        assert res["min_gap_m"] >= sim.HEADWAY_MIN_M - 0.5, f"grade {grade}: min gap {res['min_gap_m']:.1f} m"
+        assert res["t30"], f"grade {grade} stock={stock}: lead-follow never reached 30 km/h"
+  finally:
+    sim._set_grade_fixes(False)
+    sim._set_launch_fixes(on_default)
+
+
+def test_unified_lead_follow_launch_lag_not_worse_than_stock():
+  # the unified tune (faster BP0 release) must not make the lead-follow launch slower than stock
+  on_default = sim.CCP.C1_LAUNCH_FLOOR_ACCEL > 0.0
+  try:
+    sim._set_launch_fixes(False); sim._set_grade_fixes(False)
+    _, stock = sim.run_resume_lead(8.26)
+    sim._set_launch_fixes(True); sim._set_grade_fixes(True, with_flash=True)
+    _, unified = sim.run_resume_lead(8.26)
+  finally:
+    sim._set_grade_fixes(False)
+    sim._set_launch_fixes(on_default)
+  assert unified["launch_lag"] <= stock["launch_lag"] + 0.01, "unified lead-follow must not add launch lag"
+
+
 if __name__ == "__main__":
   raise SystemExit(pytest.main([__file__, "-q"]))

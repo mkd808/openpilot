@@ -1642,14 +1642,14 @@ class TestVolvoC1PullAway(unittest.TestCase):
     self.assertTrue(self._send(6))  # 40 ms
     self.op = 6
     self.assertFalse(self._send(7))
-    for counts in range(7, 13):
+    for counts in range(7, 14):  # VOLVO_C1_PA_REQ_MAX raised 12 -> 13 (the safe +1.07 traction ceiling)
       self._run(2, expect=True)
       self.assertTrue(self._send(counts), counts)
       self.op = counts
     self._run(2, expect=True)
-    self.assertFalse(self._send(13))
-    self.assertTrue(self._tx(ACC_MODE, with_mode(PA_MODE, 2, 100)))
-    self.assertFalse(self._tx(ACC_MODE, with_mode(PA_MODE, 2, 101)))
+    self.assertFalse(self._send(14))  # still refused above the ceiling
+    self.assertTrue(self._tx(ACC_MODE, with_mode(PA_MODE, 2, 100)))   # traction still capped at PA_TRACTION_MAX (100)
+    self.assertFalse(self._tx(ACC_MODE, with_mode(PA_MODE, 2, 101)))  # req 13 -> min(100, 8*13+8)=100, so 101 refused
     self.assertFalse(self._send(-1))
     self.assertTrue(self._send(0))  # down at any rate
     self.op = 0

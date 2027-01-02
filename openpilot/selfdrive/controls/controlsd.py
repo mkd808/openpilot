@@ -1132,6 +1132,14 @@ class Controls:
     if self.calibrated_pose is not None:
       CC.orientationNED = self.calibrated_pose.orientation.xyz.tolist()
       CC.angularVelocity = self.calibrated_pose.angular_velocity.xyz.tolist()
+    elif self.sm.valid['deviceMotion'] and self.sm['deviceMotion'].orientationNED.valid:
+      # IMU-accelerometer pitch fallback (no CalibratedPose yet, e.g. before the first deviceMotion feeds the calibrator):
+      # the device's gravity-referenced NED pitch de-biased by the learned mount pitch (rpyCalib[1]). Same deviceMotion the
+      # V40 logs cleanly (route c3 ~-0.89 m/s^2 longitudinal), so the carcontroller grade floor stays active on hills even
+      # if the calibrated pose wrapper isn't up yet. Pitch only (index 1); roll/yaw left 0 (unused by the C1 grade floor).
+      dm_pitch = float(self.sm['deviceMotion'].orientationNED.y)
+      calib_pitch = float(self.sm['extrinsicsCalibration'].rpyCalib[1]) if self.sm.valid['extrinsicsCalibration'] else 0.0
+      CC.orientationNED = [0.0, dm_pitch - calib_pitch, 0.0]
 
     cruise = CC.cruiseControl
     cruise_state = CS.cruiseState
