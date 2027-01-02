@@ -211,6 +211,9 @@ class CarController(CarControllerBase):
     self.c1_cmd_stop = False  # LKA double-tap commanded brake-to-stop + hold test (C1_OP_CMD_STOP_FLAG)
     self.c1_cmd_stop_enabled = False
     self.c1_no_clamp = False  # A/B: disable only the creep clamp (C1_OP_NO_CLAMP_FLAG)
+    self.c1_grade_floor_armed = False  # grade-compensated launch floor (C1_GRADE_FLOOR_FLAG)
+    self.c1_antirollback_armed = False  # anti-rollback drive-off gate (C1_ANTIROLLBACK_FLAG)
+    self.c1_rollback_gate = False  # the anti-rollback gate is holding OP's release this launch (until a fwd wheel tick)
     self.c1_early_cancel_armed = False  # early ECM hand-back after the latch (C1_OP_EARLY_CANCEL_FLAG)
     self.c1_ec_latch_frame = None  # the frame this stop's BrakeHold latched
     self.c1_ec_frame = None  # the frame OP's early Cancel began, None while it doesn't press
@@ -890,6 +893,8 @@ class CarController(CarControllerBase):
       # the vehicle page's "Commanded stop - LKA double-tap" (op_cmd_stop_settings), at either param (114 or 178)
       self.c1_cmd_stop_enabled = os.path.exists(CCP.C1_OP_CMD_STOP_FLAG)
       self.c1_no_clamp = os.path.exists(CCP.C1_OP_NO_CLAMP_FLAG)
+      self.c1_grade_floor_armed = self._c1_on(CCP.C1_GRADE_FLOOR_FLAG)
+      self.c1_antirollback_armed = self._c1_on(CCP.C1_ANTIROLLBACK_FLAG)
       # never the hold without the early Cancel: one switch sets both (op_stops_settings), and a stale file can't split them
       self.c1_early_cancel_armed = self._c1_on(CCP.C1_OP_EARLY_CANCEL_FLAG) or self.c1_fs_hold_armed
       self.c1_ob_check_frame = self.frame
@@ -1874,17 +1879,41 @@ class CarController(CarControllerBase):
           self.c1_signal_pc_prime_logged = True
       if not prime:
         self.c1_signal_pc_prime_logged = False
+      # Road grade (along-road gravity accel): +uphill. From CC.orientationNED[1] (pitch), the same
+      # locationd source the EUCD slope uses; empty/degenerate -> 0 (defensively off), as in eucd_carcontroller.
+      grade_accel = 0.
+      if len(CC.orientationNED) == 3:
+        pitch = CC.orientationNED[1]
+        if abs(pitch) >= CCP.C1_GRADE_FLOOR_MIN_PITCH:
+          grade_accel = CCP.C1_GRADE_FLOOR_GAIN * math.sin(pitch)
+      uphill = grade_accel >= CCP.C1_GRADE_FLOOR_GAIN * math.sin(CCP.C1_ANTIROLLBACK_MIN_PITCH)
       # Resume drive-off release: pulling away from a standstill with no lead, don't carry a residual brake/precharge
       # floor into the launch (so the BCM dumps its hold promptly instead of re-pressurising). Clears the prime here.
       drive_off = (CCP.C1_RESUME_RELEASE_SPEED > 0. and accel >= 0. and CS.out.vEgo < CCP.C1_RESUME_RELEASE_SPEED
                    and not self.c1_plan.lead_present)
+      # Anti-rollback gate (C1_ANTIROLLBACK_FLAG): on a real uphill hold OP's release (keep the residual brake floor it
+      # would otherwise zero) until a forward wheel tick, so the car can't sag backward while the BCM's hold bleeds. The
+      # hard standstill hold is the BCM's (OP can't command it on the V40); this only stops OP releasing early.
+      if self.c1_antirollback_armed and drive_off and not prime and uphill and CS.out.vEgo < CCP.C1_ANTIROLLBACK_RELEASE_V:
+        if not self.c1_rollback_gate:
+          carlog.warning(f"volvo_c1_antirollback hold drive-off on {grade_accel / CCP.C1_GRADE_FLOOR_GAIN * 100:.0f}% grade "
+                         f"at {CS.out.vEgo * 3.6:.1f} km/h")
+          self.c1_rollback_gate = True
+        drive_off = False  # don't zero the brake floor yet
+      elif CS.out.vEgo >= CCP.C1_ANTIROLLBACK_RELEASE_V:
+        self.c1_rollback_gate = False  # moving forward: the gate is done for this launch
       if drive_off and not prime:
         accel = max(accel, 0.)
         self.c1_accel = max(self.c1_accel, 0.)  # drop any lingering brake so the ramp starts from coast, not brake
       # Launch floor: bridge the ~20-25 km/h upshift + planner-ease dip while pulling away into clear road (no lead)
       if (CCP.C1_LAUNCH_FLOOR_ACCEL > 0. and accel > 0. and not self.c1_plan.lead_present and
           CCP.C1_LAUNCH_FLOOR_MIN_SPEED <= CS.out.vEgo < CCP.C1_LAUNCH_FLOOR_MAX_SPEED):
-        accel = max(accel, min(CCP.C1_LAUNCH_FLOOR_ACCEL, CCP.C1_LONG_ACCEL_MAX))
+        floor = CCP.C1_LAUNCH_FLOOR_ACCEL
+        # Grade-compensated launch floor (C1_GRADE_FLOOR_FLAG): add the uphill gravity accel so the NET launch matches
+        # flat ground, capped by C1_GRADE_FLOOR_MAX_ADD and then clamped to C1_LONG_ACCEL_MAX (stays under the panda's 186).
+        if self.c1_grade_floor_armed and grade_accel > 0.:
+          floor += min(grade_accel, CCP.C1_GRADE_FLOOR_MAX_ADD)
+        accel = max(accel, min(floor, CCP.C1_LONG_ACCEL_MAX))
       # ramp from the last request, within OP's range: after the camera's braking that is OP's floor
       last = min(max(self.c1_accel, CCP.C1_LONG_ACCEL_MIN), CCP.C1_LONG_ACCEL_MAX)
       accel = min(max(accel, last - CCP.C1_LONG_JERK_DOWN * DT_CTRL), last + CCP.C1_LONG_JERK_UP * DT_CTRL)

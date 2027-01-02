@@ -142,6 +142,37 @@ class CarControllerParams:
   # and 0->30 km/h 8.0 -> 7.0 s). When the plan turns to a clear drive-off below this speed, OP must not carry any
   # residual brake/precharge floor into the launch (so the module dumps pressure promptly rather than re-holding).
   C1_RESUME_RELEASE_SPEED = 4 * CV.KPH_TO_MS  # applies from standstill up to here (0 disables)
+  # Grade-compensated launch floor (feat/v40-road-test, route c3 2027-01-02): on a measured
+  # uphill the +0.96 panda pull-away cap nets only ~+0.15 m/s^2 and the 20-25 km/h planner-ease
+  # dip then stalls the climb (c3: +8.26% grade, driver gassed at 6.3 km/h -> gasPressedOverride).
+  # When the grade floor flag is set, raise C1_LAUNCH_FLOOR_ACCEL by the along-road gravity accel
+  # (g*sin(pitch), from CC.orientationNED[1], the EUCD slope source) so the NET launch on a hill
+  # matches flat ground. Clamped to C1_LONG_ACCEL_MAX (1.6 = traction 149, under the panda's 186):
+  # Python-only, no panda flash. Off with a lead ahead and outside the launch-floor speed band.
+  C1_GRADE_FLOOR_FLAG = "/data/volvo_c1_grade_floor"
+  C1_GRADE_FLOOR_GAIN = 9.81          # m/s^2 per sin(pitch): true along-road gravity
+  C1_GRADE_FLOOR_MIN_PITCH = 0.02     # rad (~2% / 1.1 deg): below this, no compensation (IMU noise floor)
+  C1_GRADE_FLOOR_MAX_ADD = 1.0        # m/s^2 cap on the grade add (then clamped again to C1_LONG_ACCEL_MAX)
+  # Anti-rollback drive-off gate (feat/v40-road-test): on an uphill, OP's drive-off release (above)
+  # zeroes any residual brake floor the instant the plan turns to drive -- but the BCM's hydraulic
+  # hold still has to bleed, and on a steep grade the car can sag backward in that gap. With this
+  # flag set, OP holds the drive-off release (keeps the small brake floor it would otherwise drop)
+  # until a positive wheel tick confirms the car is going FORWARD. The hard standstill hold is the
+  # BCM's, which OP cannot command on the V40; this gates only OP's own premature release.
+  C1_ANTIROLLBACK_FLAG = "/data/volvo_c1_antirollback"
+  C1_ANTIROLLBACK_MIN_PITCH = 0.04    # rad (~4% / 2.3 deg): only on a real uphill
+  C1_ANTIROLLBACK_RELEASE_V = 0.3 * CV.KPH_TO_MS  # forward speed that confirms the launch and releases the gate
+  # Clean gas-override re-latch (C1_GAS_RELATCH_FLAG, feat/v40-road-test, route c3 2027-01-02): the V40's stock ACC
+  # (pcmCruise) owns engage, so a gas tap during an OP launch/drive makes the camera drop ACCStatusActive for a beat
+  # (c3: 0.13 s) and OP flutters pcmDisable->pcmEnable->pcmDisable -- breaking the clean overrideLongitudinal and needing
+  # a manual Resume on lift. With this flag set, carstate BRIDGES a brief ACC-active drop (holds cruiseState.enabled True)
+  # ONLY while the driver is on the gas AND the ECM still has ACC engaged (0x145 byte 7 bits = 0b11) AND no brake, for up
+  # to C1_GAS_RELATCH_FRAMES. The gas then reads as a clean longitudinal override and OP resumes on lift. A drop that
+  # persists past the window, the ECM actually dropping ACC, or a brake still disengages for real -- the bridge never
+  # masks a true disengage.
+  C1_GAS_RELATCH_FLAG = "/data/volvo_c1_gas_relatch"
+  C1_GAS_RELATCH_FRAMES = 30          # 0.30 s at 100 Hz (the measured camera ACC-active transient on a gas tap was ~0.13 s)
+  C1_GAS_RELATCH_CHECK_FRAMES = 100   # look for the flag file once a second (as C1_BRAKE_TEST_FLAG_CHECK_FRAMES)
   # First drives: never more accel than the camera's own request, so OP can only be gentler than stock ACC
   C1_LONG_CAMERA_CAP = True
   # Stop handoff: OP never finishes a stop the camera isn't making. If OP brought the car to a standstill while the

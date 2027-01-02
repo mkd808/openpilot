@@ -67,6 +67,12 @@ from opendbc.car.volvo.values import CarControllerParams as CCP
 from openpilot.selfdrive.controls.lib import volvo_stop_braking as SB
 
 KPH = 3.6
+GRAVITY = 9.81
+
+
+def grade_to_accel(grade_pct: float) -> float:
+  """Along-road gravity accel for a road grade in percent (+uphill resists)."""
+  return GRAVITY * np.sin(np.arctan(grade_pct / 100.0))
 
 
 # ---------------------------------------------------------------------------
@@ -125,6 +131,15 @@ class V40PlantParams:
   accel_gain_hi: float = 0.95
   accel_lowspeed_mps: float = 1.4   # v below which converter slack cuts gain
   accel_creep_frac: float = 0.30    # torque-converter creep torque still delivered at v=0
+  # Torque-converter stall multiplication (TG-81SC): under a commanded-accel launch the
+  # converter multiplies engine torque most near stall and decays to 1.0 by the coupling
+  # speed. This is what lets the automatic pull away AGAINST a grade -- without it the
+  # model can't leave a standstill on a hill, yet c3 (2027-01-02, +8% uphill) measured
+  # aEgo +0.8..+1.2 at 0.3-1.0 km/h with the PA-capped +0.96 command. conv_stall_mult is
+  # calibrated to that: delivered ~1.7 m/s^2 -> net ~+0.9 after the 0.81 grade. Applied
+  # only to a positive (drive) command, so it leaves the braking/stop calibration intact.
+  conv_stall_mult: float = 1.75     # stall torque multiplication at v=0 (decays to 1.0)
+  conv_couple_mps: float = 10.0 / KPH  # converter ~locked by here (~10 km/h)
   # Residual-pressure launch block: drive delivers ~nothing while BP0 > this
   # (the 0-5 km/h 17% bin is this dead-time, not a weak command).
   launch_bp_block: float = 20.
@@ -148,15 +163,20 @@ class V40Plant:
   """Single-state hydraulic longitudinal plant. State: v (m/s), a (m/s^2),
   bp0 (0x1B0 counts), and travelled distance (m)."""
 
-  def __init__(self, v0: float, p: V40PlantParams | None = None):
+  def __init__(self, v0: float, p: V40PlantParams | None = None, grade_accel: float = 0.0):
     self.p = p or V40PlantParams()
     self.v = float(v0)
-    self.a = 0.0
+    self.a = 0.0      # powertrain/brake accel (the actuator state)
+    self.a_net = 0.0  # net accel the body/wheels see = a - grade (the measured aEgo)
     self.bp0 = 0.0
     self.dist = 0.0
     self._brake_cmd_frames = 0  # consecutive frames of braking command (onset timer)
     self._upshifted = False     # 1->2 upshift torque-hole already fired
     self._upshift_t = 0.0       # time elapsed inside the torque hole
+    # Road grade as an along-road gravity accel (m/s^2): +uphill resists, -downhill
+    # assists. g*sin(atan(grade)). Measured on c3 (2027-01-02) at the light where the
+    # resume stalled: GPS alt +8.26 % = +0.81 m/s^2, IMU hold-gravity long. axis -0.89.
+    self.grade_accel = float(grade_accel)
 
   def _bp_target(self, decel: float) -> float:
     # inverse of the delivered-decel map: pressure that yields this decel
@@ -205,9 +225,15 @@ class V40Plant:
       if braking and self.v < p.idle_creep_speed and -cmd_accel < p.terminal_ease_max:
         a_cmd = a_cmd * p.terminal_release + p.idle_creep
     elif cmd_accel > 0.0 and self.bp0 <= p.launch_bp_block:
-      slack = min(1.0, max(0.0, self.v / p.accel_lowspeed_mps))   # 0 at rest -> 1 by lowspeed
-      gain = p.accel_gain_hi * (p.accel_creep_frac + (1.0 - p.accel_creep_frac) * slack)
-      a_cmd = gain * cmd_accel
+      # converter stall torque multiplication: under a commanded-accel launch (throttle
+      # applied) the converter multiplies torque most near stall and decays to 1.0 by the
+      # coupling speed. This REPLACES the idle-creep slack (accel_creep_frac, which models
+      # a no-throttle creep, not a commanded pull-away): it is what lets the auto leave a
+      # standstill against a grade. Calibrated to c3 (+8% hill): 0.95*1.85*0.96 = 1.69 ->
+      # net +0.88 after the 0.81 m/s^2 grade, matching the measured aEgo at launch.
+      couple = min(1.0, max(0.0, self.v / p.conv_couple_mps))
+      conv = p.conv_stall_mult * (1.0 - couple) + 1.0 * couple
+      a_cmd = p.accel_gain_hi * conv * cmd_accel
     else:
       a_cmd = -p.bp_decel_floor if self.v > 0.1 else 0.0  # coast drag
 
@@ -219,12 +245,16 @@ class V40Plant:
       a_cmd += p.upshift_dip
       self._upshift_t += dt
 
+    # road grade: gravity always acts along the road (+uphill subtracts from the
+    # delivered accel). It is a force on the body, not an actuator command, so it
+    # is applied after the powertrain term and is NOT subject to the actuator lag.
     # first-order actuator lag toward a_cmd
     alpha = dt / (p.accel_tau_s + dt)
     self.a += alpha * (a_cmd - self.a)
+    self.a_net = self.a - self.grade_accel
 
     # --- integrate -----------------------------------------------------------
-    self.v = max(0.0, self.v + self.a * dt)
+    self.v = max(0.0, self.v + self.a_net * dt)
     self.dist += self.v * dt
 
 
@@ -359,6 +389,7 @@ class Scenario:
   setback_m: float = SB.SIGNAL_SETBACK_M
   lead: bool = False         # queued lead-car stop
   plan_cruise_accel: float = CCP.C1_LONG_ACCEL_MAX   # resume: planner's drive request
+  grade_pct: float = 0.0     # road grade (%), + uphill; resume stall scenarios
 
 
 # Coast-then-brake planner (corpus-matched): real V40 stops coast, then brake
@@ -427,6 +458,56 @@ def run_stop(sc: Scenario, plant_params: V40PlantParams | None = None, max_s: fl
   return trace, gap
 
 
+# ---------------------------------------------------------------------------
+# Pull-away authority envelope + the PROPOSED uphill-safe resume fix
+# ---------------------------------------------------------------------------
+# The V40 green/Resume drive-off does NOT use the general OP drive path (traction up
+# to VOLVO_C1_LONG_TRACTION_MAX=186 / +2.0). The first few km/h run the panda's
+# dedicated pull-away state machine (opendbc/safety/modes/volvo_c1.h), whose drive
+# request is hard-capped at VOLVO_C1_PA_REQ_MAX=12 counts = +0.96 m/s^2. Once the
+# override spoof has pushed the car past the camera's stopping bit (~C1_PA_SPOOF_MAX_KPH
+# = 5.5 km/h) the camera "clears its stopping bit (it drives itself)" (carcontroller.py:
+# 2148) and the general drive path (C1_LONG_ACCEL_MAX=1.6, launch floor) takes over.
+# Measured on c3 (2027-01-02) at the uphill light: ccAccel pinned at +0.96 from 0 to
+# 5.8 km/h, then jumped to +1.51 at the handoff -- so the launch authority ceiling
+# below ~6 km/h is a PANDA limit, not C1_LONG_ACCEL_MAX. On an +8% hill +0.96 nets
+# only +0.15 m/s^2 there: the crawl the driver reacted to by gassing (at 6.3 km/h).
+PA_HANDOFF_KPH = 6.0   # camera clears its stopping bit ~here (measured 5.8); PA -> general path
+
+# ---- PROPOSED fix knobs (sim-local; not yet in values.py / carcontroller) -----
+# Uphill-safe resume proposals this benchmark grades. They would land in
+# CarControllerParams, read by carcontroller.py's pull-away / drive path. All default
+# OFF so the "before" reproduces today's car exactly.
+# (1) Raise the PA ceiling to the panda's own pull-away traction headroom
+#     (VOLVO_C1_PA_TRACTION_MAX=100 ~= +1.07). REQUIRES A PANDA FLASH and buys only
+#     ~+0.11 m/s^2 in the 0-6 km/h crawl -- shown so the small ceiling gain is explicit.
+# (2) Grade-compensated launch floor: once past the PA handoff (general drive path,
+#     traction 186 available) raise C1_LAUNCH_FLOOR_ACCEL by the grade accel so the NET
+#     launch on a hill matches flat ground (clamped to C1_LONG_ACCEL_MAX). Python-only.
+# (3) Anti-rollback drive-off gate: do not dump the last of the holding brake until a
+#     positive wheel tick is seen (slower bleed until v>ROLLBACK_V), so a steep-grade
+#     handoff cannot roll the car backward in the brake->drive gap. Python-only.
+GRADE_HOLD_MIN = 0.35      # m/s^2 along-road (~3.6 %): grade fixes arm only above this
+PA_TRACTION_CEIL = 100 / 93.0  # VOLVO_C1_PA_TRACTION_MAX / (93 counts per m/s^2) ~= 1.07
+FIX_PA_CEILING_FLASH = False    # (1) needs panda flash
+FIX_GRADE_LAUNCH_FLOOR = False  # (2)
+FIX_ANTIROLLBACK = False        # (3)
+ROLLBACK_V = 0.3 / KPH     # wheel-movement threshold that confirms the car is going forward
+
+
+def pullaway_req_max(v: float, grade_accel: float = 0.0) -> float:
+  """The pull-away request ceiling (m/s^2) below the handoff speed. +0.96 (panda
+  C1_PA_REQ_MAX); above PA_HANDOFF_KPH the camera drives itself and the general path
+  takes over (no PA cap). (1) would raise the ceiling to the panda's PA traction
+  headroom -- panda flash required."""
+  if v * KPH >= PA_HANDOFF_KPH:
+    return 1e3  # handed off to the general drive path
+  cap = CCP.C1_PA_REQ_MAX * 0.08
+  if FIX_PA_CEILING_FLASH and grade_accel >= GRADE_HOLD_MIN:
+    cap = PA_TRACTION_CEIL
+  return cap
+
+
 def resume_plan_accel(v: float, accel_max: float) -> float:
   """The longitudinal planner's drive request on a green-light resume, with the
   empirical 20-25 km/h ease measured on-road (bin fit: cmd_mean +0.43 there;
@@ -436,22 +517,50 @@ def resume_plan_accel(v: float, accel_max: float) -> float:
   return accel_max
 
 
-def run_resume(sc: Scenario, plant_params: V40PlantParams | None = None, max_s: float = 25.0):
-  plant = V40Plant(0.0, plant_params)
-  plant.bp0 = 80.0  # held at a stop (BCM hydraulic hold), as in rlog bf@611
-  # task a: a clean drive-off release (C1_RESUME_RELEASE_SPEED on) lets the BCM
-  # dump its hold faster -> the modelled ceiling on cutting the launch dead-time.
+def run_resume(sc: Scenario, plant_params: V40PlantParams | None = None, max_s: float = 25.0,
+               grade_accel: float = 0.0):
+  grade_accel = grade_accel or grade_to_accel(sc.grade_pct)
+  plant = V40Plant(0.0, plant_params, grade_accel=grade_accel)
+  # Held at the stop by the BCM hydraulic hold. Seeded to the c3 (2027-01-02) uphill
+  # light where the resume stalled: "volvo_c1_hold end ... p0 150" -> BrakePress0=150.
+  plant.bp0 = 150.0
+  # task a: a clean drive-off release (C1_RESUME_RELEASE_SPEED on) lets the BCM dump
+  # its hold faster -> the modelled ceiling on cutting the launch dead-time. (3) The
+  # anti-rollback gate holds the last of the pressure until a forward wheel tick.
   if CCP.C1_RESUME_RELEASE_SPEED > 0.0:
     plant.p.resume_bleed_tau_s = 0.22
   ctrl = V40Long()
   n = int(max_s / DT_CTRL)
-  trace = {k: np.zeros(n) for k in ("t", "v", "a", "cmd", "bp0")}
+  trace = {k: np.zeros(n) for k in ("t", "v", "a", "anet", "cmd", "bp0", "env")}
   t30 = t50 = launch_lag = None
+  stalled = False  # net accel went <=0 inside the launch (the hill stall / rollback risk)
   for i in range(n):
-    plan = resume_plan_accel(plant.v, sc.plan_cruise_accel)   # models the 20-25 planner-ease (task c)
-    cmd, _ = ctrl.update(plant.v, plant.a, plan, 0.0, 0.0, 0.0, False, False, False, lead_present=False)
+    v = plant.v
+    plan = resume_plan_accel(v, sc.plan_cruise_accel)   # models the 20-25 planner-ease (task c)
+    # (2) grade-compensated launch floor (general drive path, after the PA window):
+    #     raise the floor by the grade accel so the NET launch matches flat ground.
+    if FIX_GRADE_LAUNCH_FLOOR and CCP.C1_LAUNCH_FLOOR_ACCEL > 0.0 and \
+       CCP.C1_LAUNCH_FLOOR_MIN_SPEED <= v < CCP.C1_LAUNCH_FLOOR_MAX_SPEED:
+      # mirrors carcontroller.py: floor += min(grade_accel, C1_GRADE_FLOOR_MAX_ADD), clamped to C1_LONG_ACCEL_MAX
+      floor = CCP.C1_LAUNCH_FLOOR_ACCEL + min(max(grade_accel, 0.0), CCP.C1_GRADE_FLOOR_MAX_ADD)
+      plan = max(plan, min(floor, CCP.C1_LONG_ACCEL_MAX))
+    cmd, _ = ctrl.update(v, plant.a, plan, 0.0, 0.0, 0.0, False, False, False, lead_present=False)
+    # the panda pull-away envelope caps the drive-off request until the window hands
+    # the car back (~31 km/h); this is the +0.96 ceiling measured on c3.
+    env = pullaway_req_max(v, grade_accel)
+    if cmd > 0.0:
+      cmd = min(cmd, env)
+    # (3) anti-rollback: keep a touch of holding pressure (slower bleed) until a
+    #     forward wheel tick, so a steep-grade handoff can't roll the car backward.
+    if FIX_ANTIROLLBACK and v < ROLLBACK_V and grade_accel >= GRADE_HOLD_MIN:
+      plant.p.resume_bleed_tau_s = max(plant.p.resume_bleed_tau_s, 0.35)
+    elif CCP.C1_RESUME_RELEASE_SPEED > 0.0:
+      plant.p.resume_bleed_tau_s = 0.22
     plant.step(cmd, 0.0)
-    for k, val in (("t", i * DT_CTRL), ("v", plant.v), ("a", plant.a), ("cmd", cmd), ("bp0", plant.bp0)):
+    if i * DT_CTRL > 0.3 and v > 0.2 and plant.a_net <= 0.0:
+      stalled = True
+    for k, val in (("t", i * DT_CTRL), ("v", plant.v), ("a", plant.a), ("anet", plant.a_net),
+                   ("cmd", cmd), ("bp0", plant.bp0), ("env", env)):
       trace[k][i] = val
     if launch_lag is None and plant.v > 0.3:
       launch_lag = i * DT_CTRL
@@ -462,7 +571,7 @@ def run_resume(sc: Scenario, plant_params: V40PlantParams | None = None, max_s: 
       break
   for k in trace:
     trace[k] = trace[k][:i + 1]
-  return trace, dict(launch_lag=launch_lag, t30=t30, t50=t50)
+  return trace, dict(launch_lag=launch_lag, t30=t30, t50=t50, stalled=stalled)
 
 
 MATRIX = [
@@ -475,6 +584,7 @@ MATRIX = [
   Scenario("vision stop   45 (model)",   45, 70, "model"),
   Scenario("queued lead  40 km/h",       40, 55, "signal", lead=True),
   Scenario("resume 0->50 (green)",        0,  0, "resume"),
+  Scenario("resume 0->50 (+8% uphill)",   0,  0, "resume", grade_pct=8.26),
 ]
 
 
@@ -520,6 +630,14 @@ def _set_launch_fixes(on: bool):
   CCP.C1_RESUME_RELEASE_SPEED = (4 / KPH) if on else 0.0
 
 
+def _set_grade_fixes(on: bool, with_flash: bool = False):
+  """Toggle the PROPOSED uphill-safe resume fixes for the before/after A/B. The
+  Python-only fixes (2)(3) arm on `on`; the panda-flash ceiling (1) only with_flash."""
+  global FIX_PA_CEILING_FLASH, FIX_GRADE_LAUNCH_FLOOR, FIX_ANTIROLLBACK
+  FIX_GRADE_LAUNCH_FLOOR = FIX_ANTIROLLBACK = on
+  FIX_PA_CEILING_FLASH = on and with_flash
+
+
 def _land(gap: float) -> str:
   if abs(gap - SETBACK_TARGET_M) <= SETBACK_TOL_M:
     return "PASS"
@@ -546,20 +664,35 @@ def grade():
   print(f"  land target {SETBACK_TARGET_M}+-{SETBACK_TOL_M} m before the line; calibrated to the real")
   print("  precharge-flagged bf landing (~6.8 m at 6 m setback). SHORT = stopped too far back.")
 
-  print("\n  RESUME 0->50 km/h  (before = task-a launch fixes OFF, after = ON)")
-  rh = f"  {'config':<10} {'launch_lag':>10} {'0-30':>6} {'0-50':>6} {'peakA':>6} {'jerkRMS':>7}"
+  print("\n  RESUME 0->50 km/h  (launch path; PA request panda-capped at +0.96 = C1_PA_REQ_MAX)")
+  rh = f"  {'config':<26} {'launch_lag':>10} {'0-30':>6} {'0-50':>6} {'netPeakA':>8} {'stall':>6} {'jerkRMS':>7}"
   print(rh + "\n  " + "-" * (len(rh) - 2))
-  resume_sc = next(s for s in MATRIX if s.kind == "resume")
-  for label, on in (("before", False), ("after", True)):
-    _set_launch_fixes(on)
-    tr, res = run_resume(resume_sc, V40PlantParams())
+  flat_sc = MATRIX[[i for i, s in enumerate(MATRIX) if s.kind == "resume"][0]]
+  hill_sc = next(s for s in MATRIX if s.kind == "resume" and s.grade_pct > 0)
+
+  def _row(label, sc):
+    tr, res = run_resume(sc, V40PlantParams())
     ll = f"{res['launch_lag']:.2f}s" if res['launch_lag'] else "  -  "
-    t30 = f"{res['t30']:.1f}s" if res['t30'] else "  -  "
+    t30 = f"{res['t30']:.1f}s" if res['t30'] else "STALL"
     t50 = f"{res['t50']:.1f}s" if res['t50'] else "  -  "
-    print(f"  {label:<10} {ll:>10} {t30:>6} {t50:>6} {np.max(tr['a']):+6.2f} {jerk_rms(tr):7.1f}")
-  _set_launch_fixes(on_by_default)  # restore
-  print("  'before' shows the modelled 20-25 km/h planner-ease + 1->2 upshift dip (task c);")
-  print("  'after' = launch floor bridges the dip + clean drive-off release cuts the dead-time.\n")
+    print(f"  {label:<26} {ll:>10} {t30:>6} {t50:>6} {np.max(tr['anet']):+8.2f} "
+          f"{('YES' if res['stalled'] else 'no'):>6} {jerk_rms(tr):7.1f}")
+
+  _set_launch_fixes(True); _set_grade_fixes(False)
+  _row("flat  (launch fixes on)", flat_sc)
+  _row("+8% hill  before", hill_sc)
+  _set_grade_fixes(True, with_flash=False)
+  _row("+8% hill  after (2+3, no flash)", hill_sc)
+  _set_grade_fixes(True, with_flash=True)
+  _row("+8% hill  after (+1, panda flash)", hill_sc)
+  _set_grade_fixes(False); _set_launch_fixes(on_by_default)  # restore
+  print(f"  grade +8.26% = {grade_to_accel(8.26):+.2f} m/s^2 resist (c3 2027-01-02 uphill light).")
+  print("  before: 0-6 km/h is panda-capped at +0.96 -> net only +0.15 on the hill (the crawl the")
+  print("  driver gassed through at 6.3 km/h); then the 20-25 km/h planner-ease dips net accel again.")
+  print("  after (2+3): grade-comp launch floor holds +1.6 through 18-28 km/h (net ~+0.8) so the car")
+  print("  keeps pulling without a driver gas; anti-rollback gate guards the brake->drive handoff.")
+  print("  after (+1): also raises the 0-6 km/h PA ceiling to the panda's +1.07 headroom -- needs a")
+  print("  panda flash for only ~+0.11; the sub-6 km/h crawl stays authority-bound either way.\n")
 
 
 if __name__ == "__main__":

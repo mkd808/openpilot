@@ -1,4 +1,7 @@
+import os
+
 from opendbc.car import Bus, ButtonType, create_button_events, structs
+from opendbc.car.carlog import carlog
 from opendbc.can.parser import CANParser
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.dashboard_speed_limit import Tracker as LimitTracker, parser_expiry, volvo_sign
@@ -7,7 +10,8 @@ from opendbc.car import DT_CTRL
 from opendbc.car.volvo.eucd_carstate import eucd_all_frames
 from opendbc.car.volvo.helpers import C1RackMonitor, RackAcceptanceMonitor, pscm_status_supported
 from opendbc.car.volvo.values import (C1_GAP_RELEASE_FRAMES, C1_GAP_TAP_S, C1_ACC_BRAKE_GRACE_FRAMES, C1_BUTTON_STOCK_SIGNALS,
-                                       CAR, DBC, VolvoC1PlatformConfig, volvo_c1_acc_owns_brake, volvo_c1_aol_allowed)
+                                       CarControllerParams, CAR, DBC, VolvoC1PlatformConfig, volvo_c1_acc_owns_brake,
+                                       volvo_c1_aol_allowed)
 
 GearShifter = structs.CarState.GearShifter
 TransmissionType = structs.CarParams.TransmissionType
@@ -75,6 +79,15 @@ class CarState(CarStateBase):
     self.c1_fsm3_frames = []  # every camera FSM3 (0x270) since the last update (the FSM3 cancel mask)
     self.c1_fsm5_frames = []  # every camera FSM5 (0x355) since the last update (the FSM5 active replay)
     self.c1_acc_brake_age = C1_ACC_BRAKE_GRACE_FRAMES + 1  # frames since ACC last owned the brake
+    # Clean gas-override re-latch (C1_GAS_RELATCH_FLAG): bridge a brief ACC-active transient on a gas tap so OP keeps a
+    # clean longitudinal override (see values.py). State for the debounce + a frame counter / flag-check cadence.
+    self.c1_relatch_frame = 0             # local frame counter (carstate has none)
+    self.c1_gas_relatch_armed = False     # the flag is set
+    self.c1_relatch_check_frame = -10 ** 9
+    self.c1_relatch_bridge = 0            # consecutive frames currently bridging an ACC-active drop
+    self.c1_enabled_prev = False          # last frame's FINAL cruiseState.enabled (after the bridge)
+    self.c1_relatch_logged = False
+    self.c1_ecm_engaged_cs = False        # sticky: ECM's ACC engaged (0x145 byte 7 bits 0b11), held between sparse frames
     self.c1_brake_pressure = 0  # 0x1B0 BrakePress0
     self.c1_brake_light = False  # 0x0F5 byte 3 bit 7: the brake light (bit 6 is its inverse), on from a light touch BrakePedalActive misses
     self.c1_brake_light_frames = []  # every 0x0F5 since the last update as (light, inverse): the pull-away's brake light (volvo_c1.h)
@@ -242,7 +255,33 @@ class CarState(CarStateBase):
     ret.brakeHoldActive = self.c1_brake_hold
 
     ret.cruiseState.available = bool(cp_cam.vl["FSM0"]["ACCStatusOnOff"])
-    ret.cruiseState.enabled = acc_active and not self.c1_gear_exit_hold
+    raw_enabled = acc_active and not self.c1_gear_exit_hold
+    # Clean gas-override re-latch (C1_GAS_RELATCH_FLAG): bridge a brief ACC-active transient on a gas tap so OP keeps a
+    # clean longitudinal override and resumes on lift, instead of the pcmDisable->pcmEnable flutter. Never masks a true
+    # disengage: only while the gas is held AND the ECM still has ACC engaged (0x145 byte 7 bits 0b11) AND no brake, and
+    # only for C1_GAS_RELATCH_FRAMES; any longer drop, the ECM dropping ACC, or a brake releases to the raw state.
+    self.c1_relatch_frame += 1
+    if self.c1_relatch_frame - self.c1_relatch_check_frame >= CarControllerParams.C1_GAS_RELATCH_CHECK_FRAMES:
+      self.c1_gas_relatch_armed = os.path.exists(CarControllerParams.C1_GAS_RELATCH_FLAG)
+      self.c1_relatch_check_frame = self.c1_relatch_frame
+    ecm3 = eucd_all_frames(cp, "ECM3")
+    if ecm3:  # ECM3 (0x145) is sparse vs the 100 Hz update; keep the last known state between frames
+      self.c1_ecm_engaged_cs = all((int(f["Byte_7"]) & 0x3) == 0x3 for f in ecm3)
+    enabled = raw_enabled
+    if (self.c1_gas_relatch_armed and not raw_enabled and self.c1_enabled_prev and ret.gasPressed and
+        self.c1_ecm_engaged_cs and not ret.brakePressed and
+        self.c1_relatch_bridge < CarControllerParams.C1_GAS_RELATCH_FRAMES):
+      enabled = True  # bridge the transient: stay engaged (the gas is a longitudinal override, not a disengage)
+      self.c1_relatch_bridge += 1
+      if not self.c1_relatch_logged:
+        carlog.warning(f"volvo_c1_gas_relatch bridge ACC-active transient at {ret.vEgo * 3.6:.1f} km/h (gas override)")
+        self.c1_relatch_logged = True
+    else:
+      if raw_enabled:
+        self.c1_relatch_bridge = 0
+        self.c1_relatch_logged = False
+    self.c1_enabled_prev = enabled
+    ret.cruiseState.enabled = enabled
     ret.cruiseState.speed = cp.vl["ACC"]["SpeedTargetACC"] * CV.KPH_TO_MS
     ret.cruiseState.nonAdaptive = False
     ret.cruiseState.standstill = ret.standstill

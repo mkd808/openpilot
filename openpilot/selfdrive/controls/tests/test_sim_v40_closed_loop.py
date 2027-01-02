@@ -56,5 +56,25 @@ def test_resume_fixes_help_and_dont_regress():
   assert after["launch_lag"] <= before["launch_lag"] + 0.01, "drive-off release must not add lag"
 
 
+def test_uphill_resume_fix_clears_the_stall():
+  # c3 (2027-01-02): a green resume on a +8% uphill stalls mid-launch (the 20-25 km/h
+  # planner-ease dips net accel below zero on the grade) and the driver has to gas.
+  # The proposed grade-safe fixes must clear the stall and not slow the 0-30 vs stock.
+  hill = next(s for s in sim.MATRIX if s.kind == "resume" and s.grade_pct > 0)
+  on_default = sim.CCP.C1_LAUNCH_FLOOR_ACCEL > 0.0
+  try:
+    sim._set_launch_fixes(True)
+    sim._set_grade_fixes(False)
+    _, before = sim.run_resume(hill, sim.V40PlantParams())
+    sim._set_grade_fixes(True)
+    _, after = sim.run_resume(hill, sim.V40PlantParams())
+  finally:
+    sim._set_grade_fixes(False)
+    sim._set_launch_fixes(on_default)
+  assert before["stalled"], "expected the stock uphill resume to stall (the measured deficit)"
+  assert not after["stalled"], "the grade-safe fix must clear the uphill launch stall"
+  assert after["t30"] and after["t30"] <= before["t30"], "the fix must not slow the uphill 0-30"
+
+
 if __name__ == "__main__":
   raise SystemExit(pytest.main([__file__, "-q"]))
